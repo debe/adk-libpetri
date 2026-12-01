@@ -60,10 +60,12 @@ unknown.
    state space too large to close: bound the environment (`prove: options:
    environment:`), declare the budget place that bounds the names
    (`budget_places:`, `adk-libpetri guide "prove:"`), which takes safety
-   claims off the name-aware graph (a truncated `deadlock_free` or
-   `joined_or_dead_lettered` then goes to libpetri's name-coloured encoding,
-   which may still answer unknown), or prove a smaller net. Check that `z3`
-   is installed.
+   claims off the name-aware graph (`verify` decides one the budget leaves
+   unknown again without it; outside an `always` or `bounded` environment,
+   a truncated `deadlock_free` or `joined_or_dead_lettered` then goes to
+   libpetri's name-coloured encoding, which may still answer unknown; under
+   one, `verify` does not pass the budget for those two claims), or prove a
+   smaller net. Check that `z3` is installed.
 
 ## Report
 

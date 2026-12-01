@@ -25,6 +25,26 @@ Plan: ~/.claude/plans/serialized-sniffing-key-of-501cc5b7-904e-4d93-9dc7-225288b
     kept, with a note); docs say a `relay:` join gives no budget back (NU-053) and that
     Route A may still answer unknown; the vacuous spinner test is gone; the two-mints
     test pins the name-coloured route; `claim_options` docstring names the fallback.
+  - [x] Round 4: a budgeted safety claim left unknown is decided again without the
+    budget (`_BUDGET_UNKNOWN`); a confirmed name-blind violated run that fires no join
+    stands (`_stands`); a budget place no transition takes is not passed; docs scope
+    the name-blind case to "the name-coloured encoding does not apply", not only
+    `always`/`bounded`, and list the undeclared-names refusal; tests pin the rerun's
+    unknown (Spin), the reset-arc and env-name violations and the bounded half of the
+    quiescence guard. `_verify` 4, `_stands` 3, `_budget` 6.
+  - [x] Round 5: `_stands` reads a flat `<join>_b<i>` (an xor or timeout outcome) as
+    the join (`_unflat`); the note and docs say "confirmed" where a run stands; docs
+    state the second `verify()` per budgeted claim and that `verify_options` apply to
+    each call, and list where the name-coloured encoding does not apply as examples;
+    tests pin the unconfirmed guard, the rerun's proven and the both-unknown branch.
+  - [x] Simplified on the engineer's decision: the fires-no-join rule (round 4's
+    confirmed name-blind run that stands) and `_unflat` (round 5) are removed. A
+    budgeted verdict stands only when proven, violated by name (`_by_name`), or an
+    unknown quiescence claim; every other violated is decided again without the
+    budget (`_NAME_BLIND`), so a true name-blind violation may come back unknown.
+    Tests: `joins_fired`, the `_b<i>` and both unconfirmed tests are gone; the
+    env-name, relay, reset-arc and two-mints tests pin the rerun, with a
+    `spy_verify` helper for the calls made.
 
 ### 2. Complexity: split `names()` (behaviour-preserving)
 - [x] Split into a `_Graph` and 13 phases: `names` 47 → 4, the largest phase `_reach` 11.
@@ -34,8 +54,9 @@ Plan: ~/.claude/plans/serialized-sniffing-key-of-501cc5b7-904e-4d93-9dc7-225288b
 - [x] One review round (equivalence, readability): 3 confirmed, fixed.
 
 ### 3. Release 0.2.2 and reply
-- [ ] Dating commit, dry run, real run (gh `debe`, then back), check PyPI/tag/release.
-- [ ] Reply to the peer (m96e902bf8bd6).
+- [x] Dating commit `2fc257b`, dry run, real run (gh `debe`, then back): PyPI, tag
+  `python/v0.2.2`, GitHub release.
+- [x] Replied to the peer (m68fad6820dd1).
 
 # ν-joins in YAML blueprints
 

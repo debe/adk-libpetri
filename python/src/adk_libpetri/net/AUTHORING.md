@@ -85,9 +85,9 @@ cannot close.
   - `mint: [p, q.field]` puts one fresh name per firing on its output
     places: as p's token itself (a `str` place), or into q's token's field
     (a `str` field). Mint in the net, where a turn starts: `verify` cannot
-    assume a name from an `env:` place is fresh, so no claim on the net is
-    decided by name: every claim stays unknown, except a safety claim on a
-    net that declares `budget_places:`, which is decided name-blind.
+    assume a name from an `env:` place is fresh, so libpetri decides no
+    claim on the net by name (**Budgets** under `prove:` says what
+    `budget_places:` decides there).
 - **`env: [p]`** adds environment places: an approval, a webhook, a
   sensor. Fill one with `PetriNet.inject(session, place, value)` while a
   turn runs. A turn blocks until `eventOut`, so the value comes from another
@@ -723,8 +723,8 @@ prove:
   every name that reaches p is joined, or dropped by a join that discards
   it (the late-work motif's `Late_Drop`). A node that takes a name is
   assumed to copy it, in the same field (a note says so under the verdict).
-  When the names cannot be followed, every claim is unknown, safety claims
-  too, and a note names the transition where the name is lost and why. That
+  When the names cannot be followed, libpetri decides no claim by name, and
+  a note names the transition where the name is lost and why. That
   happens, for example, when a key reads a different field from the one the
   name was minted into, when an emit or a node's error branch sits between a
   mint and a key, when a join passes its token on toward a later join's key
@@ -734,10 +734,11 @@ prove:
   `relay:` the note also suggests a line to add; run `check` after adding
   it, and if the place it names cannot hold a name, put the `mint:` on the
   first transition that writes a `str` place or a `str` field instead.
-  `verify` also cannot assume a name from an `env:` place is fresh, so such
-  a name makes every claim unknown (with `budget_places:`, a safety claim
-  is decided name-blind): mint the name in the net and carry the outside
-  value in another field. A child blueprint that takes names on
+  `verify` also cannot assume a name from an `env:` place is fresh, so on
+  such a name libpetri decides no claim by name: mint the name in the net
+  and carry the outside value in another field. **Budgets** below says what
+  `budget_places:` decides where names are not followed, and the budget's
+  own notes say what it decided. A child blueprint that takes names on
   its ports is proven through its parent: `verify --recursive` checks it
   alone, with those names arriving from outside.
 - **Budgets.** On a `match:` net `verify` follows names through a
@@ -752,27 +753,50 @@ prove:
   the k live ones (NU-053). The declaration tells `verify` the names are
   bounded, so safety claims such as `place_bound` skip the name-aware
   graph. `verify` passes the budget unless a transition takes a budget
-  token and puts down a name it neither took nor declares under `mint:`,
-  since libpetri would read that name as fresh; a note then names the
-  transition. Nor does it pass the budget when a `match:` transition takes
+  token and puts down a name it neither took nor mints as a declared
+  mint, since libpetri would read that name as fresh; a note then names
+  the transition. A `mint:` that verify leaves out (an error branch or
+  timeout that marks a place a join keys) counts as none, and its own
+  note says why. Nor does it pass the budget when a `match:` transition takes
   a key place with `all` or `at_least`: name-blind, libpetri drains every
   name's tokens there, not only the matched name's, so a proven could be
-  false. Under `arrivals: k` the budget decides such bounds by name. Under
-  an `always` or `bounded` environment it follows no names: a proven
-  stands, but a violated run may join two different names, so `verify`
-  decides that claim again without the budget, and a note says so.
+  false. Nor does it pass the budget when the names are not declared (the
+  notes then say which contract the net breaks). A budget place no
+  transition in the net takes is still passed: a child net that takes its
+  names on ports can prove with its parent's budget declared. Under
+  `arrivals: k` or the default turns the budget decides such bounds by
+  name, through libpetri's name-coloured encoding, where that encoding
+  applies. It does not apply, for example, to a name from an `env:`
+  place, a reset, read, inhibitor or `all` arc on a place that carries a
+  name, a seeded place that carries a name, an input arc with a count
+  other than 1 on such a place, or a transition without `match:` that
+  takes two such places. There, and always under an `always` or `bounded`
+  environment, it follows no names: a proven stands, but a violated run
+  found that way may join two different names, so `verify` decides that
+  claim again without the budget, and a note says so. That second verdict
+  is the one reported, so a true violation can come back unknown, for
+  example on a name from an `env:` place. The notes under a verdict say
+  which way it was decided. A safety claim the budget leaves unknown is
+  decided again without it too, and when that decides it, a note says so.
+  The budgeted run comes first and may take several times `timeout_ms`,
+  because libpetri grants that timeout afresh to each solver phase.
+  `total_budget_ms`, passed to `PetriNet.verify`, caps each of the two runs.
   `deadlock_free` and `joined_or_dead_lettered` still go through the
   name-aware graph first. If that graph is truncated and a budget is
   declared, libpetri hands the claim to its name-coloured encoding (under
   `arrivals: k` or the default turns, not under an `always` or `bounded`
   environment). That encoding may still answer unknown, so a budget is not
-  a sure remedy for a truncated quiescence claim. Under an `always` or
-  `bounded` environment `verify` does not pass the budget for
-  `deadlock_free` or `joined_or_dead_lettered`, so the graph's own reason
-  is kept, and a note says so. There `deadlock_free` stays unknown unless
-  every environment place is a sink, because the name-aware graph models
-  such a place only as an inexhaustible input, but
-  `joined_or_dead_lettered` can still be proven or violated there.
+  a sure remedy for a truncated quiescence claim. Its reason is then often
+  libpetri's name-blind quiescence guard ("cannot decide it soundly",
+  NU-050), which does not say that the graph was truncated or why the
+  budget did not help. A note says the budget did not decide the claim.
+  `result.report` (Python API) lists the routes libpetri tried. To see the
+  name-aware graph's own reason (for example, truncated: raise
+  `nu_max_classes`), verify without `budget_places`. Under an `always` or
+  `bounded` environment `verify` does not pass the budget for `deadlock_free`
+  or `joined_or_dead_lettered`, so the name-aware graph decides the claim
+  alone, and a note says so. Under such an environment the net may never come
+  to rest, so prefer `{arrivals: k}` for claims about the net at rest.
 - Proofs check the structure only and never run an action. A node with an
   xor may take any branch. They are untimed: a `delayed` transition may
   fire as soon as it is enabled, so state what a delay ensures with an arc
@@ -787,7 +811,8 @@ prove:
   `relay:` they suggest a line to add (run `check` after adding it).
   Otherwise the usual cause is a state space too large to close. Bound the
   environment, declare the budget place that bounds the names
-  (`budget_places:`, see Budgets above), or check a smaller net.
+  (`budget_places:`, see Budgets above; a safety claim it leaves unknown
+  is decided again without it), or check a smaller net.
 
 ## Reading a counterexample
 

@@ -321,6 +321,57 @@ existed.
   `StreamingLlmAgentSubnet.Config` drops `chunkBudget` too. Remove the
   `.chunkBudget(n)` call; nothing replaces it.
 
+### Python
+
+- **`budget_places`: a budgeted safety claim left unknown is decided again
+  without the budget.** With the budget, libpetri takes a safety claim off the
+  name-aware graph, and its name-coloured encoding may answer unknown where
+  the graph finds a violation at once. `verify` now runs such a claim again
+  without the budget and keeps that verdict, with a note, when it is proven or
+  violated.
+- **A budget place no transition takes** gets a plainer note: it marks no
+  transition as a mint, and it is still passed, since it changes how libpetri
+  decides the claims (a child net proves with it). The 0.2.2 note said it
+  bounds nothing.
+- **A budget consumer whose `mint:` verify leaves out gets its own note.**
+  When a transition that takes a budget token has a `mint:` that verify does
+  not declare (an error branch or timeout that marks a place a join keys),
+  the budget is still not passed. The note now points at that mint's own
+  note and says to fix what it names. When a consumer with no `mint:` also
+  takes the budget, the note names it as still keeping the budget out, and
+  that consumer gets its own note. The 0.2.2 note said "add the names to its
+  mint:", which cannot fix it.
+- **The notes on names libpetri cannot follow** (no `mint:`, a `mint:`
+  verify does not declare, a join that mints into a key, a join with no
+  `relay:` to a key, a name from an `env:` place) said the claims stay
+  unknown, which a budgeted safety proven contradicts. They now say only
+  that libpetri cannot decide the claims by name, and say nothing about the
+  budget: its own notes say what it decided.
+- **A budgeted quiescence claim the budget does not decide gets a note.**
+  When `deadlock_free` or `joined_or_dead_lettered` stays unknown with
+  `budget_places`, the note says the budget did not decide it either. It
+  also says that libpetri's reason may be its name-blind quiescence guard's,
+  that `result.report` (Python API; the CLI prints only the reason) lists the
+  routes tried, and that where the name-aware graph ran and was truncated,
+  verifying without `budget_places` gives that graph's own reason. There is
+  no note when libpetri refused the claim before any route ran (route
+  `unavailable`, for example VER-004), or when the name-aware graph refused
+  it (route `nu-scg`, for example a name from an `env:` place, VER-006): the
+  budget played no part, and a run without it gives the same reason.
+- **Docs.** The 0.2.2 notes and docs said libpetri decides a budgeted bound
+  name-blind only under an `always` or `bounded` environment. It also does
+  where its name-coloured encoding does not apply, under `arrivals: k` too:
+  for example for a name from an `env:` place, a reset, read, inhibitor or
+  `all` arc on a place that carries a name, a seeded place that carries a
+  name, or a transition without `match:` that takes two such places. A
+  violated claim libpetri decided that way is verified again without the
+  budget there too, and that verdict is reported, so a true violation can
+  come back unknown, for example on a name from an `env:` place. They also
+  left out that the budget is not passed when the names are not declared.
+  They also said the budget is passed when every transition that takes it
+  and puts a name down has a `mint:`; a `mint:` that verify leaves out
+  counts as none.
+
 ### Docs
 
 - **The root README covers both ports.** It gains a Java and Python names

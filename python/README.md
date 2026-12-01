@@ -294,7 +294,8 @@ The format, in short:
   net's own, which the runner signals on a failure.
 - **`prove:`** `{options, claims, on_load}`: `deadlock_free`, `place_bound`,
   `unreachable`, `mutual_exclusion` and `joined_or_dead_lettered` (no token
-  left on a place at rest), one `verify()` each, on the composed net. On a
+  left on a place at rest), one `verify()` each (two when a `budget_places`
+  result is decided again without the budget), on the composed net. On a
   net with `match:` the proofs follow each name from its `mint:`.
   `on_load: true` fails the load when a claim is not proven.
 

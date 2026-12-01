@@ -8,6 +8,7 @@ joins the retired name and is dropped.
 from __future__ import annotations
 
 import dataclasses
+from collections.abc import Callable
 from typing import Any, cast
 
 import libpetri as lp
@@ -20,8 +21,12 @@ from adk_libpetri.net import NodeError, PetriNet, parse_blueprint
 from adk_libpetri.net.blueprint import Blueprint, Claim, NetScope, _take
 from adk_libpetri.net.counterexample import step_lines, steps
 from adk_libpetri.net.proofs import (
+    _BUDGET_UNKNOWN,
+    _DEFERRED,
+    _NAME_BLIND,
     TURNS_LEFT,
     Names,
+    _deferred,
     _flows,
     claim_options,
     names,
@@ -476,9 +481,9 @@ def test_a_mint_that_leaves_a_key_without_a_fresh_name_proves_nothing() -> None:
 
 NO_MINT = (
     "Nu_Start has no mint:, yet its tokens reach the join keys reply, retired, waiting: they "
-    "hold no fresh name, so the joins cannot tell them apart and the claims stay unknown "
-    "(libpetri's reason may also name a node that only passes the name on, which needs no "
-    "mint:); add mint: [waiting, work.turn] to Nu_Start"
+    "hold no fresh name, so the joins cannot tell them apart and libpetri cannot decide the "
+    "claims by name (libpetri's reason may also name a node that only passes the name on, "
+    "which needs no mint:); add mint: [waiting, work.turn] to Nu_Start"
 )
 
 
@@ -762,6 +767,56 @@ def test_an_error_branch_a_join_keys_is_no_place_to_mint_into() -> None:
         assert all(note in p.notes for p in proofs)
 
 
+def error_branch_budget(**extra: Any) -> Blueprint:
+    """Nu_Start takes the budget and has a mint:, but its error branch keeps it off
+    the declared mints (failed cannot go into mint:)."""
+    start = {
+        "in": ["userIn", "budget"],
+        "out": {"xor": {"default": {"and": ["work", "waiting"]}, "error": "failed"}},
+        "node": "open_work",
+        "mint": ["work.turn", "waiting"],
+    }
+    fail = {
+        "in": ["failed", "retired"],
+        "match": {"failed": "node", "retired": "self"},
+        "out": "oops",
+    }
+    bp = nu_variant(
+        {"failed": {"type": "NodeError"}, "oops": {"type": "NodeError"}, "budget": {"seed": 1}},
+        Nu_Start=start,
+        Nu_Fail=fail,
+        **extra,
+    )
+    return replace_options(bp, budget_places=("budget",))
+
+
+def test_a_budget_on_a_mint_its_error_branch_undeclares_points_at_that_note() -> None:
+    # The budget note sends the user to Nu_Start's own note, not to its mint:.
+    bp = error_branch_budget()
+    [claim, *_] = bp.proof.claims
+    assert "budget_places" not in claim_options(bp, claim)
+    notes = verify_notes(bp, claim)
+    [note] = [n for n in notes if n.startswith("budget_places is not passed")]
+    assert "Nu_Start has a mint: that verify does not declare (see its note)" in note
+    assert note.endswith("then the budget is passed"), note
+    assert not any("add the names to its mint:" in n for n in notes), notes
+
+
+def test_a_refused_and_a_plain_budget_consumer_each_get_a_note() -> None:
+    # Nu_Copy also takes the budget and puts a name down with no mint:, so fixing
+    # Nu_Start alone does not pass the budget, and its note must not say it does.
+    copy = {"in": ["due", "budget"], "out": "waiting", "node": "canned_reply"}
+    bp = error_branch_budget(Nu_Copy=copy)
+    [claim, *_] = bp.proof.claims
+    assert "budget_places" not in claim_options(bp, claim)
+    notes = [n for n in verify_notes(bp, claim) if n.startswith("budget_places is not passed")]
+    assert len(notes) == 2, notes
+    [refused] = [n for n in notes if "Nu_Start has a mint: that verify does not declare" in n]
+    assert refused.endswith("Nu_Copy still keeps it out"), refused
+    assert any("Nu_Copy does not mint them" in n for n in notes), notes
+    assert not any("then the budget is passed" in n for n in notes), notes
+
+
 def fork_join(keyed: bool, **j1: Any) -> Blueprint:
     """T_Fork mints a, b (and w); the join T_J1 of a and b mints z, which T_J2
     keys against w when ``keyed`` and T_Emit answers with otherwise."""
@@ -781,8 +836,8 @@ def fork_join(keyed: bool, **j1: Any) -> Blueprint:
 
 JOIN_REMINT = (
     "T_J1 is a join and mints into z, which carries a name a join keys: libpetri gives a "
-    "join no mint role and reads that output as a re-mint (NU-010, NU-054), so the claims "
-    "stay unknown; mint the new name in a plain transition after the join"
+    "join no mint role and reads that output as a re-mint (NU-010, NU-054), so libpetri "
+    "cannot decide the claims by name; mint the new name in a plain transition after the join"
 )
 
 
@@ -990,13 +1045,13 @@ def test_a_relayed_name_carried_on_to_the_next_join_is_proven() -> None:
 def test_a_join_that_does_not_relay_to_a_key_says_so() -> None:
     hop = (
         "T_J1 puts its token on r, which reaches T_J2's key r3, but does not relay the name "
-        "it joined there, so that name is not followed to the key and the claims stay "
-        "unknown; add relay: {r: self} to T_J1"
+        "it joined there, so that name is not followed to the key and libpetri cannot decide "
+        "the claims by name; add relay: {r: self} to T_J1"
     )
     direct = (
         "T_J1 puts its token on r, which is T_J2's key, but does not relay the name it joined "
-        "there, so that name is not followed to the key and the claims stay unknown; "
-        "add relay: {r: self} to T_J1"
+        "there, so that name is not followed to the key and libpetri cannot decide the claims "
+        "by name; add relay: {r: self} to T_J1"
     )
     for bp, note in ((relay_chain(False), hop), (relay_chain(False, 0), direct)):
         nu = names(bp)
@@ -1132,10 +1187,8 @@ def test_a_mounted_join_proves_on_its_prefixed_places() -> None:
 
 ENV_NOTE = (
     "job is an env: place, and a join keys on the name its tokens carry: verify cannot assume "
-    "a name from outside is fresh (VER-006), so it decides no claim by name: deadlock_free "
-    "and joined_or_dead_lettered stay unknown, and so does every other claim unless "
-    "budget_places is declared, which decides a safety claim name-blind; mint the name in "
-    "the net, and carry the outside value in another field"
+    "a name from outside is fresh (VER-006), so libpetri decides no claim by name; mint the "
+    "name in the net, and carry the outside value in another field"
 )
 
 
@@ -1162,11 +1215,9 @@ def test_a_name_from_an_env_place_says_so_and_asks_for_no_mint() -> None:
         assert [p.result.verdict for p in verify_blueprint(bp)] == ["unknown", "unknown"]
 
 
-@requires_z3
-def test_with_a_budget_a_name_from_an_env_place_leaves_only_quiescence_unknown() -> None:
-    # The budget takes the safety claim off the name-aware graph, which refuses the
-    # name from outside: it is decided name-blind, and the note says so.
-    data: dict[str, Any] = {
+def env_name_net(*claims: Any) -> dict[str, Any]:
+    """A budgeted net whose name comes from the ``env:`` place ``job``."""
+    return {
         "env": ["job"],
         "places": {"job": S, "waiting": S, "done": S, "budget": {"seed": 1}},
         "transitions": {
@@ -1180,12 +1231,41 @@ def test_with_a_budget_a_name_from_an_env_place_leaves_only_quiescence_unknown()
         },
         "prove": {
             "options": {"sinks": ["eventOut", "waiting"], "budget_places": ["budget"]},
-            "claims": ["deadlock_free", {"place_bound": {"place": "waiting", "bound": 1}}],
+            "claims": list(claims),
         },
     }
+
+
+@requires_z3
+def test_with_a_budget_a_name_from_an_env_place_is_proven_but_never_violated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The budget takes the safety claims off the name-aware graph, which refuses the
+    # name from outside: they are decided name-blind, and the env note says only that
+    # no claim is decided by name, which a budgeted proven does not contradict. A proven
+    # stands. waiting's bound of 0 breaks name-blind on J_Start alone, a true violation,
+    # yet it is decided again without the budget, which VER-006 leaves unknown. The
+    # unknown deadlock_free is kept as it is, with no second verify: the name-aware graph
+    # refused the name from outside (VER-006), as it does without the budget.
+    data = env_name_net(
+        "deadlock_free",
+        {"place_bound": {"place": "waiting", "bound": 1}},
+        {"place_bound": {"place": "waiting", "bound": 0}},
+    )
+    calls = spy_verify(monkeypatch)
     proofs = verify_blueprint(parse_blueprint("n", data))
-    assert [p.result.verdict for p in proofs] == ["unknown", "proven"]
-    assert all(ENV_NOTE in p.notes for p in proofs), [p.notes for p in proofs]
+    assert [p.result.verdict for p in proofs] == ["unknown", "proven", "unknown"]
+    assert [(budget, r.verdict) for budget, r in calls] == [
+        (True, "unknown"),
+        (True, "proven"),
+        (True, "violated"),
+        (False, "unknown"),
+    ]
+    # deadlock_free stays unknown with the budget too, for the same reason: no _DEFERRED.
+    assert proofs[0].result.route == "nu-scg", proofs[0].result.route
+    assert proofs[0].notes == (ENV_NOTE,), proofs[0].notes
+    assert proofs[1].notes == (ENV_NOTE,), proofs[1].notes
+    assert proofs[2].notes == (ENV_NOTE, _NAME_BLIND), proofs[2].notes
 
 
 # -- budget_places ------------------------------------------------------------
@@ -1240,10 +1320,55 @@ def test_budget_places_reach_libpetri_while_every_consumer_mints_or_takes_a_name
 def test_a_relay_that_takes_the_budget_is_proven_with_it() -> None:
     [proven] = verify_blueprint(parse_blueprint("n", budget_net(copier=True)))
     assert proven.proven, proven.result.reason or proven.result.report
-    # The violation is found name-blind with the budget, and decided again without it.
+
+
+@requires_z3
+def test_a_note_on_names_not_followed_does_not_say_a_budgeted_proven_stays_unknown() -> None:
+    # M2 puts tokens on the keys with no mint:, so no claim is decided by name.
+    # With the budget, libpetri proves the bound name-blind: M2's note says only that
+    # the claims are not decided by name, so it does not contradict the proven.
+    transitions: dict[str, Any] = {
+        "B_Answer": {"in": ["userIn"], "out": "eventOut", "action": "emit"},
+        "M1": {
+            "in": ["job", "budget"],
+            "out": {"and": ["pending", "reply"]},
+            "mint": ["pending", "reply"],
+        },
+        "J": {
+            "in": ["pending", "reply"],
+            "match": {"pending": "self", "reply": "self"},
+            "out": {"and": ["budget", "done"]},
+        },
+        "M2": {"in": ["job2"], "out": {"and": ["pending", "reply"]}, "node": "f"},
+    }
+    arrivals = {p: {"arrivals": 1} for p in ("job", "job2", "userIn")}
+    raw = {
+        "env": ["job", "job2"],
+        "places": {
+            "job": {},
+            "job2": {},
+            "budget": {"seed": 1},
+            "pending": S,
+            "reply": S,
+            "done": {},
+        },
+        "transitions": transitions,
+        "prove": {
+            "options": {"environment": arrivals, "budget_places": ["budget"]},
+            "claims": [{"place_bound": {"place": "pending", "bound": 2}}],
+        },
+    }
+    [p] = verify_blueprint(parse_blueprint("n", raw, nodes=NODES))
+    assert p.proven, p.result.reason or p.result.report
+    [note] = [n for n in p.notes if n.startswith("M2 has no mint:")]
+    assert "libpetri cannot decide the claims by name" in note
+    assert no_budget_promise(p.notes), p.notes
+    # With the budget the bound of 1 breaks name-blind, so it is decided again without
+    # the budget, where the name-aware graph finds the violation by name.
     [violated] = verify_blueprint(parse_blueprint("n", budget_net(copier=True, bound=1)))
     assert violated.violated
-    assert any("budget_places is not used for this verdict" in n for n in violated.notes)
+    assert violated.result.route == "nu-scg", violated.result.route
+    assert violated.notes == (_NAME_BLIND,), violated.notes
 
 
 @pytest.mark.parametrize(
@@ -1267,6 +1392,53 @@ def test_a_budget_consumer_that_puts_a_name_down_without_taking_one_must_mint(
     assert "budget_places" not in claim_options(bp, claim)
     notes = verify_notes(bp, claim)
     assert any("budget_places is not passed" in n and "Nu_Copy" in n for n in notes), notes
+
+
+def test_a_budget_consumer_that_puts_a_name_onto_a_relay_target_must_mint() -> None:
+    # r is T_J1's relay target and no carrier, so only the relay targets in the gate's
+    # coloured places catch T_Copy, which puts a copied token down there and mints none.
+    places: dict[str, Any] = {p: S for p in ("a", "b", "h", "r", "r2", "done", "due")}
+    places["budget"] = {"seed": 1}
+    transitions: dict[str, Any] = {
+        "T_Ask": {
+            "in": ["userIn", "budget"],
+            "out": {"and": ["a", "b", "h"]},
+            "mint": ["a", "b", "h"],
+        },
+        "T_J1": {
+            "in": ["a", "b"],
+            "match": {"a": "self", "b": "self"},
+            "relay": {"r": "self"},
+            "out": "r",
+        },
+        "T_Hop1": {"in": ["r"], "out": "r2", "action": "move"},
+        "T_J2": {
+            "in": ["r2", "h"],
+            "match": {"r2": "self", "h": "self"},
+            "out": {"and": ["done", "budget"]},
+        },
+        "T_Emit": {"in": ["done"], "out": "eventOut", "action": "emit"},
+        "T_Copy": {"in": ["due", "budget"], "out": "r", "action": "move"},
+    }
+    bp = parse_blueprint(
+        "n",
+        {
+            "env": ["due"],
+            "places": places,
+            "transitions": transitions,
+            "prove": {
+                "options": {"budget_places": ["budget"]},
+                "claims": [{"place_bound": {"place": "r", "bound": 1}}],
+            },
+        },
+    )
+    nu = names(bp)
+    assert nu is not None and nu.declared
+    assert "r" not in nu.carriers
+    [claim] = bp.proof.claims
+    assert "budget_places" not in claim_options(bp, claim)
+    notes = verify_notes(bp, claim)
+    assert any("budget_places is not passed" in n and "T_Copy" in n for n in notes), notes
 
 
 def test_a_budget_consumer_that_puts_no_name_down_need_not_mint() -> None:
@@ -1326,10 +1498,91 @@ def test_a_join_that_drains_a_key_place_keeps_the_budget_out(form: dict[str, Any
     assert any("budget_places is not passed: J takes a matched key place" in n for n in p.notes)
 
 
+@pytest.mark.parametrize("form", [{"all": True}, {"at_least": 1}], ids=["all", "at_least"])
+def test_a_join_that_takes_a_non_key_place_with_all_keeps_the_budget(
+    form: dict[str, Any],
+) -> None:
+    # J's arc is on the uncoloured `ready`, not on a key place: name-blind and in the
+    # executor it drains the same tokens, so the budget is still passed.
+    data = drain_net({})
+    data["transitions"]["J"]["in"] = ["A", "B", {"place": "ready", **form}]
+    bp = parse_blueprint("n", data)
+    [claim] = bp.proof.claims
+    assert claim_options(bp, claim)["budget_places"] == ["budget"]
+    assert not any("takes a matched key place" in n for n in verify_notes(bp, claim))
+
+
+def no_budget_promise(notes: tuple[str, ...]) -> bool:
+    """No note says the claims stay unknown (a budgeted proven stands) or names
+    ``budget_places``: what a budget decides is said only by _budget and _verify."""
+    return not any("stay unknown" in n or "budget_places" in n for n in notes)
+
+
+def undeclared_env_net() -> dict[str, Any]:
+    # M2 takes job's name and mints a fresh one: the names are not declared.
+    data = env_name_net({"place_bound": {"place": "waiting", "bound": 1}})
+    data["places"].update({"a": S, "b": S, "go": {"seed": 1}, "fin": {}})
+    data["transitions"].update(
+        M2={"in": ["job"], "out": "a", "mint": ["a"]},
+        M3={"in": ["go"], "out": "b", "mint": ["b"]},
+        J3={"in": ["a", "b"], "match": {"a": "self", "b": "self"}, "out": "fin"},
+    )
+    return data
+
+
+def draining_env_net() -> dict[str, Any]:
+    # J_Join takes the key place job with all.
+    data = env_name_net({"place_bound": {"place": "waiting", "bound": 1}})
+    data["places"]["done"] = {}
+    data["transitions"]["J_Join"]["in"] = [{"place": "job", "all": True}, "waiting"]
+    return data
+
+
+@pytest.mark.parametrize(
+    ("net", "why"),
+    [
+        (undeclared_env_net, "budget_places is not passed: the names are not declared"),
+        (draining_env_net, "budget_places is not passed: J_Join takes a matched key place"),
+    ],
+    ids=["undeclared names", "a join that drains a key place"],
+)
+def test_where_the_budget_is_not_passed_only_its_own_note_says_what_it_decides(
+    net: Callable[[], dict[str, Any]], why: str
+) -> None:
+    # The names notes, the env note first, promise nothing about the budget; the one
+    # note after them, _budget's, says it is not passed and why.
+    bp = parse_blueprint("n", net())
+    nu = names(bp)
+    assert nu is not None and nu.notes[0] == ENV_NOTE, nu
+    assert no_budget_promise(nu.notes), nu.notes
+    [claim] = bp.proof.claims
+    notes = verify_notes(bp, claim)
+    assert notes[: len(nu.notes)] == nu.notes, notes
+    [budget] = notes[len(nu.notes) :]
+    assert budget.startswith(why), notes
+
+
 def verify_notes(bp: Blueprint, claim: Any) -> tuple[str, ...]:
     from adk_libpetri.net.proofs import _run
 
     return _run(bp, claim, None).notes
+
+
+def spy_verify(monkeypatch: pytest.MonkeyPatch) -> list[tuple[bool, lp.VerificationResult]]:
+    """Each ``libpetri.verify`` call ``verify_blueprint`` makes from now on, in order:
+    whether it passed ``budget_places``, and its result."""
+    from adk_libpetri.net import proofs
+
+    calls: list[tuple[bool, lp.VerificationResult]] = []
+    verify = proofs.lp.verify
+
+    def spy(net: Any, prop: Any, **kwargs: Any) -> lp.VerificationResult:
+        result = verify(net, prop, **kwargs)
+        calls.append(("budget_places" in kwargs, result))
+        return result
+
+    monkeypatch.setattr(proofs.lp, "verify", spy)
+    return calls
 
 
 def test_budget_places_on_a_net_without_a_match_has_no_effect() -> None:
@@ -1360,6 +1613,28 @@ def test_budget_places_wait_for_declared_names() -> None:
     assert any("the names are not declared" in n for n in verify_notes(bp, claim))
 
 
+def test_under_always_undeclared_names_withhold_the_budget_for_that_reason() -> None:
+    # The same undeclared names under an always environment: no name-aware graph runs,
+    # so the budget note names the undeclared names, not the graph's reason.
+    reply = {"in": ["reply", "waiting"], "match": {"reply": "text", "waiting": "self"}}
+    data = yaml.safe_load((NU / "root.yaml").read_text())
+    bp = nu_variant(
+        {"budget": {"seed": 1}},
+        Nu_Reply={**data["transitions"]["Nu_Reply"], **reply},
+    )
+    bp = replace_options(
+        bp, budget_places=("budget",), environment=("userIn",), mode=("always", 0, 0)
+    )
+    [deadlock, *_] = bp.proof.claims
+    assert deadlock.kind == "deadlock_free"
+    assert "budget_places" not in claim_options(bp, deadlock)
+    notes = verify_notes(bp, deadlock)
+    assert any(
+        n.startswith("budget_places is not passed: the names are not declared") for n in notes
+    )
+    assert not any("name-aware graph" in n and "budget_places" in n for n in notes)
+
+
 def replace_options(bp: Blueprint, **options: Any) -> Blueprint:
     from dataclasses import replace
 
@@ -1385,7 +1660,9 @@ def test_a_split_mint_node_that_takes_the_budget_still_passes_it() -> None:
 
 
 @requires_z3
-def test_a_budgeted_violation_on_the_name_aware_graph_stands_as_it_is() -> None:
+def test_a_budgeted_violation_on_the_name_aware_graph_stands_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # One budget token and two ordered turns: the second turn cannot start, so
     # deadlock_free is violated. libpetri decides it on its name-aware graph
     # (Route B), so it stands, with no second, budget-free verification.
@@ -1397,10 +1674,16 @@ def test_a_budgeted_violation_on_the_name_aware_graph_stands_as_it_is() -> None:
     }
     bp = nu_variant({"budget": {"seed": 1}}, Nu_Start=start)
     bp = replace_options(bp, budget_places=("budget",))
+    calls = spy_verify(monkeypatch)
     deadlock, *_ = verify_blueprint(bp)
     assert deadlock.violated
     assert deadlock.result.route == "nu-scg"
-    assert not any("budget_places is not used" in n for n in deadlock.notes), deadlock.notes
+    # The run's own notes only: no deferred or name-blind note on a decided violation.
+    assert deadlock.notes == verify_notes(bp, bp.proof.claims[0]), deadlock.notes
+    # Every claim is verified once, with the budget: the violation is not decided again.
+    assert all(budgeted for budgeted, _ in calls), calls
+    assert len(calls) == len(bp.proof.claims), calls
+    assert calls[0][1].is_violated()
 
 
 def test_a_claims_own_budget_places_lay_over_the_shared_ones() -> None:
@@ -1415,14 +1698,154 @@ def test_a_claims_own_budget_places_lay_over_the_shared_ones() -> None:
     assert shared["budget_places"] == ["job"]
 
 
-def test_a_budget_place_no_transition_takes_is_passed_with_a_note() -> None:
+UNTAKEN_NOTE = (
+    "budget place {} is taken by no transition in this net, so it marks no transition as "
+    "a mint; it is still passed, and changes how libpetri decides the claims"
+)
+
+
+def test_a_budget_place_no_transition_takes_is_still_passed() -> None:
+    # A child net that takes its names on ports takes no budget token, yet proves with
+    # its parent's budget declared (a 177-place net in the field): dropping it lost that.
     data = budget_net(budget=("budget", "spare"))
     data["places"]["spare"] = {"seed": 1}
     bp = parse_blueprint("n", data)
     [claim] = bp.proof.claims
     assert claim_options(bp, claim)["budget_places"] == ["budget", "spare"]
-    note = "budget place spare is consumed by no transition, so it bounds nothing"
-    assert note in verify_notes(bp, claim)
+    assert UNTAKEN_NOTE.format("spare") in verify_notes(bp, claim)
+    bp = replace_options(
+        nu_variant(
+            {"budget": {"seed": 1}}, claims=[{"place_bound": {"place": "reply", "bound": 2}}]
+        ),
+        budget_places=("budget",),
+    )
+    [claim] = bp.proof.claims
+    assert claim_options(bp, claim, 2)["budget_places"] == ["budget"]
+    assert UNTAKEN_NOTE.format("budget") in verify_notes(bp, claim)
+
+
+def test_an_untaken_budget_place_is_not_called_passed_when_the_budget_is_withheld() -> None:
+    # Nu_Copy puts a name down without taking or minting one, so the whole budget is
+    # withheld: the note on the untaken `spare` must not say it is still passed.
+    copy = {"in": ["due", "budget"], "out": "waiting", "node": "canned_reply"}
+    bp = nu_variant({"budget": {"seed": 1}, "spare": {"seed": 1}}, Nu_Copy=copy)
+    bp = replace_options(bp, budget_places=("budget", "spare"))
+    [claim, *_] = bp.proof.claims
+    assert "budget_places" not in claim_options(bp, claim)
+    notes = verify_notes(bp, claim)
+    assert UNTAKEN_NOTE.format("spare") not in notes, notes
+    assert any(n.startswith("budget_places is not passed") for n in notes), notes
+
+
+@requires_z3
+def test_a_budget_place_no_transition_takes_changes_the_route_not_the_verdict() -> None:
+    claims = [{"place_bound": {"place": "reply", "bound": b}} for b in (1, 2)]
+    bare = nu_variant({"budget": {"seed": 1}}, claims=claims)
+    budgeted = replace_options(bare, budget_places=("budget",))
+    # Over one turn both bounds are proven either way, by another route with the budget.
+    without, with_ = verify_blueprint(bare, 1), verify_blueprint(budgeted, 1)
+    assert all(p.proven for p in (*without, *with_))
+    assert {p.result.route for p in with_} != {p.result.route for p in without}
+
+
+def fallback_budget_net(bound: int) -> Blueprint:
+    """Nu_Fallback takes the budget and puts no name down, so the budget is passed.
+    Over two turns two replies can be on `reply`; with the budget a bound on it
+    leaves the name-aware graph."""
+    fallback = {"in": ["due", "budget"], "out": "fallback", "node": "canned_reply"}
+    bp = nu_variant(
+        {"budget": {"seed": 1}},
+        claims=[{"place_bound": {"place": "reply", "bound": bound}}],
+        Nu_Fallback=fallback,
+    )
+    return replace_options(bp, budget_places=("budget",))
+
+
+@requires_z3
+def test_a_violated_safety_claim_the_budget_left_unknown_is_decided_without_it() -> None:
+    # On the bound of 1 Z3 answers unknown on the name-coloured encoding whatever the
+    # timeout (60 s too), so 1 ms only keeps the budgeted run fast. Without the budget
+    # the name-aware graph finds the violation.
+    bp = fallback_budget_net(1)
+    [claim] = bp.proof.claims
+    assert claim_options(bp, claim, 2)["budget_places"] == ["budget"]
+    [p] = verify_blueprint(bp, 2, timeout_ms=1)
+    assert p.result.verdict == "violated", p.result.reason or p.result.report
+    assert p.result.route == "nu-scg", p.result.route
+    assert _BUDGET_UNKNOWN in p.notes, p.notes
+
+
+@requires_z3
+def test_the_budget_free_rerun_gets_the_same_options_as_the_budgeted_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The second, budget-free verification gets every keyword the first one got
+    # (assume_atomic_firing included) and the caller's verify options: only
+    # budget_places differs. nu_max_classes=1 truncates the budget-free name-aware
+    # graph, so the budgeted unknown stays; an uncapped rerun would find the violation.
+    from adk_libpetri.net import proofs
+
+    seen: list[dict[str, Any]] = []
+    verify = proofs.lp.verify
+
+    def spy(net: Any, prop: Any, **kwargs: Any) -> lp.VerificationResult:
+        seen.append(dict(kwargs))
+        return verify(net, prop, **kwargs)
+
+    monkeypatch.setattr(proofs.lp, "verify", spy)
+    bp = replace_options(fallback_budget_net(1), assume_atomic_firing=True)
+    [p] = verify_blueprint(bp, 2, timeout_ms=1, nu_max_classes=1)
+    first, second = seen
+    assert first["assume_atomic_firing"] is True
+    assert {k: v for k, v in first.items() if k != "budget_places"} == second
+    assert (second["nu_max_classes"], second["timeout_ms"]) == (1, 1)
+    assert p.result.verdict == "unknown", p.result.route
+    assert _BUDGET_UNKNOWN not in p.notes, p.notes
+
+
+class _Unknown:
+    """A budgeted unknown, as far as ``_verify`` and ``_stands`` read one."""
+
+    route = "structural"
+    report = ""
+    reason = "stub"
+    verdict = "unknown"
+
+    def is_proven(self) -> bool:
+        return False
+
+    def is_violated(self) -> bool:
+        return False
+
+
+@requires_z3
+def test_a_proven_safety_claim_the_budget_left_unknown_is_decided_without_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The stub stands in for the budgeted unknown: the real budgeted run proves this
+    # true bound of 2 as soon as Z3 has 2 ms. The run without the budget is real.
+    from adk_libpetri.net import proofs
+
+    bp = fallback_budget_net(2)
+    [claim] = bp.proof.claims
+    assert claim_options(bp, claim, 2)["budget_places"] == ["budget"]
+    calls: list[tuple[bool, Any]] = []
+    verify = proofs.lp.verify
+
+    def stub(net: Any, prop: Any, **kwargs: Any) -> Any:
+        budgeted = "budget_places" in kwargs
+        result = _Unknown() if budgeted else verify(net, prop, **kwargs)
+        calls.append((budgeted, result))
+        return result
+
+    monkeypatch.setattr(proofs.lp, "verify", stub)
+    [p] = verify_blueprint(bp, 2)
+    assert [(b, r.verdict) for b, r in calls] == [(True, "unknown"), (False, "proven")]
+    assert p.result is calls[1][1]
+    assert p.proven, p.result.reason or p.result.report
+    assert p.result.route == "nu-scg", p.result.route
+    assert _BUDGET_UNKNOWN in p.notes, p.notes
+    assert _NAME_BLIND not in p.notes, p.notes
 
 
 @requires_z3
@@ -1441,13 +1864,17 @@ def test_declared_budget_places_prove_a_bound_the_name_aware_graph_truncated() -
 
 
 @requires_z3
+@pytest.mark.parametrize("environment", ["always", {"bounded": 1}], ids=["always", "bounded"])
 @pytest.mark.parametrize(
     "claim", [{"joined_or_dead_lettered": "pending"}, "deadlock_free"], ids=["joined", "deadlock"]
 )
-def test_under_always_a_quiescence_claim_is_checked_without_the_budget(claim: Any) -> None:
+def test_under_injection_a_quiescence_claim_is_checked_without_the_budget(
+    claim: Any, environment: Any
+) -> None:
     # With the budget libpetri would send the truncated claim to its name-coloured
     # encoding, which does not model injection, and report the flat encoding's reason.
     data = budget_net()
+    data["prove"]["options"]["environment"] = {"job": environment, "userIn": environment}
     data["prove"]["claims"] = [claim]
     bp = parse_blueprint("n", data)
     [c] = bp.proof.claims
@@ -1458,25 +1885,199 @@ def test_under_always_a_quiescence_claim_is_checked_without_the_budget(claim: An
     assert any("budget_places is not passed for this claim" in n for n in p.notes), p.notes
 
 
-def two_mints(environment: Any, *, budget: bool = True, bound: int = 0) -> Blueprint:
-    """F1 and F2 mint different names, so J, which joins them by name, never fires."""
+@requires_z3
+def test_a_net_that_is_never_quiescent_is_proven_vacuously_only_once_the_analysis_closes() -> None:
+    # A takes only the env place, so it is always enabled and the net is never
+    # quiescent: deadlock_free holds vacuously, and libpetri proves it.
+    closed = {
+        "env": ["userIn"],
+        "places": {"userIn": {}, "x": {}},
+        "transitions": {"A": {"in": ["userIn"], "out": "x"}, "B": {"in": ["x"]}},
+        "prove": {"options": {"environment": {"userIn": "always"}}, "claims": ["deadlock_free"]},
+    }
+    [p] = verify_blueprint(parse_blueprint("n", closed))
+    assert p.proven, p.result.reason or p.result.report
+    assert "vacuous" in p.result.report.lower(), p.result.report
+    # An inhibitor disables A once x is marked, so the net rests: not vacuous.
+    closed["transitions"] = {"A": {"in": ["userIn"], "inhibit": ["x"], "out": "x"}}
+    for env in ("always", {"bounded": 1}):
+        closed["prove"]["options"]["environment"] = {"userIn": env}
+        [p] = verify_blueprint(parse_blueprint("n", closed))
+        assert p.result.verdict == "violated", (env, p.result.report)
+        assert "vacuous" not in p.result.report.lower(), p.result.report
+    # B_Answer takes only userIn too, but done grows on every arrival and truncates
+    # the name-aware graph: no vacuous proven, with or without the budget.
+    for budget in (("budget",), None):
+        data = budget_net(budget=budget)
+        data["prove"]["options"]["sinks"] = ["eventOut", "done"]
+        data["prove"]["claims"] = ["deadlock_free", {"joined_or_dead_lettered": "pending"}]
+        for q in verify_blueprint(parse_blueprint("n", data), nu_max_classes=200):
+            assert q.result.verdict == "unknown", (budget, q.label, q.result.report)
+            assert "truncated" in (q.result.reason or ""), q.result.reason
+
+
+@requires_z3
+@pytest.mark.parametrize(
+    "claim", ["deadlock_free", {"joined_or_dead_lettered": "reply"}], ids=["deadlock", "joined"]
+)
+def test_a_quiescence_claim_libpetri_refuses_before_any_route_gets_no_deferred_note(
+    claim: Any,
+) -> None:
+    # The inhibitor on B_Answer makes libpetri refuse the claim before any route runs
+    # (VER-004), and never read the budget: verifying without it gives the same reason.
+    reasons = []
+    two = {"arrivals": 2}
+    for budget in (("budget",), None):
+        data = budget_net(budget=budget)
+        data["prove"]["options"]["environment"] = {"job": two, "userIn": two}
+        data["prove"]["options"]["sinks"] = ["eventOut", "done"]
+        data["transitions"]["B_Answer"]["inhibit"] = ["pending"]
+        data["prove"]["claims"] = [claim]
+        [p] = verify_blueprint(parse_blueprint("n", data))
+        assert p.result.verdict == "unknown", p.result.report
+        assert p.result.route == "unavailable", p.result.route
+        assert "VER-004" in (p.result.reason or ""), p.result.reason
+        assert _DEFERRED not in p.notes, p.notes
+        reasons.append(p.result.reason)
+    assert reasons[0] == reasons[1], reasons
+
+
+def unbounded_mint(claim: Any, *, budget: bool) -> Blueprint:
+    """M mints A and B on every firing, without bound; J joins them by name. The
+    budget place no transition takes bounds nothing."""
+    options: dict[str, Any] = {"budget_places": ["budget"]} if budget else {}
+    return parse_blueprint(
+        "n",
+        {
+            "places": {"go": {"seed": 1}, "budget": {"seed": 1}, "A": S, "B": S, "done": {}},
+            "transitions": {
+                "M": {"in": ["go"], "out": {"and": ["go", "A", "B"]}, "mint": ["A", "B"]},
+                "J": {"in": ["A", "B"], "match": {"A": "self", "B": "self"}, "out": "done"},
+            },
+            "prove": {"options": options, "claims": [claim]},
+        },
+    )
+
+
+@requires_z3
+@pytest.mark.parametrize(
+    "claim", ["deadlock_free", {"joined_or_dead_lettered": "A"}], ids=["deadlock", "joined"]
+)
+def test_a_quiescence_claim_the_budget_does_not_bound_says_why_it_stays_unknown(
+    claim: Any,
+) -> None:
+    # The graph truncates; with the budget libpetri tries other routes, which leave it
+    # unknown too. With the budget the reason is libpetri's name-blind quiescence guard
+    # (NU-050), not the truncation; the note says where to look.
+    [without] = verify_blueprint(unbounded_mint(claim, budget=False), nu_max_classes=200)
+    assert without.result.verdict == "unknown"
+    assert "truncated" in (without.result.reason or ""), without.result.reason
+    assert not any(n.startswith(_DEFERRED) for n in without.notes), without.notes
+    [p] = verify_blueprint(unbounded_mint(claim, budget=True), nu_max_classes=200)
+    assert p.result.verdict == "unknown", p.result.report
+    assert "NU-050" in (p.result.reason or ""), p.result.reason
+    assert _DEFERRED in p.notes, p.notes
+
+
+def bounded_mint(claim: Any) -> Blueprint:
+    """M takes a budget token to mint A and B; J joins them by name and gives the token
+    back, so at most one pair is live: the budget bounds the names."""
+    return parse_blueprint(
+        "n",
+        {
+            "places": {"go": {"seed": 1}, "budget": {"seed": 1}, "A": S, "B": S, "done": {}},
+            "transitions": {
+                "M": {
+                    "in": ["go", "budget"],
+                    "out": {"and": ["go", "A", "B"]},
+                    "mint": ["A", "B"],
+                },
+                "J": {
+                    "in": ["A", "B"],
+                    "match": {"A": "self", "B": "self"},
+                    "out": {"and": ["done", "budget"]},
+                },
+            },
+            "prove": {"options": {"budget_places": ["budget"]}, "claims": [claim]},
+        },
+    )
+
+
+@requires_z3
+@pytest.mark.parametrize(
+    "claim", ["deadlock_free", {"joined_or_dead_lettered": "A"}], ids=["deadlock", "joined"]
+)
+def test_a_quiescence_claim_the_budget_bounds_is_proven_without_the_deferred_note(
+    claim: Any,
+) -> None:
+    # The graph truncates and libpetri hands the claim to its name-coloured encoding,
+    # which proves it from the budget. The report still says Route B was inconclusive,
+    # so the note must not claim the budget left the claim undecided.
+    [p] = verify_blueprint(bounded_mint(claim), nu_max_classes=200)
+    assert p.proven, p.result.report
+    assert p.result.route == "smt", p.result.route
+    assert "Route B inconclusive" in p.result.report
+    assert p.notes == (), p.notes
+
+
+@pytest.mark.parametrize("kind", ["deadlock_free", "joined_or_dead_lettered", "place_bound"])
+def test_only_a_budgeted_quiescence_unknown_gets_the_deferred_note(kind: Any) -> None:
+    claim = Claim(kind, kind)
+    unknown = cast(lp.VerificationResult, _Unknown())
+    want = (_DEFERRED,) if kind != "place_bound" else ()
+    assert _deferred(unknown, claim) == want
+    # The name-aware graph's own refusal, or none ran: the budget played no part.
+    for route in ("nu-scg", "unavailable"):
+        refused = _Unknown()
+        refused.route = route
+        assert _deferred(cast(lp.VerificationResult, refused), claim) == ()
+    # A decided verdict gets no note: the budget decided it.
+    assert _deferred(cast(lp.VerificationResult, _Violated()), claim) == ()
+
+
+class _Violated(_Unknown):
+    """A budgeted violated, as far as ``_deferred`` reads one."""
+
+    verdict = "violated"
+
+    def is_violated(self) -> bool:
+        return True
+
+
+def two_mints(
+    environment: Any, *, budget: bool = True, bound: int = 0, spin: bool = False
+) -> Blueprint:
+    """F1 and F2 mint different names, so J, which joins them by name, never fires.
+    ``spin`` adds Spin, which fills the unit place ``spill`` without bound."""
     options: dict[str, Any] = {"environment": {"job": environment, "job2": environment}}
     if budget:
         options["budget_places"] = ["budget"]
+    places: dict[str, Any] = {
+        "job": {},
+        "job2": {},
+        "budget": {"seed": 2},
+        "A": S,
+        "B": S,
+        "done": {},
+    }
+    transitions: dict[str, Any] = {
+        "F1": {"in": ["job", "budget"], "out": "A", "mint": ["A"]},
+        "F2": {"in": ["job2", "budget"], "out": "B", "mint": ["B"]},
+        "J": {
+            "in": ["A", "B"],
+            "match": {"A": "self", "B": "self"},
+            "out": {"and": ["budget", "done"]},
+        },
+    }
+    if spin:
+        places["spill"] = {}
+        transitions["Spin"] = {"in": ["job2"], "out": "spill"}
     return parse_blueprint(
         "n",
         {
             "env": ["job", "job2"],
-            "places": {"job": {}, "job2": {}, "budget": {"seed": 2}, "A": S, "B": S, "done": {}},
-            "transitions": {
-                "F1": {"in": ["job", "budget"], "out": "A", "mint": ["A"]},
-                "F2": {"in": ["job2", "budget"], "out": "B", "mint": ["B"]},
-                "J": {
-                    "in": ["A", "B"],
-                    "match": {"A": "self", "B": "self"},
-                    "out": {"and": ["budget", "done"]},
-                },
-            },
+            "places": places,
+            "transitions": transitions,
             "prove": {
                 "options": options,
                 "claims": [{"place_bound": {"place": "done", "bound": bound}}],
@@ -1494,16 +2095,74 @@ def test_a_name_blind_violation_with_a_budget_is_decided_again_without_it(
     # encoding does not model injection): its run joins F1's name with F2's.
     [p] = verify_blueprint(two_mints(environment))
     assert p.proven, p.result.reason or p.result.report
-    assert any("budget_places is not used for this verdict" in n for n in p.notes), p.notes
+    assert p.notes == (_NAME_BLIND,), p.notes
     # A proven with the budget stands as it is.
     [bounded] = verify_blueprint(two_mints(environment, bound=1))
     assert bounded.proven
-    assert not any("budget_places is not used" in n for n in bounded.notes)
-    # A true violation stays violated: budget_net's bound of 1 is broken. libpetri finds
-    # it name-blind with the budget, and the run without the budget finds it by name.
-    [violated] = verify_blueprint(parse_blueprint("n", budget_net(bound=1)))
-    assert violated.violated
-    assert any("budget_places is not used for this verdict" in n for n in violated.notes)
+    assert bounded.notes == (), bounded.notes
+
+
+@requires_z3
+@pytest.mark.parametrize("environment", ["always", {"bounded": 1}], ids=["always", "bounded"])
+def test_a_name_blind_violation_the_rerun_cannot_decide_stays_unknown(environment: Any) -> None:
+    # done stays empty (F1 and F2 mint different names, so J never fires). With the
+    # budget, libpetri's name-blind run joins F1's name with F2's and reports violated.
+    # The run without the budget truncates on Spin's unbounded spill, and that unknown
+    # stands: keeping the budgeted violated would be a false verdict.
+    [p] = verify_blueprint(two_mints(environment, spin=True))
+    assert p.result.verdict == "unknown", p.result.report
+    assert "truncated" in (p.result.reason or ""), p.result.reason
+    assert _NAME_BLIND in p.notes, p.notes
+
+
+def reset_net() -> Blueprint:
+    """``budget_net(bound=1)`` with B_Clear, whose reset arc on the coloured ``reply``
+    keeps libpetri off its name-coloured encoding; the name-aware graph declines it
+    too, so without the budget the claim is unknown."""
+    data = budget_net(bound=1)
+    data["places"]["clear"] = {}
+    data["env"] = ["job", "clear"]
+    data["transitions"]["B_Clear"] = {"in": ["clear"], "out": "done", "reset": ["reply"]}
+    arrivals = {"arrivals": 3}
+    data["prove"]["options"]["environment"] = {
+        "job": arrivals,
+        "userIn": arrivals,
+        "clear": arrivals,
+    }
+    data["prove"]["options"]["assume_atomic_firing"] = True
+    return parse_blueprint("n", data)
+
+
+@requires_z3
+def test_a_true_name_blind_violation_the_rerun_cannot_decide_comes_back_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With the budget, two B_Start break the bound name-blind on a run that joins
+    # nothing: a true violation. verify does not read libpetri's counterexample to tell
+    # such a run from one that joins two names, so it decides the claim again without
+    # the budget, where the reset arc leaves it unknown, and keeps that.
+    calls = spy_verify(monkeypatch)
+    [p] = verify_blueprint(reset_net())
+    assert [(budget, r.verdict) for budget, r in calls] == [(True, "violated"), (False, "unknown")]
+    assert p.result is calls[1][1]
+    assert _NAME_BLIND in p.notes, p.notes
+
+
+@requires_z3
+def test_a_budgeted_unknown_the_rerun_cannot_decide_stays_as_it_is(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = spy_verify(monkeypatch)
+    # 1 ms: the budgeted run times out, and the run without the budget is unknown too
+    # (the reset arc). Its result is libpetri's budget-free one, whose reason can ask for
+    # the budget place the blueprint declares; at 1 ms both reasons may read the same,
+    # so the identity check tells the two results apart.
+    [p] = verify_blueprint(reset_net(), timeout_ms=1)
+    assert p.result.verdict == "unknown", p.result.report
+    assert [budget for budget, _ in calls] == [True, False], "not verified again without it"
+    assert p.result is calls[0][1]
+    assert "budget place" not in (p.result.reason or ""), p.result.reason
+    assert _BUDGET_UNKNOWN not in p.notes and _NAME_BLIND not in p.notes, p.notes
 
 
 @requires_z3

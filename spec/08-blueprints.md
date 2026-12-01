@@ -66,7 +66,9 @@ config; ADK's loader builds it and the node serves it under the stock
 - **NET-011** `prove:` runs one `verify()` per claim (`deadlock_free`,
   `place_bound`, `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered`)
   on the composed net, with shared options and per-claim options laid over
-  them. `verify(k=N)` replaces the `arrivals` bounds and the number of turns.
+  them, and a second without `budget_places` when the budgeted result does
+  not stand. The caller's verify options apply to each call. `verify(k=N)`
+  replaces the `arrivals` bounds and the number of turns.
   With no `environment` the inputs come turn by turn (the next after an answer
   and the turn's node runs): one turn for a safety claim, two for
   `deadlock_free` and `joined_or_dead_lettered`. Every `env:` place, and for a
@@ -78,11 +80,14 @@ config; ADK's loader builds it and the node serves it under the stock
   without taking one is a declared mint, and no `match:` transition takes a
   key place with `all` or `at_least`. Under an `always` or `bounded`
   environment it is not passed for `deadlock_free` or
-  `joined_or_dead_lettered`, with a note. A violated claim that libpetri
-  decided with the budget but not by name (no name-aware graph and no
-  name-coloured encoding) is verified again without the budget, with a note.
-  `on_load: true` fails the load on a
-  claim not proven. A violated claim is reported as violated, not as an error.
+  `joined_or_dead_lettered`, with a note. A budget place no transition takes
+  is still passed, with a note. A violated claim that libpetri decided with
+  the budget but not by name (no name-aware graph and no name-coloured
+  encoding) is verified again without the budget, and that verdict is kept,
+  with a note. A safety claim left unknown with the budget is verified again
+  without it, and that verdict is kept, with a note, when it is proven or
+  violated. `on_load: true` fails the load on a claim not proven. A violated
+  claim is reported as violated, not as an error.
 - **NET-012** The CLI: `adk-libpetri check FILE` validates and builds a
   blueprint without Z3; `adk-libpetri verify FILE [--k N] [--recursive]`
   prints each claim's verdict, exits nonzero on a violated claim, and with

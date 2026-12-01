@@ -207,26 +207,31 @@ signalled by the runner. Toolsets and instruction providers are rejected.
 
 `prove: {options, claims, on_load}`. Claims are `deadlock_free`,
 `place_bound`, `unreachable`, `mutual_exclusion` and
-`joined_or_dead_lettered`, each one libpetri
-`verify()` call, each with an optional `label` and `options` laid over the
-shared ones key by key. Options are `initial_marking`, `environment`
-(`always`, `arrivals`, `bounded`; one mode for all places), `sinks`,
-`sinks_when`, `assume_atomic_firing`, `assume_atomic_nodes` and
-`budget_places` (libpetri's NU-040 budget, passed unless a transition takes
-a budget token and puts down a name it neither took nor mints, since libpetri
-reads that name as fresh, or a `match:` transition takes a key place with
+`joined_or_dead_lettered`, each one libpetri `verify()` call (two when a
+budgeted result is decided again without `budget_places`; the caller's verify
+options, such as `total_budget_ms`, apply to each call), each with an
+optional `label` and `options` laid over the shared ones key by key. Options
+are `initial_marking`, `environment` (`always`, `arrivals`, `bounded`; one
+mode for all places), `sinks`, `sinks_when`, `assume_atomic_firing`,
+`assume_atomic_nodes` and `budget_places` (libpetri's NU-040 budget, passed
+only when the names are declared, and not when a transition takes a budget
+token and puts down a name it neither took nor mints as a declared mint (a
+`mint:` verify leaves out over an error branch or timeout counts as none),
+since libpetri reads that name as fresh, or when a `match:` transition takes a key place with
 `all` or `at_least`, since name-blind libpetri drains every name's tokens
-there and a proven could be false; a violated safety claim that libpetri decided
-name-blind with the budget, under an `always` or `bounded` environment, is
-decided again without it). With no
-`environment`, the inputs come as a session's turns do: `userIn` holds one
-input, and the next arrives only after an answer is on `eventOut` and no
-node run is in flight (a verification-only `turn:next`; each node transition
-is split into its start and a `complete:T:run` deposit, in the shape of
-libpetri's own completion step, which VER-004 never splits again; each start
-holds a `turn:quiet:T` token of its own, so the runs of different nodes stay
-independent for VER-024's partial-order reduction). A safety
-claim covers one turn,
+there and a proven could be false; a budget place no transition takes is
+still passed (it marks no mint); under an `always` or `bounded` environment
+it is not passed for `deadlock_free` or `joined_or_dead_lettered`; a
+violated safety claim that libpetri decided with the budget but not by name
+is decided again without it, as is a safety claim the budget leaves
+unknown). With no `environment`, the inputs come as a session's turns do:
+`userIn` holds one input, and the next arrives only after an answer is on
+`eventOut` and no node run is in flight (a verification-only `turn:next`;
+each node transition is split into its start and a `complete:T:run` deposit,
+in the shape of libpetri's own completion step, which VER-004 never splits
+again; each start holds a `turn:quiet:T` token of its own, so the runs of
+different nodes stay independent for VER-024's partial-order reduction). A
+safety claim covers one turn,
 `deadlock_free` and `joined_or_dead_lettered` two, and `k` sets the number
 for both. On a net with `match:`, the mint transitions, the places that
 carry a name to a key and libpetri's extended fragment are derived from

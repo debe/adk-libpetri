@@ -1,8 +1,13 @@
 """``prove:``: a blueprint's claims, checked by ``libpetri.verify`` (``@experimental``).
 
 Each claim is one ``verify()`` call on the blueprint's structure (actions are
-never run). Its options are the shared ``prove.options`` with the claim's own
-``options`` laid over them key by key.
+never run), and a second, without ``budget_places``, when :func:`_verify` does
+not keep the budgeted result (a violated run libpetri did not find by name,
+or an unknown safety claim). The caller's ``verify_options``
+(``timeout_ms``, ``total_budget_ms``) apply to each call, so a claim verified
+twice may take up to twice ``total_budget_ms``. A claim's options are the
+shared ``prove.options`` with the claim's own ``options`` laid over them key by
+key.
 
 * **initial marking** -- the blueprint's seeds (``turnPermit`` included),
   then ``initial_marking`` place by place.
@@ -497,6 +502,11 @@ def _key_breaks(g: _Graph) -> list[str]:
     return broken
 
 
+# What a broken name chain costs, in words true with or without budget_places: the
+# notes here never say what a budget decides (_budget and _verify say that).
+_NOT_BY_NAME = "libpetri cannot decide the claims by name"
+
+
 def _relay_notes(g: _Graph) -> list[str]:
     """A note for each join output that leads to a key without a ``relay:``."""
     notes: list[str] = []
@@ -508,8 +518,8 @@ def _relay_notes(g: _Graph) -> list[str]:
             where = f"which is {j}'s key" if q == o else f"which reaches {j}'s key {q}"
             notes.append(
                 f"{t.name} puts its token on {o}, {where}, but does not relay the name it "
-                "joined there, so that name is not followed to the key and the claims stay "
-                f"unknown; add relay: {{{o}: {field}}} to {t.name}"
+                f"joined there, so that name is not followed to the key and {_NOT_BY_NAME}; "
+                f"add relay: {{{o}: {field}}} to {t.name}"
             )
     return notes
 
@@ -552,8 +562,8 @@ def _mint_verdict(g: _Graph, t: TransitionSpec) -> tuple[_MintKind, str]:
             "note",
             f"{t.name} is a join and mints into {shown}, which {verb} a name a join keys: "
             "libpetri gives a join no mint role and reads that output as a re-mint "
-            "(NU-010, NU-054), so the claims stay unknown; mint the new name "
-            "in a plain transition after the join",
+            f"(NU-010, NU-054), so {_NOT_BY_NAME}; mint the new name in a plain "
+            "transition after the join",
         )
     taken = sorted(g.ins[t.name] & g.coloured) if t.match is None else []
     if taken and not minted & g.coloured:
@@ -587,21 +597,17 @@ def _mint_verdict(g: _Graph, t: TransitionSpec) -> tuple[_MintKind, str]:
     return (
         "note",
         f"{t.name} is not declared to mint, so the names it starts are not told "
-        "apart and the claims stay unknown: " + "; ".join(parts),
+        f"apart and {_NOT_BY_NAME}: " + "; ".join(parts),
     )
 
 
 def _outside_note(p: str) -> str:
     # A name from outside: libpetri refuses every claim it would decide by name
     # (VER-006), and a mint: on the transition that takes it would not change that.
-    # With budget_places a safety claim skips the name-aware graph and is decided
-    # name-blind.
     return (
         f"{p} is an env: place, and a join keys on the name its tokens carry: verify "
-        "cannot assume a name from outside is fresh (VER-006), so it decides no claim "
-        "by name: deadlock_free and joined_or_dead_lettered stay unknown, and so does "
-        "every other claim unless budget_places is declared, which decides a safety "
-        "claim name-blind; mint the name in the net, and carry the outside value in "
+        "cannot assume a name from outside is fresh (VER-006), so libpetri decides no "
+        "claim by name; mint the name in the net, and carry the outside value in "
         "another field"
     )
 
@@ -682,8 +688,8 @@ def _missing_mint_notes(g: _Graph, outside: list[str]) -> list[str]:
     nodes that only pass the name on."""
     return [
         f"{start} has no mint:, yet its tokens reach the join keys {', '.join(sorted(qs))}: "
-        "they hold no fresh name, so the joins cannot tell them apart and the claims "
-        "stay unknown (libpetri's reason may also name a node that only passes "
+        f"they hold no fresh name, so the joins cannot tell them apart and {_NOT_BY_NAME} "
+        "(libpetri's reason may also name a node that only passes "
         f"the name on, which needs no mint:); {_missing_mint_fix(g, start)}"
         for start, qs in sorted(_starts(g, outside).items())
     ]
@@ -805,7 +811,8 @@ def _nu_kwargs(
     """The ν keywords for ``libpetri.verify`` (:func:`names`), and their notes.
 
     ``injecting``: the claim is a quiescence claim under an ``always`` or
-    ``bounded`` environment, where a budget cannot decide it.
+    ``bounded`` environment, where a budget cannot decide it. Its note applies
+    only when the names are declared; otherwise :func:`_budget` says why.
     """
     nu = names(bp)
     if nu is None:
@@ -821,15 +828,15 @@ def _nu_kwargs(
         kwargs["mint_transitions"] = [f"complete:{t}:run" if t in split else t for t in nu.mints]
         kwargs["fragment_mode"] = "extended"
         kwargs["carrier_places"] = list(nu.carriers)
-    if o.budget_places and injecting:
+    if o.budget_places and injecting and nu.declared:
         # libpetri would hand the claim its name-aware graph left unknown to the
         # name-coloured encoding, which does not model injection: the flat
         # encoding's reason would replace the graph's.
         notes.append(
             "budget_places is not passed for this claim: under an always or bounded "
             "environment libpetri's name-coloured encoding does not apply to deadlock_free "
-            "or joined_or_dead_lettered (VER-006), so a budget cannot decide it, and the "
-            "name-aware graph's own reason is kept"
+            "or joined_or_dead_lettered (VER-006), so a budget cannot decide it: the "
+            "name-aware graph decides it alone, or keeps its own reason"
         )
     elif o.budget_places:
         budget, budget_notes = _budget(bp, o.budget_places, nu)
@@ -847,6 +854,9 @@ def _budget(bp: Blueprint, places: tuple[str, ...], nu: Names) -> tuple[list[str
     writes there is read as a fresh name. One that takes a name is read as a join
     or a relay (NU-051) whatever the budget. So the budget is passed only when
     every consumer that puts a name down without taking one is a declared mint.
+    A budget place no transition takes is still passed: it marks no mint, and it
+    still changes how libpetri decides the claims (a child net that takes its
+    names on ports is proven with it and not without).
 
     Nor is it passed where a join takes a key place with ``all`` or ``at_least``:
     with a budget libpetri keeps the name-blind verdict of a safety claim it cannot
@@ -870,27 +880,55 @@ def _budget(bp: Blueprint, places: tuple[str, ...], nu: Names) -> tuple[list[str
     coloured = {p.name for m in joins for p, _ in (*m.keys, *m.relay_to)} | set(nu.carriers)
     mints = set(nu.mints)
     ins = {t.name: {i.place.name for i in t.inputs} for t in spec.transitions}
-    notes: list[str] = []
     copying: list[str] = []
+    untaken: list[str] = []
     for place in places:
         consumers = [t for t in spec.transitions if place in ins[t.name]]
         if not consumers:
-            notes.append(f"budget place {place} is consumed by no transition, so it bounds nothing")
+            untaken.append(place)
+            continue
         copying += [
             t.name
             for t in consumers
             if t.name not in mints and _outs(t) & coloured and not ins[t.name] & coloured
         ]
     if copying:
-        shown = ", ".join(sorted(set(copying)))
-        notes.append(
-            "budget_places is not passed: libpetri reads a transition that takes a budget "
-            "token, and puts down names without taking one, as minting them (NU-040), but "
-            f"{shown} does not mint them; take the budget in the transition that mints, or "
-            "add the names to its mint:"
-        )
-        return [], notes
+        return [], _copying(bp, copying)
+    notes = [
+        f"budget place {place} is taken by no transition in this net, so it marks "
+        "no transition as a mint; it is still passed, and changes how libpetri "
+        "decides the claims"
+        for place in untaken
+    ]
     return list(places), notes
+
+
+def _copying(bp: Blueprint, copying: list[str]) -> list[str]:
+    """The notes for budget consumers that put names down, take none and are not
+    declared mints. One with a ``mint:`` was left out by its own note (an error
+    branch or timeout that marks a place a join keys, which ``mint:`` cannot name),
+    so adding to its ``mint:`` is no remedy for it."""
+    head = (
+        "budget_places is not passed: libpetri reads a transition that takes a budget "
+        "token, and puts down names without taking one, as minting them (NU-040)"
+    )
+    declared = {t for t, f in _flows(bp).items() if f.mints}
+    refused = sorted({t for t in copying if t in declared})
+    plain = sorted({t for t in copying if t not in declared})
+    notes = []
+    if refused:
+        rest = ", ".join(plain)
+        then = f"; {rest} still keeps it out" if plain else ", then the budget is passed"
+        notes.append(
+            f"{head}, and {', '.join(refused)} has a mint: that verify does not declare "
+            f"(see its note); fix what that note names{then}"
+        )
+    if plain:
+        notes.append(
+            f"{head}, but {', '.join(plain)} does not mint them; take the budget in the "
+            "transition that mints, or add the names to its mint:"
+        )
+    return notes
 
 
 def _drains(spec: NetSpec) -> list[str]:
@@ -986,7 +1024,8 @@ def claim_options(bp: Blueprint, claim: Claim, k: int | None = None) -> dict[str
     """The keywords ``claim``'s first ``libpetri.verify`` call gets, on :func:`claim_spec`.
 
     A budgeted claim that libpetri finds violated without following names is
-    decided again without ``budget_places`` (:func:`_verify`).
+    decided again without ``budget_places``, and so is a budgeted safety claim it
+    leaves unknown (:func:`_verify`).
     """
     return _run(bp, claim, k).kwargs
 
@@ -1026,8 +1065,11 @@ def _built(spec: NetSpec) -> lp.BuiltNet:
 
 @experimental
 def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any) -> list[NetProof]:
-    """One ``verify()`` per ``prove:`` claim, in order (see the module docstring)."""
+    """One ``verify()`` per ``prove:`` claim, in order, and a second without
+    ``budget_places`` where :func:`_verify` decides it again; ``verify_options``
+    apply to each call (see the module docstring)."""
     nets: dict[bool, lp.BuiltNet] = {}
+    # turn_spec keeps a split join's name on its start, where the join takes its tokens.
     proofs: list[NetProof] = []
     for c in bp.proof.claims:
         run = _run(bp, c, k)
@@ -1044,10 +1086,30 @@ def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any)
 _NAME_BLIND = (
     "budget_places is not used for this verdict: with it, libpetri decided the claim "
     "name-blind (under an always or bounded environment, or where the name-coloured "
-    "encoding does not apply), where a violated run may join two different names (NU-050); "
-    "a proven with the budget would stand (budget_places is not passed where a join takes "
-    "a key place with all or at_least)"
+    "encoding does not apply), where a violated run may join two different names "
+    "(NU-050); a proven with the budget, or a violation libpetri found by name, would "
+    "stand (budget_places is not passed where a join takes a key place with all or "
+    "at_least)"
 )
+
+_BUDGET_UNKNOWN = (
+    "budget_places is not used for this verdict: with it, libpetri left the safety claim "
+    "unknown (the budget takes it off the name-aware graph), and without it the claim is "
+    "decided"
+)
+
+_DEFERRED = (
+    "budget_places did not decide this claim either: libpetri's reason may be its "
+    "name-blind quiescence guard's; its report (result.report in the Python API, "
+    "not printed by the CLI) lists the routes it tried, and where the name-aware "
+    "graph ran and was truncated, verifying without budget_places gives that "
+    "graph's own reason"
+)
+
+_QUIESCENCE = ("deadlock_free", "joined_or_dead_lettered")
+
+# Routes whose budgeted quiescence unknown the budget played no part in (_deferred).
+_REFUSING_ROUTES = ("unavailable", "nu-scg")
 
 
 def _verify(
@@ -1057,16 +1119,60 @@ def _verify(
 
     With ``budget_places`` libpetri keeps a safety claim off its name-aware graph.
     Where its name-coloured encoding does not apply either (an environment that
-    injects, VER-006), it decides the claim name-blind: a proven is sound
-    (:func:`_budget` keeps the budget out where a join takes a key place with
-    ``all`` or ``at_least``), a violated may join two different names. Such a
-    violated is decided again without the budget, by name or as unknown.
+    injects, a name from an ``env:`` place, an arc it does not encode), it
+    decides the claim name-blind: a proven is sound (:func:`_budget` keeps the
+    budget out where a join takes a key place with ``all`` or ``at_least``). A
+    violated run found that way may join two different names, so only a proven
+    or a violation libpetri found by name (:func:`_by_name`) stands; any other
+    violated is decided again without the budget, by name or as unknown. So is an
+    unknown safety claim, since the name-aware graph may decide what the budget
+    left unknown; the budgeted unknown stays when it does not. Reading libpetri's
+    counterexample to keep more name-blind violations would tie the verdict to its
+    internals, so a true one may come back unknown instead.
     """
     result = lp.verify(net, _property(c), **run.kwargs, **verify_options)
-    if "budget_places" not in run.kwargs or not result.is_violated() or _by_name(result):
+    if "budget_places" not in run.kwargs:
         return result, run.notes
+    if _stands(result, c):
+        return result, (*run.notes, *_deferred(result, c))
     kwargs = {key: v for key, v in run.kwargs.items() if key != "budget_places"}
-    return lp.verify(net, _property(c), **kwargs, **verify_options), (*run.notes, _NAME_BLIND)
+    blind = lp.verify(net, _property(c), **kwargs, **verify_options)
+    if result.is_violated():
+        return blind, (*run.notes, _NAME_BLIND)
+    if blind.is_proven() or blind.is_violated():
+        return blind, (*run.notes, _BUDGET_UNKNOWN)
+    return result, run.notes
+
+
+def _stands(result: lp.VerificationResult, c: Claim) -> bool:
+    """Whether :func:`_verify` keeps a budgeted ``result`` as it is: a proven, a
+    violation found by name, or an unknown quiescence claim. Such an unknown is either
+    the name-aware graph's own refusal or a truncation libpetri already handed to its
+    other routes, so a second run would not decide it; it may get a note,
+    :func:`_deferred`."""
+    if result.is_proven():
+        return True
+    if result.is_violated():
+        return _by_name(result)
+    return c.kind in _QUIESCENCE
+
+
+def _deferred(result: lp.VerificationResult, c: Claim) -> tuple[str, ...]:
+    """The note for a budgeted quiescence claim left unknown. libpetri's reason may be
+    its name-blind guard's, so the note says where, in the Python API, the routes can
+    be found, and how to get the name-aware graph's reason, without reading libpetri's
+    report, whose wording is libpetri's to change. A result with route
+    ``"unavailable"`` gets no note: libpetri refused before any route ran (VER-004,
+    VER-006, a declaration refusal) and never reached the budget, so a run without it
+    gives the same reason. Nor does one with route ``"nu-scg"``: with a budget
+    declared, libpetri hands a truncated quiescence claim to its other routes (NU-053)
+    and never returns it from the name-aware graph, so a ``"nu-scg"`` unknown is that
+    graph's own refusal (for example VER-006's, of a name from an ``env:`` place),
+    which a run without the budget gives again."""
+    undecided = not (result.is_proven() or result.is_violated())
+    if c.kind in _QUIESCENCE and result.route not in _REFUSING_ROUTES and undecided:
+        return (_DEFERRED,)
+    return ()
 
 
 def _by_name(result: lp.VerificationResult) -> bool:

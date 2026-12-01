@@ -545,7 +545,10 @@ class PetriNet(NetNodeBase):
         return self._blueprint.spec
 
     def verify(self, k: int | None = None, **verify_options: Any) -> list[NetProof]:
-        """Check the ``prove:`` claims, one ``libpetri.verify`` each.
+        """Check the ``prove:`` claims, one ``libpetri.verify`` each (two where a
+        budgeted claim is decided again without ``budget_places``).
+        ``verify_options`` go to every call, so ``total_budget_ms`` caps each
+        call, not the claim.
 
         ``k`` replaces the number of turns and every ``arrivals`` bound; ``None``
         keeps the claims' own (one turn for a safety claim, two for
