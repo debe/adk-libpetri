@@ -68,8 +68,8 @@ async def test_cheap_path_commits_when_validation_passes_slow_discarded(
     event, at = run.answer()
     assert event.output is not None
     assert event.output.branch_id == "cheap"
-    # The validated cheap answer does not wait for the pre-warmed slow path.
-    assert at < slow, f"answer after {at:.3f}s; a cheap commit means < {slow}s"
+    # The validated cheap answer does not wait for the pre-warmed slow path, which
+    # returns only after the validation (agent.Config.validated).
     assert at < run.node_run_at("slow")
 
     # Drained after slow finished: one commit, and slow's late answer was dropped.
@@ -87,11 +87,9 @@ async def test_slow_path_commits_when_validation_fails(orch: OrchestratorLoop, a
     event, at = run.answer()
     assert event.output is not None
     assert event.output.branch_id == "slow"
-    # Pre-warmed: the fallback ran alongside cheap, so a failed turn costs about the
-    # slow path alone, not cheap plus slow as sequential routes do.
-    assert slow <= at < cheap + slow, (
-        f"answer after {at:.3f}s; pre-warm means < {cheap + slow:.2f}s"
-    )
+    # Pre-warmed: the fallback ran alongside cheap. cheap returns only once slow has
+    # started (agent.Config.slow_started), so in sequence this turn would fail.
+    assert at >= slow
 
     assert [e.output.text for e in run.egress] == ["answer from slow"]
     assert run.final.count("committed") == 1

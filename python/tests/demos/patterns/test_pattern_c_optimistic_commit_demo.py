@@ -52,6 +52,7 @@ does; the runner is then drained so a discarded slow path finishes and drains.
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
@@ -159,6 +160,13 @@ def opt_actions(
     *, cheap_score: int, slow_score: int, cheap_delay: float, slow_delay: float
 ) -> dict[str, Action]:
     passes: Callable[[BranchResult], bool] = lambda r: r.score >= THRESHOLD  # noqa: E731
+    # The paths wait on each other, not on the clock: cheap returns only once slow has
+    # started (so slow was pre-warmed), and slow only once cheap's result is validated.
+    slow_started, validated = threading.Event(), threading.Event()
+
+    async def wait(event: threading.Event, what: str) -> None:
+        if not await asyncio.to_thread(event.wait, 10):
+            raise RuntimeError(f"waited 10 s for {what}")
 
     def start(ctx: Ctx) -> None:
         ctx.input(C.USER_IN)
@@ -168,13 +176,19 @@ def opt_actions(
     def branch(name: str, score: int, delay: float, trigger: Place, done: Place) -> Action:
         async def run(ctx: Ctx) -> None:
             ctx.input(trigger)
+            if name == "slow":
+                slow_started.set()
+                await on_loop(wait(validated, "cheap's result to be validated"))
             await on_loop(asyncio.sleep(delay))  # the stand-in for an LLM call
+            if name == "cheap":
+                await on_loop(wait(slow_started, "slow to start while cheap runs"))
             ctx.output(done, BranchResult(name, f"answer from {name}", score))
 
         return run
 
     def validate(ctx: Ctx) -> None:
         result = ctx.input(CHEAP_DONE)
+        validated.set()
         # The only place that decides pass versus fail; the commits are gated
         # purely on which verdict place this marks.
         ctx.signal(VALIDATION_PASSED if passes(result) else VALIDATION_FAILED)
@@ -238,8 +252,8 @@ async def test_cheap_path_commits_when_validation_passes_slow_discarded(
 
     [event] = run.authored_by(AGENT)
     assert text_of(event) == "answer from cheap"
-    # The validated cheap answer does not wait for the pre-warmed slow path.
-    assert run.elapsed < slow, f"turn took {run.elapsed:.3f}s; a cheap commit means < {slow}s"
+    # The validated cheap answer does not wait for the pre-warmed slow path: slow
+    # returns only after the validation, and its late answer is discarded below.
 
     # Drained after slow finished: one commit, and slow's late answer was dropped.
     assert [text_of(e) for e in run.egress] == ["answer from cheap"]
@@ -257,11 +271,9 @@ async def test_slow_path_commits_when_validation_fails(orch: OrchestratorLoop) -
 
     [event] = run.authored_by(AGENT)
     assert text_of(event) == "answer from slow"
-    # Pre-warmed: the fallback ran alongside cheap, so a failed turn costs about the
-    # slow path alone, not cheap plus slow as the foil's sequential routes do.
-    assert slow <= run.elapsed < cheap + slow, (
-        f"turn took {run.elapsed:.3f}s; pre-warm means < {cheap + slow:.2f}s"
-    )
+    # Pre-warmed: the fallback ran alongside cheap. cheap returns only once slow has
+    # started, so the foil's sequential routes could not answer this turn.
+    assert run.elapsed >= slow
 
     assert [text_of(e) for e in run.egress] == ["answer from slow"]
     assert run.final.count(COMMITTED.name) == 1
