@@ -465,17 +465,15 @@ function render(): void {
   const tabFocused = document.activeElement?.closest('.tabs') != null;
   dispose();
   const r = route();
-  const s = data.showcases.find((x) => x.slug === r.slug) ?? data.showcases[0];
-  if (s === undefined) return;
+  const s = data.showcases.find((x) => x.slug === r.slug);
+  if (s === undefined) {
+    home();
+    return;
+  }
   const modes = [...s.tracks.map((t) => ({ id: t.id as string, title: t.id === 'counterexample' ? 'Replay the counterexample' : 'Replay a turn' })), { id: 'play', title: 'Play it yourself' }];
   const mode = modes.find((m) => m.id === r.mode)?.id ?? modes[0]?.id ?? 'play';
 
-  document.querySelectorAll('.nets a').forEach((a) => {
-    const on = a.getAttribute('data-slug') === s.slug;
-    a.classList.toggle('current', on);
-    if (on) a.setAttribute('aria-current', 'page');
-    else a.removeAttribute('aria-current');
-  });
+  markCurrent(s.slug);
   const canvasBox = h('div', { class: 'canvas' });
   const canvas = mountCanvas(data.svgs[s.svg] ?? '', s.title);
   canvasBox.append(canvas.svg);
@@ -502,8 +500,59 @@ function render(): void {
     : replay(s, track, canvas, side, caption, controls, r.at);
 }
 
+function markCurrent(slug: string): void {
+  document.querySelectorAll('.nets a').forEach((a) => {
+    const on = a.getAttribute('data-slug') === slug;
+    a.classList.toggle('current', on);
+    if (on) a.setAttribute('aria-current', 'page');
+    else a.removeAttribute('aria-current');
+  });
+}
+
+/** The first sentence of a blurb, for a card. */
+function lead(text: string): string {
+  const end = text.search(/\.\s/);
+  return end < 0 ? text : text.slice(0, end + 1);
+}
+
+/** The landing view: what adk-libpetri is, what the page does, how to read a net. */
+function home(): void {
+  markCurrent('');
+  dispose = () => {};
+  const cards = data.showcases.map((s) =>
+    h('a', { class: 'card', href: `#${s.slug}` },
+      h('span', { class: 'card__title' }, s.title, h('span', { class: 'dots' }, s.claims.map((c) => h('i', { class: `dot dot--${c.verdict}`, title: `${c.label}: ${c.verdict}` })))),
+      h('span', { class: 'card__text' }, inline(lead(s.blurb)))));
+  const legend: [string, string][] = [
+    ['Ellipses are places, boxes are transitions.', 'A transition fires when its input places hold tokens; it takes them and puts tokens on its outputs.'],
+    ['Blue dots are tokens.', 'The marking, where every token sits, is the whole state of the agent.'],
+    ['A green halo marks a transition that can fire now.', 'An amber one has an action in flight: it has taken its inputs and not yet put its outputs down.'],
+    ['Pink dashed places take input from outside.', '`userIn` is the user\'s message, put there as ADK\'s Runner hands it over.'],
+  ];
+  const main = document.getElementById('main') as HTMLElement;
+  main.replaceChildren(
+    h('h1', null, 'Prove how your ADK agent is orchestrated, before it runs'),
+    h('p', { class: 'lede' }, inline('You build the agent with Google ADK. adk-libpetri turns its control flow, the races, joins, retries, cancellations and loop bounds, into a Coloured Time Petri net. Z3 checks claims about that net before anything runs, and the net runs on libpetri under ADK\'s own `Runner`, `adk run` and `adk web`. Nothing in ADK is forked or patched.')),
+    h('p', { class: 'blurb' },
+      'Every net on this page is a figure from the README, exported from a net the tests run. Pick one to replay what the verifier found, step by step, or open ',
+      h('em', null, 'Play it yourself'),
+      ' and fire it by hand. Start with the first: the obvious way to let only the first answer leave, and the run the verifier finds where two leave anyway.'),
+    h('div', { class: 'cards' }, cards),
+    h('h2', null, 'Reading a net'),
+    h('ul', { class: 'legend' }, legend.map(([a, b]) => h('li', null, h('b', null, a), ' ', inline(b)))),
+    h('h2', null, 'Get started'),
+    h('pre', { class: 'cmd' }, h('code', null, 'pip install adk-libpetri')),
+    h('p', { class: 'blurb' }, 'Compile an ADK 2 ',
+      h('code', null, 'Workflow'), ', write the net in ADK\'s agent-config YAML, or compose stock subnets in code: the ',
+      h('a', { href: `${data.repo}#readme` }, 'README'), ' walks through all three, and ',
+      h('a', { href: `${data.repo}/blob/main/docs/guarantees.md` }, 'the guarantees'), ' list what is proved and how far each proof reaches. Python 1.0, Apache 2.0.'),
+  );
+  document.title = 'adk-libpetri nets';
+}
+
 function shell(): void {
-  const nets = h('nav', { class: 'nets', 'aria-label': 'Nets' }, data.showcases.map((s) =>
+  const intro = h('a', { href: '#', 'data-slug': '' }, h('span', null, 'Introduction'));
+  const nets = h('nav', { class: 'nets', 'aria-label': 'Nets' }, intro, data.showcases.map((s) =>
     h('a', { href: `#${s.slug}`, 'data-slug': s.slug }, h('span', null, s.title), h('span', { class: 'dots' }, s.claims.map((c) => h('i', { class: `dot dot--${c.verdict}`, title: `${c.label}: ${c.verdict}` }))))));
   document.getElementById('nets')?.replaceChildren(nets);
 }

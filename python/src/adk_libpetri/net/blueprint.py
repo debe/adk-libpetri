@@ -2694,6 +2694,10 @@ def to_event(value: Any, author: str) -> Event:
 
 
 def _type_label(t: Any) -> str:
+    # A union prints its members (`Job | None`): since Python 3.14 it also has a
+    # __name__, which is only "Union".
+    if get_origin(t) is Union or isinstance(t, UnionType):
+        return str(t)
     return getattr(t, "__name__", None) or str(t)
 
 

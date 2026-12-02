@@ -384,7 +384,7 @@ yet, reached with one typed place and one transition.
 
 ## Verification
 
-CI runs `./mvnw verify` and `REQUIRE_Z3=1 pytest` (Python 3.11 and 3.13) on
+CI runs `./mvnw verify` and `REQUIRE_Z3=1 pytest` (Python 3.11, 3.13, 3.14 and 3.15) on
 every build. Each SMT row below is a test that asserts the verdict, so a
 claim that stops holding fails the build. A gate test (`Z3NativeGateTest`,
 `tests/test_z3_gate.py`) fails it when `REQUIRE_Z3=1` is set and `z3` is

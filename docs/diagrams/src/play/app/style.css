@@ -124,3 +124,15 @@ button.text { padding: 5px 12px; }
 .source { color: var(--text-2); font-size: 13px; margin-top: 20px; }
 footer { max-width: 1440px; margin: 0 auto; padding: 8px 24px 32px; color: var(--text-2); font-size: 13px; }
 .once { display: inline-flex; align-items: center; gap: 6px; font-size: 14px; margin-left: 8px; cursor: pointer; }
+.lede { font-size: 17px; line-height: 1.6; max-width: 78ch; margin: 0 0 12px; }
+h2 { font-size: 18px; margin: 28px 0 10px; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin: 16px 0 8px; }
+.card { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); color: var(--text); text-decoration: none; }
+.card:hover { border-color: var(--accent); }
+.card__title { display: flex; justify-content: space-between; gap: 8px; font-weight: 600; }
+.card__text { color: var(--text-2); font-size: 14px; }
+.legend { max-width: 78ch; padding-left: 20px; margin: 0; }
+.legend li { margin: 4px 0; }
+.cmd { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r); padding: 10px 14px; overflow-x: auto; max-width: 78ch; }
+.cmd code { background: none; padding: 0; }
+.lede code { white-space: nowrap; }

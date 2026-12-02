@@ -70,7 +70,6 @@ const html = `<!doctype html>
 </header>
 <div class="layout">
   <div>
-    <p class="intro">Each net is a figure from the README, ready to run. Replay what the verifier found, or open <em>Play it yourself</em> and click a transition with a green halo to fire it.</p>
     <div id="nets"></div>
   </div>
   <main id="main"></main>
