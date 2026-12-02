@@ -58,7 +58,7 @@ same `PetriAgent`. Neither port forks ADK or genai.
 pip install adk-libpetri
 ```
 
-Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.1,<9`. Proofs need a `z3`
+Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.2,<9`. Proofs need a `z3`
 binary (4.8+) on `PATH`; the runtime does not.
 [`python/README.md`](python/README.md) has the full reference.
 
@@ -829,7 +829,7 @@ blueprints.
 
 | Port | ADK | libpetri | Release |
 |---|---|---|---|
-| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.1,<9` (PyPI, over the Rust runtime) | 0.2.3 |
+| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.2,<9` (PyPI, over the Rust runtime) | 0.2.3 |
 | **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 

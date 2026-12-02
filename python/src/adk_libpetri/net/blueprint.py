@@ -2390,7 +2390,7 @@ def _options(path: str, raw: Any, names: _Names) -> ProofOptions:
             raise BlueprintError(
                 bpath,
                 f"budget_places lists one or more places, got {raw_budget!r}",
-                "write budget_places: [turnBudget]",
+                "write budget_places: [budget]",
             )
         budget = tuple(names.known(f"{bpath}[{i}]", b) for i, b in enumerate(raw_budget))
         twice = sorted({b for b in budget if budget.count(b) > 1})

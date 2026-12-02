@@ -2,8 +2,7 @@
 
 Each claim is one ``verify()`` call on the blueprint's structure (actions are
 never run), and a second, without ``budget_places``, when :func:`_verify` does
-not keep the budgeted result (a violated run libpetri did not find by name,
-or an unknown safety claim). The caller's ``verify_options``
+not keep the budgeted result (an unknown safety claim). The caller's ``verify_options``
 (``timeout_ms``, ``total_budget_ms``) apply to each call, so a claim verified
 twice may take up to twice ``total_budget_ms``. A claim's options are the
 shared ``prove.options`` with the claim's own ``options`` laid over them key by
@@ -857,25 +856,10 @@ def _budget(bp: Blueprint, places: tuple[str, ...], nu: Names) -> tuple[list[str
     A budget place no transition takes is still passed: it marks no mint, and it
     still changes how libpetri decides the claims (a child net that takes its
     names on ports is proven with it and not without).
-
-    Nor is it passed where a join takes a key place with ``all`` or ``at_least``:
-    with a budget libpetri keeps the name-blind verdict of a safety claim it cannot
-    decide by name, and name-blind that arc drains every name's tokens there, not
-    only the matched name's, so the run the executor takes is not among the ones
-    it checks and a proven could be false.
     """
     if not nu.declared:
         return [], ["budget_places is not passed: the names are not declared (see the notes)"]
     spec = bp.spec
-    drains = _drains(spec)
-    if drains:
-        return [], [
-            "budget_places is not passed: "
-            + ", ".join(drains)
-            + " takes a matched key place with all or at_least; name-blind, libpetri drains "
-            "every name's tokens there, not only the matched name's, so a proven with the "
-            "budget could be false"
-        ]
     joins = [t.match for t in spec.transitions if t.match is not None]
     coloured = {p.name for m in joins for p, _ in (*m.keys, *m.relay_to)} | set(nu.carriers)
     mints = set(nu.mints)
@@ -929,19 +913,6 @@ def _copying(bp: Blueprint, copying: list[str]) -> list[str]:
             "transition that mints, or add the names to its mint:"
         )
     return notes
-
-
-def _drains(spec: NetSpec) -> list[str]:
-    """The joins that take a key place with ``all`` or ``at_least``."""
-    return sorted(
-        t.name
-        for t in spec.transitions
-        if t.match is not None
-        and any(
-            i.kind in ("all", "at_least") and i.place.name in {p.name for p, _ in t.match.keys}
-            for i in t.inputs
-        )
-    )
 
 
 def _run(bp: Blueprint, claim: Claim, k: int | None) -> _Run:
@@ -1023,9 +994,8 @@ def _run(bp: Blueprint, claim: Claim, k: int | None) -> _Run:
 def claim_options(bp: Blueprint, claim: Claim, k: int | None = None) -> dict[str, Any]:
     """The keywords ``claim``'s first ``libpetri.verify`` call gets, on :func:`claim_spec`.
 
-    A budgeted claim that libpetri finds violated without following names is
-    decided again without ``budget_places``, and so is a budgeted safety claim it
-    leaves unknown (:func:`_verify`).
+    A budgeted safety claim libpetri leaves unknown is decided again without
+    ``budget_places`` (:func:`_verify`).
     """
     return _run(bp, claim, k).kwargs
 
@@ -1083,15 +1053,6 @@ def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any)
     return proofs
 
 
-_NAME_BLIND = (
-    "budget_places is not used for this verdict: with it, libpetri decided the claim "
-    "name-blind (under an always or bounded environment, or where the name-coloured "
-    "encoding does not apply), where a violated run may join two different names "
-    "(NU-050); a proven with the budget, or a violation libpetri found by name, would "
-    "stand (budget_places is not passed where a join takes a key place with all or "
-    "at_least)"
-)
-
 _BUDGET_UNKNOWN = (
     "budget_places is not used for this verdict: with it, libpetri left the safety claim "
     "unknown (the budget takes it off the name-aware graph), and without it the claim is "
@@ -1117,44 +1078,26 @@ def _verify(
 ) -> tuple[lp.VerificationResult, tuple[str, ...]]:
     """``c``'s verdict, and its notes.
 
-    With ``budget_places`` libpetri keeps a safety claim off its name-aware graph.
-    Where its name-coloured encoding does not apply either (an environment that
-    injects, a name from an ``env:`` place, an arc it does not encode), it
-    decides the claim name-blind: a proven is sound (:func:`_budget` keeps the
-    budget out where a join takes a key place with ``all`` or ``at_least``). A
-    violated run found that way may join two different names, so only a proven
-    or a violation libpetri found by name (:func:`_by_name`) stands; any other
-    violated is decided again without the budget, by name or as unknown. So is an
-    unknown safety claim, since the name-aware graph may decide what the budget
-    left unknown; the budgeted unknown stays when it does not. Reading libpetri's
-    counterexample to keep more name-blind violations would tie the verdict to its
-    internals, so a true one may come back unknown instead.
+    libpetri's budgeted verdicts are sound (NU-050: a name-blind violated goes to
+    its name-aware graph, and a name-blind proven on a join that drains a key place
+    is unknown), so a proven or violated stands. With ``budget_places`` it keeps a
+    safety claim off its name-aware graph, and only a name-blind violated brings it
+    back there, so an unknown safety claim is decided again without the budget: the
+    name-aware graph may decide what the budget left unknown, and the budgeted
+    unknown stays when it does not. A quiescence claim is not: libpetri runs the
+    name-aware graph on it first, budget or not, so its unknown is that graph's own
+    refusal or a truncation libpetri already handed to its other routes, which a
+    second run would not decide (:func:`_deferred`).
     """
     result = lp.verify(net, _property(c), **run.kwargs, **verify_options)
-    if "budget_places" not in run.kwargs:
-        return result, run.notes
-    if _stands(result, c):
-        return result, (*run.notes, *_deferred(result, c))
+    budgeted = "budget_places" in run.kwargs
+    if not budgeted or result.is_proven() or result.is_violated() or c.kind in _QUIESCENCE:
+        return result, (*run.notes, *(_deferred(result, c) if budgeted else ()))
     kwargs = {key: v for key, v in run.kwargs.items() if key != "budget_places"}
     blind = lp.verify(net, _property(c), **kwargs, **verify_options)
-    if result.is_violated():
-        return blind, (*run.notes, _NAME_BLIND)
     if blind.is_proven() or blind.is_violated():
         return blind, (*run.notes, _BUDGET_UNKNOWN)
     return result, run.notes
-
-
-def _stands(result: lp.VerificationResult, c: Claim) -> bool:
-    """Whether :func:`_verify` keeps a budgeted ``result`` as it is: a proven, a
-    violation found by name, or an unknown quiescence claim. Such an unknown is either
-    the name-aware graph's own refusal or a truncation libpetri already handed to its
-    other routes, so a second run would not decide it; it may get a note,
-    :func:`_deferred`."""
-    if result.is_proven():
-        return True
-    if result.is_violated():
-        return _by_name(result)
-    return c.kind in _QUIESCENCE
 
 
 def _deferred(result: lp.VerificationResult, c: Claim) -> tuple[str, ...]:
@@ -1173,9 +1116,3 @@ def _deferred(result: lp.VerificationResult, c: Claim) -> tuple[str, ...]:
     if c.kind in _QUIESCENCE and result.route not in _REFUSING_ROUTES and undecided:
         return (_DEFERRED,)
     return ()
-
-
-def _by_name(result: lp.VerificationResult) -> bool:
-    """Whether libpetri followed names to ``result``: its name-aware graph (Route B)
-    or its name-coloured encoding (Route A, NU-053)."""
-    return result.route == "nu-scg" or "name-colouring over k colour slots" in result.report

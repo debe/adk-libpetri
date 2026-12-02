@@ -757,10 +757,7 @@ prove:
   mint, since libpetri would read that name as fresh; a note then names
   the transition. A `mint:` that verify leaves out (an error branch or
   timeout that marks a place a join keys) counts as none, and its own
-  note says why. Nor does it pass the budget when a `match:` transition takes
-  a key place with `all` or `at_least`: name-blind, libpetri drains every
-  name's tokens there, not only the matched name's, so a proven could be
-  false. Nor does it pass the budget when the names are not declared (the
+  note says why. Nor does it pass the budget when the names are not declared (the
   notes then say which contract the net breaks). A budget place no
   transition in the net takes is still passed: a child net that takes its
   names on ports can prove with its parent's budget declared. Under
@@ -771,13 +768,16 @@ prove:
   name, a seeded place that carries a name, an input arc with a count
   other than 1 on such a place, or a transition without `match:` that
   takes two such places. There, and always under an `always` or `bounded`
-  environment, it follows no names: a proven stands, but a violated run
-  found that way may join two different names, so `verify` decides that
-  claim again without the budget, and a note says so. That second verdict
-  is the one reported, so a true violation can come back unknown, for
-  example on a name from an `env:` place. The notes under a verdict say
-  which way it was decided. A safety claim the budget leaves unknown is
-  decided again without it too, and when that decides it, a note says so.
+  environment, libpetri decides the claim name-blind (NU-050). A violated
+  run found that way may join two different names, so libpetri hands it to
+  the name-aware graph, whose verdict wins; when that graph cannot decide,
+  the violation stands only if the run fires no `match:` transition, and
+  the claim is unknown otherwise. A proven stands, except where a `match:`
+  transition takes a key place with `all` or `at_least`: name-blind, that
+  arc drains every name's tokens there, not only the matched name's, so
+  libpetri answers unknown and its reason names the join. A safety claim
+  the budget leaves unknown is decided again without the budget, and when
+  that decides it, a note says so.
   The budgeted run comes first and may take several times `timeout_ms`,
   because libpetri grants that timeout afresh to each solver phase.
   `total_budget_ms`, passed to `PetriNet.verify`, caps each of the two runs.

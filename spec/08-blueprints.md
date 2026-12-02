@@ -77,14 +77,12 @@ config; ADK's loader builds it and the node serves it under the stock
   nodes without `assume_atomic_nodes`. `budget_places` is passed to libpetri
   only on a net with `match:` whose names are declared, and only when every
   transition with an input arc on a budget place that puts down a name
-  without taking one is a declared mint, and no `match:` transition takes a
-  key place with `all` or `at_least`. Under an `always` or `bounded`
+  without taking one is a declared mint. Under an `always` or `bounded`
   environment it is not passed for `deadlock_free` or
   `joined_or_dead_lettered`, with a note. A budget place no transition takes
-  is still passed, with a note. A violated claim that libpetri decided with
-  the budget but not by name (no name-aware graph and no name-coloured
-  encoding) is verified again without the budget, and that verdict is kept,
-  with a note. A safety claim left unknown with the budget is verified again
+  is still passed, with a note. A budgeted proven or violated is kept as
+  libpetri returns it (libpetri's NU-050 settles a name-blind one). A safety
+  claim left unknown with the budget is verified again
   without it, and that verdict is kept, with a note, when it is proven or
   violated. `on_load: true` fails the load on a claim not proven. A violated
   claim is reported as violated, not as an error.

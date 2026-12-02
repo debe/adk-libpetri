@@ -51,7 +51,7 @@ PUBLICAPI_WRITE=1 pytest tests/test_public_api.py   # regenerate spec/api/python
 adk-libpetri skill                       # print the coding-agent skill (net/SKILL.md)
 ```
 
-Python 3.11+, google-adk `~=2.15.1`, libpetri-py `>=8.1,<9`. `REQUIRE_Z3=1`
+Python 3.11+, google-adk `~=2.15.1`, libpetri-py `>=8.2,<9`. `REQUIRE_Z3=1`
 makes `tests/test_z3_gate.py` fail without the `z3` binary. Never name a test
 directory `docs/` (the TypeDoc rule in `.gitignore` would hide it).
 `tests/test_public_api.py` golden-checks the public API in

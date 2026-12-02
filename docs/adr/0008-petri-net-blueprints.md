@@ -208,7 +208,7 @@ signalled by the runner. Toolsets and instruction providers are rejected.
 `prove: {options, claims, on_load}`. Claims are `deadlock_free`,
 `place_bound`, `unreachable`, `mutual_exclusion` and
 `joined_or_dead_lettered`, each one libpetri `verify()` call (two when a
-budgeted result is decided again without `budget_places`; the caller's verify
+budgeted safety claim left unknown is decided again without `budget_places`; the caller's verify
 options, such as `total_budget_ms`, apply to each call), each with an
 optional `label` and `options` laid over the shared ones key by key. Options
 are `initial_marking`, `environment` (`always`, `arrivals`, `bounded`; one
@@ -217,14 +217,11 @@ mode for all places), `sinks`, `sinks_when`, `assume_atomic_firing`,
 only when the names are declared, and not when a transition takes a budget
 token and puts down a name it neither took nor mints as a declared mint (a
 `mint:` verify leaves out over an error branch or timeout counts as none),
-since libpetri reads that name as fresh, or when a `match:` transition takes a key place with
-`all` or `at_least`, since name-blind libpetri drains every name's tokens
-there and a proven could be false; a budget place no transition takes is
+since libpetri reads that name as fresh; a budget place no transition takes is
 still passed (it marks no mint); under an `always` or `bounded` environment
 it is not passed for `deadlock_free` or `joined_or_dead_lettered`; a
-violated safety claim that libpetri decided with the budget but not by name
-is decided again without it, as is a safety claim the budget leaves
-unknown). With no `environment`, the inputs come as a session's turns do:
+safety claim the budget leaves unknown is decided again without it; libpetri
+8.2 settles a name-blind verdict itself, NU-050). With no `environment`, the inputs come as a session's turns do:
 `userIn` holds one input, and the next arrives only after an answer is on
 `eventOut` and no node run is in flight (a verification-only `turn:next`;
 each node transition is split into its start and a `complete:T:run` deposit,

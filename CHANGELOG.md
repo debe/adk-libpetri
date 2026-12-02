@@ -321,6 +321,20 @@ existed.
   `StreamingLlmAgentSubnet.Config` drops `chunkBudget` too. Remove the
   `.chunkBudget(n)` call; nothing replaces it.
 
+### Python
+
+- **libpetri 8.2 (`libpetri>=8.2,<9`) settles a name-blind verdict itself,
+  so `verify` no longer works around it.** With `budget_places`, libpetri now
+  hands a name-blind violated run to its name-aware graph and answers
+  unknown for a proven on a net whose `match:` transition takes a key place
+  with `all` or `at_least` (NU-050). `verify` therefore passes the budget on
+  such a net too, and keeps a budgeted violated as libpetri returns it
+  instead of verifying it again without the budget: a true violation on a
+  run that fires no join, which that second run left unknown, is now
+  reported as violated. A budgeted safety claim left unknown is still
+  decided again without the budget.
+- **Neutral wording** in the `budget_places` load error's hint.
+
 ### Docs
 
 - **The root README covers both ports.** It gains a Java and Python names

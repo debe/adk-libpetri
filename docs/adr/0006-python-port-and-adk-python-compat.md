@@ -5,8 +5,11 @@
 - **Scope:** Python `0.1.0`. google-adk `2.15.1` (pinned `~=2.15.1`; first
   written against `2.11.0`), google-genai
   `>=2.19` (resolved transitively, `2.28.0` at the time of writing), libpetri-py
-  `>=7.3,<8` (7.2 was the first release with the Python event-store protocol, token
-  capture, the stepped clock and `action_on_loop`; see below).
+  `>=8.2,<9` (7.2 was the first release with the Python event-store protocol, token
+  capture, the stepped clock and `action_on_loop`, see below; 8.2 is the floor
+  because `verify` relies on its name-blind fallback (NU-050) for
+  `budget_places`: an unknown for a name-blind proven on a net with a key-place
+  drain, and a name-aware check of a name-blind violated).
 
 ## Context
 
@@ -95,7 +98,7 @@ Agreed with the libpetri maintainers' session and reviewed there:
    virtualised under any clock (TIME-015 scope limit).
 4. `libpetri.action_on_loop(coro)`.
 
-Released as libpetri-py 7.2.0. The floor is now 7.3.0, whose partial-order
+Released as libpetri-py 7.2.0. The floor then moved to 7.3.0, whose partial-order
 reduction of the state-space enumeration (VER-024) the multi-turn proofs of
 blueprints need to finish on nets with many nodes. Before 7.2, an
 interim egress shim (an appended `Runner_EgressPublish` transition) stood in

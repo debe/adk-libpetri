@@ -20,7 +20,7 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "libpetri>=8.1,<9",
+    "libpetri>=8.2,<9",
     "google-adk~=2.15.1",
     "opentelemetry-api>=1.30",
 ]

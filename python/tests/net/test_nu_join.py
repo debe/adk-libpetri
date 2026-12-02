@@ -8,7 +8,6 @@ joins the retired name and is dropped.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
 from typing import Any, cast
 
 import libpetri as lp
@@ -23,7 +22,6 @@ from adk_libpetri.net.counterexample import step_lines, steps
 from adk_libpetri.net.proofs import (
     _BUDGET_UNKNOWN,
     _DEFERRED,
-    _NAME_BLIND,
     TURNS_LEFT,
     Names,
     _deferred,
@@ -1237,16 +1235,16 @@ def env_name_net(*claims: Any) -> dict[str, Any]:
 
 
 @requires_z3
-def test_with_a_budget_a_name_from_an_env_place_is_proven_but_never_violated(
+def test_with_a_budget_a_name_from_an_env_place_is_decided_name_blind(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # The budget takes the safety claims off the name-aware graph, which refuses the
     # name from outside: they are decided name-blind, and the env note says only that
     # no claim is decided by name, which a budgeted proven does not contradict. A proven
-    # stands. waiting's bound of 0 breaks name-blind on J_Start alone, a true violation,
-    # yet it is decided again without the budget, which VER-006 leaves unknown. The
-    # unknown deadlock_free is kept as it is, with no second verify: the name-aware graph
-    # refused the name from outside (VER-006), as it does without the budget.
+    # stands. waiting's bound of 0 breaks name-blind on J_Start alone, a run that fires
+    # no join, so libpetri keeps that violation (NU-050). The unknown deadlock_free is
+    # kept as it is, with no second verify: the name-aware graph refused the name from
+    # outside (VER-006), as it does without the budget.
     data = env_name_net(
         "deadlock_free",
         {"place_bound": {"place": "waiting", "bound": 1}},
@@ -1254,18 +1252,17 @@ def test_with_a_budget_a_name_from_an_env_place_is_proven_but_never_violated(
     )
     calls = spy_verify(monkeypatch)
     proofs = verify_blueprint(parse_blueprint("n", data))
-    assert [p.result.verdict for p in proofs] == ["unknown", "proven", "unknown"]
+    assert [p.result.verdict for p in proofs] == ["unknown", "proven", "violated"]
     assert [(budget, r.verdict) for budget, r in calls] == [
         (True, "unknown"),
         (True, "proven"),
         (True, "violated"),
-        (False, "unknown"),
     ]
     # deadlock_free stays unknown with the budget too, for the same reason: no _DEFERRED.
     assert proofs[0].result.route == "nu-scg", proofs[0].result.route
     assert proofs[0].notes == (ENV_NOTE,), proofs[0].notes
     assert proofs[1].notes == (ENV_NOTE,), proofs[1].notes
-    assert proofs[2].notes == (ENV_NOTE, _NAME_BLIND), proofs[2].notes
+    assert proofs[2].notes == (ENV_NOTE,), proofs[2].notes
 
 
 # -- budget_places ------------------------------------------------------------
@@ -1363,12 +1360,12 @@ def test_a_note_on_names_not_followed_does_not_say_a_budgeted_proven_stays_unkno
     [note] = [n for n in p.notes if n.startswith("M2 has no mint:")]
     assert "libpetri cannot decide the claims by name" in note
     assert no_budget_promise(p.notes), p.notes
-    # With the budget the bound of 1 breaks name-blind, so it is decided again without
-    # the budget, where the name-aware graph finds the violation by name.
+    # With the budget the bound of 1 breaks name-blind, and libpetri hands that
+    # violation to the name-aware graph, which finds it by name (NU-050).
     [violated] = verify_blueprint(parse_blueprint("n", budget_net(copier=True, bound=1)))
     assert violated.violated
     assert violated.result.route == "nu-scg", violated.result.route
-    assert violated.notes == (_NAME_BLIND,), violated.notes
+    assert violated.notes == (), violated.notes
 
 
 @pytest.mark.parametrize(
@@ -1487,15 +1484,16 @@ def drain_net(form: dict[str, Any]) -> dict[str, Any]:
 
 @requires_z3
 @pytest.mark.parametrize("form", [{"all": True}, {"at_least": 1}], ids=["all", "at_least"])
-def test_a_join_that_drains_a_key_place_keeps_the_budget_out(form: dict[str, Any]) -> None:
-    # Name-blind, J's arc drains every name's A tokens, so G never fires and libpetri,
-    # given the budget, would keep that flat proven. The executor takes only n's.
+def test_a_join_that_drains_a_key_place_is_never_proven(form: dict[str, Any]) -> None:
+    # Name-blind, J's arc drains every name's A tokens, so G never fires; the executor
+    # takes only n's, and G marks X. libpetri answers unknown and names the drain
+    # (NU-050), so the budget is passed as on any other join.
     bp = parse_blueprint("n", drain_net(form))
     [claim] = bp.proof.claims
-    assert "budget_places" not in claim_options(bp, claim)
+    assert claim_options(bp, claim)["budget_places"] == ["budget"]
     [p] = verify_blueprint(bp)
     assert p.result.verdict == "unknown", p.result.report
-    assert any("budget_places is not passed: J takes a matched key place" in n for n in p.notes)
+    assert "'J' drains match key 'A'" in (p.result.reason or ""), p.result.reason
 
 
 @pytest.mark.parametrize("form", [{"all": True}, {"at_least": 1}], ids=["all", "at_least"])
@@ -1509,7 +1507,7 @@ def test_a_join_that_takes_a_non_key_place_with_all_keeps_the_budget(
     bp = parse_blueprint("n", data)
     [claim] = bp.proof.claims
     assert claim_options(bp, claim)["budget_places"] == ["budget"]
-    assert not any("takes a matched key place" in n for n in verify_notes(bp, claim))
+    assert not any("budget_places" in n for n in verify_notes(bp, claim))
 
 
 def no_budget_promise(notes: tuple[str, ...]) -> bool:
@@ -1530,28 +1528,11 @@ def undeclared_env_net() -> dict[str, Any]:
     return data
 
 
-def draining_env_net() -> dict[str, Any]:
-    # J_Join takes the key place job with all.
-    data = env_name_net({"place_bound": {"place": "waiting", "bound": 1}})
-    data["places"]["done"] = {}
-    data["transitions"]["J_Join"]["in"] = [{"place": "job", "all": True}, "waiting"]
-    return data
-
-
-@pytest.mark.parametrize(
-    ("net", "why"),
-    [
-        (undeclared_env_net, "budget_places is not passed: the names are not declared"),
-        (draining_env_net, "budget_places is not passed: J_Join takes a matched key place"),
-    ],
-    ids=["undeclared names", "a join that drains a key place"],
-)
-def test_where_the_budget_is_not_passed_only_its_own_note_says_what_it_decides(
-    net: Callable[[], dict[str, Any]], why: str
-) -> None:
+def test_where_the_budget_is_not_passed_only_its_own_note_says_what_it_decides() -> None:
     # The names notes, the env note first, promise nothing about the budget; the one
     # note after them, _budget's, says it is not passed and why.
-    bp = parse_blueprint("n", net())
+    why = "budget_places is not passed: the names are not declared"
+    bp = parse_blueprint("n", undeclared_env_net())
     nu = names(bp)
     assert nu is not None and nu.notes[0] == ENV_NOTE, nu
     assert no_budget_promise(nu.notes), nu.notes
@@ -1706,7 +1687,7 @@ UNTAKEN_NOTE = (
 
 def test_a_budget_place_no_transition_takes_is_still_passed() -> None:
     # A child net that takes its names on ports takes no budget token, yet proves with
-    # its parent's budget declared (a 177-place net in the field): dropping it lost that.
+    # its parent's budget declared (a large mounted net): dropping it lost that.
     data = budget_net(budget=("budget", "spare"))
     data["places"]["spare"] = {"seed": 1}
     bp = parse_blueprint("n", data)
@@ -1804,7 +1785,7 @@ def test_the_budget_free_rerun_gets_the_same_options_as_the_budgeted_run(
 
 
 class _Unknown:
-    """A budgeted unknown, as far as ``_verify`` and ``_stands`` read one."""
+    """A budgeted unknown, as far as ``_verify`` and ``_deferred`` read one."""
 
     route = "structural"
     report = ""
@@ -1845,7 +1826,6 @@ def test_a_proven_safety_claim_the_budget_left_unknown_is_decided_without_it(
     assert p.proven, p.result.reason or p.result.report
     assert p.result.route == "nu-scg", p.result.route
     assert _BUDGET_UNKNOWN in p.notes, p.notes
-    assert _NAME_BLIND not in p.notes, p.notes
 
 
 @requires_z3
@@ -2088,14 +2068,18 @@ def two_mints(
 
 @requires_z3
 @pytest.mark.parametrize("environment", ["always", {"bounded": 1}], ids=["always", "bounded"])
-def test_a_name_blind_violation_with_a_budget_is_decided_again_without_it(
-    environment: Any,
+def test_a_name_blind_violation_with_a_budget_is_refuted_by_name(
+    environment: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # With the budget libpetri decides the claim name-blind here (the name-coloured
-    # encoding does not model injection): its run joins F1's name with F2's.
+    # encoding does not model injection): its run joins F1's name with F2's, so it
+    # hands the violation to the name-aware graph, which proves the bound (NU-050).
+    calls = spy_verify(monkeypatch)
     [p] = verify_blueprint(two_mints(environment))
     assert p.proven, p.result.reason or p.result.report
-    assert p.notes == (_NAME_BLIND,), p.notes
+    assert p.result.route == "nu-scg", p.result.route
+    assert [budget for budget, _ in calls] == [True], "verified once"
+    assert p.notes == (), p.notes
     # A proven with the budget stands as it is.
     [bounded] = verify_blueprint(two_mints(environment, bound=1))
     assert bounded.proven
@@ -2104,15 +2088,17 @@ def test_a_name_blind_violation_with_a_budget_is_decided_again_without_it(
 
 @requires_z3
 @pytest.mark.parametrize("environment", ["always", {"bounded": 1}], ids=["always", "bounded"])
-def test_a_name_blind_violation_the_rerun_cannot_decide_stays_unknown(environment: Any) -> None:
+def test_a_name_blind_violation_the_name_aware_graph_cannot_decide_is_unknown(
+    environment: Any,
+) -> None:
     # done stays empty (F1 and F2 mint different names, so J never fires). With the
-    # budget, libpetri's name-blind run joins F1's name with F2's and reports violated.
-    # The run without the budget truncates on Spin's unbounded spill, and that unknown
-    # stands: keeping the budgeted violated would be a false verdict.
+    # budget, libpetri's name-blind run joins F1's name with F2's; the name-aware graph
+    # truncates on Spin's unbounded spill, and libpetri answers unknown, naming J
+    # (NU-050). The run without the budget truncates too, so that unknown stays.
     [p] = verify_blueprint(two_mints(environment, spin=True))
     assert p.result.verdict == "unknown", p.result.report
-    assert "truncated" in (p.result.reason or ""), p.result.reason
-    assert _NAME_BLIND in p.notes, p.notes
+    assert "matched transition(s) 'J'" in (p.result.reason or ""), p.result.reason
+    assert p.notes == (), p.notes
 
 
 def reset_net() -> Blueprint:
@@ -2134,18 +2120,15 @@ def reset_net() -> Blueprint:
 
 
 @requires_z3
-def test_a_true_name_blind_violation_the_rerun_cannot_decide_comes_back_unknown(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_a_true_name_blind_violation_stands(monkeypatch: pytest.MonkeyPatch) -> None:
     # With the budget, two B_Start break the bound name-blind on a run that joins
-    # nothing: a true violation. verify does not read libpetri's counterexample to tell
-    # such a run from one that joins two names, so it decides the claim again without
-    # the budget, where the reset arc leaves it unknown, and keeps that.
+    # nothing: a true violation, which libpetri keeps though the name-aware graph
+    # declines the reset arc (NU-050). It is not verified again without the budget.
     calls = spy_verify(monkeypatch)
     [p] = verify_blueprint(reset_net())
-    assert [(budget, r.verdict) for budget, r in calls] == [(True, "violated"), (False, "unknown")]
-    assert p.result is calls[1][1]
-    assert _NAME_BLIND in p.notes, p.notes
+    assert [(budget, r.verdict) for budget, r in calls] == [(True, "violated")]
+    assert p.violated
+    assert p.notes == ("assumes every firing is one step",), p.notes
 
 
 @requires_z3
@@ -2162,7 +2145,7 @@ def test_a_budgeted_unknown_the_rerun_cannot_decide_stays_as_it_is(
     assert [budget for budget, _ in calls] == [True, False], "not verified again without it"
     assert p.result is calls[0][1]
     assert "budget place" not in (p.result.reason or ""), p.result.reason
-    assert _BUDGET_UNKNOWN not in p.notes and _NAME_BLIND not in p.notes, p.notes
+    assert _BUDGET_UNKNOWN not in p.notes, p.notes
 
 
 @requires_z3
