@@ -176,7 +176,7 @@ function note(dot: string, id: string, transitionName: string, text: string): st
 }
 
 // ============================================================
-// D9. Stale-result rejection by generation stamp (README N1).
+// D9. Stale-result rejection by generation stamp (docs/guarantees.md N1).
 //     LATEST_GENERATION holds one token carrying the current generation;
 //     BumpGeneration consumes and re-emits it with gen+1 (no reset). Each
 //     commit site reads it and routes its stamped token to COMMITTED_X or
@@ -219,7 +219,7 @@ function sketchStaleResult(): void {
 }
 
 // ============================================================
-// D11. Tiered SLA escalation ladder (README G5). Exactly one rung token
+// D11. Tiered SLA escalation ladder (docs/guarantees.md G5). Exactly one rung token
 //      exists per turn and every answer consumes it, so an answer
 //      cancels escalation and at most one answer is emitted. Sla_Start
 //      resets the per-turn markers ANSWERED and DISCARDED.
@@ -315,7 +315,7 @@ function sketchTieredSlaLadder(): void {
 }
 
 // ============================================================
-// D8. Variable-N fan-out with an orthogonal monitor (README N2). Spawn's
+// D8. Variable-N fan-out with an orthogonal monitor (docs/guarantees.md N2). Spawn's
 //     action emits N JOB tokens and N JOB_PENDING tokens; Finish waits
 //     for JOB_PENDING to drain (inhibitor) and returns the batch permit.
 // ============================================================

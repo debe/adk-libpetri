@@ -232,7 +232,7 @@ registry.close(SessionKey.from(session));
 and rejects a missing, unknown or doubly-bound transition. A bare
 `PetriNet.bindActions(Map)` would silently bind `passthrough()` instead.
 The root README explains the two registry modes in
-[Session lifetime](../README.md#session-lifetime-sessionexecutorregistry).
+[Session lifetime](../README.md#how-it-runs-under-adk).
 
 ## Calling Gemini without `commonPool`
 
@@ -398,23 +398,23 @@ and update the "ADK 1.15.0" mentions with them.
   nested agent's escalate no longer stops the siblings. Escalate gives no
   preference order, no K-of-N without a check-and-act counter in
   `session.state`, and no provable at-most-once commit
-  ([G4](../README.md#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum)).
+  ([G4](../docs/guarantees.md#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum)).
 - **`InvocationContext.endInvocation` is a plain non-volatile `boolean`.**
   It is copied per agent run (`toBuilder`) and again per `ParallelAgent`
   branch, so `setEndInvocation(true)` in one branch is invisible to
   siblings and parent. Only `BaseAgent.runWithCallbacks` (named `run`
   before 1.11), `BaseLlmFlow.runOneStep` and `BaseLlmFlow.runLive` read it;
   `BaseLlmFlow.run` and the new `workflow` package do not
-  ([N1](../README.md#n1-not-yet-guaranteed-staleness-across-turns)).
+  ([N1](../docs/guarantees.md#n1-not-yet-guaranteed-staleness-across-turns)).
 - **`Functions` runs tool calls with `Observable.concatMapEager` or
   `concatMapMaybe`**, chosen by `RunConfig.toolExecutionMode` (with
   `subscribeOn` per call for `PARALLEL_SUBSCRIBE`), and never reads
-  `endInvocation` ([N1](../README.md#n1-not-yet-guaranteed-staleness-across-turns)).
+  `endInvocation` ([N1](../docs/guarantees.md#n1-not-yet-guaranteed-staleness-across-turns)).
 - **Fan-out width is fixed before the run.** ADK's idiom is
   `SequentialAgent(ParallelAgent(sub-agents with outputKey), synthesizer)`,
   whose branch count is fixed at build time. RxJava's
   `Flowable.zip(Iterable, fn)` takes a variable count, but fixes it at
-  subscription ([N2](../README.md#n2-not-yet-guaranteed-variable-n-fan-out)).
+  subscription ([N2](../docs/guarantees.md#n2-not-yet-guaranteed-variable-n-fan-out)).
 
 [ADR 0004](../docs/adr/0004-libpetri-8-and-adk-1.10.md) records the move
 to ADK 1.10, [ADR 0011](../docs/adr/0011-adk-java-1.13.md) the move to

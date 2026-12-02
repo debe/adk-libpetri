@@ -108,10 +108,11 @@ is a non-volatile field read only in `BaseAgent` and `BaseLlmFlow`; and
 
 ## Architecture
 
-The architectural pitch (sequential-projection critique, runtime
-model, stock subnet catalog, ADK Runner integration) and the
-project's design commitments all live in the root
-[`README.md`](README.md) — it is the single source of truth. Read it
+The architectural pitch, the runtime model, the ADK Runner integration
+and the project's design commitments live in the root
+[`README.md`](README.md); the guarantees, the proofs and the stock subnet
+catalog in [`docs/guarantees.md`](docs/guarantees.md). Together they are
+the single source of truth. Read it
 before making structural changes. The diagrams it embeds are
 generated from [`docs/diagrams/`](docs/diagrams/).
 
@@ -151,8 +152,8 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   checkpoints) and `SessionKey`.
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
-  Which property is proved on which net is listed in the README's
-  Verification section; `StockSubnetProofsTest` proves `LlmStep`,
+  Which property is proved on which net is listed in
+  `docs/guarantees.md` (Verification); `StockSubnetProofsTest` proves `LlmStep`,
   `Router`, `ToolDispatch`, `TransferRouter` and `PersistState` each
   alone via `SubnetDef.verify` with `arrivals(k, k)`, and the composed
   `LlmAgent` and `StreamingLlmAgent` as whole nets. Budget
