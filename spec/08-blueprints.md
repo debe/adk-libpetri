@@ -67,7 +67,9 @@ config; ADK's loader builds it and the node serves it under the stock
   `place_bound`, `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered`)
   on the composed net, with shared options and per-claim options laid over
   them, and a second without `budget_places` when the budgeted result does
-  not stand. The caller's verify options apply to each call. `verify(k=N)`
+  not stand. The caller's verify options apply to each call, and win over the
+  blueprint's own `nu_max_classes` and `enumeration_max_classes` (a caller's
+  `None` keeps the blueprint's), which go to libpetri as they are. `verify(k=N)`
   replaces the `arrivals` bounds and the number of turns.
   With no `environment` the inputs come turn by turn (the next after an answer
   and the turn's node runs): one turn for a safety claim, two for

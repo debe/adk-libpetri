@@ -213,7 +213,9 @@ options, such as `total_budget_ms`, apply to each call), each with an
 optional `label` and `options` laid over the shared ones key by key. Options
 are `initial_marking`, `environment` (`always`, `arrivals`, `bounded`; one
 mode for all places), `sinks`, `sinks_when`, `assume_atomic_firing`,
-`assume_atomic_nodes` and `budget_places` (libpetri's NU-040 budget, passed
+`assume_atomic_nodes`, `nu_max_classes` and `enumeration_max_classes`
+(libpetri's class limits, passed as they are; a caller's verify option of the
+same name wins) and `budget_places` (libpetri's NU-040 budget, passed
 only when the names are declared, and not when a transition takes a budget
 token and puts down a name it neither took nor mints as a declared mint (a
 `mint:` verify leaves out over an error branch or timeout counts as none),

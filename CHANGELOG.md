@@ -321,6 +321,18 @@ existed.
   `StreamingLlmAgentSubnet.Config` drops `chunkBudget` too. Remove the
   `.chunkBudget(n)` call; nothing replaces it.
 
+### Python
+
+- **`prove.options` takes libpetri's class limits**, `nu_max_classes` (the
+  name-aware graph of a net with `match:`) and `enumeration_max_classes` (the
+  state-class enumeration of a net without `match:`, an `always`/`bounded`
+  environment or a `deadline`/`exact`/`window` timing; `verify` reads a
+  delay on a transition with inputs as immediate), shared or per claim, so
+  `adk-libpetri verify` proves what `PetriNet.verify(nu_max_classes=...)`
+  proves. A limit the caller passes to `verify` wins over the blueprint's,
+  and `None` keeps the blueprint's; any other option the blueprint also sets
+  still raises `TypeError`.
+
 ### Docs
 
 - **The root README covers both ports.** It gains a Java and Python names

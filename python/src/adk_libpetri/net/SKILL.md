@@ -64,8 +64,15 @@ unknown.
    unknown again without it; outside an `always` or `bounded` environment,
    a truncated `deadlock_free` or `joined_or_dead_lettered` then goes to
    libpetri's name-coloured encoding, which may still answer unknown; under
-   one, `verify` does not pass the budget for those two claims), or prove a
-   smaller net. Check that `z3` is installed.
+   one, `verify` does not pass the budget for those two claims), raise the
+   class limit a truncated graph stopped at (`nu_max_classes:` on a net
+   with `match:`, or
+   `enumeration_max_classes:` on a net without `match:` whose environment
+   is closed or takes arrivals and that is untimed once `verify` reads
+   `delayed` as immediate (a `deadline`, `exact` or `window` timing, or a
+   delay on a transition with no input, keeps it timed); elsewhere libpetri
+   skips the enumeration and the limit does nothing), or prove a smaller
+   net. Check that `z3` is installed.
 
 ## Report
 

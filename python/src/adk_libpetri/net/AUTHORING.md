@@ -676,6 +676,8 @@ prove:
     assume_atomic_firing: true
     assume_atomic_nodes: true               # needed with the line above on a net with nodes
     budget_places:    [place]               # match: nets: places whose tokens bound the names
+    nu_max_classes:   n                     # match: nets: name-aware graph limit (100000)
+    enumeration_max_classes: n              # other nets: enumeration limit (50000)
   claims:
     - deadlock_free
     - place_bound: {place: p, bound: n}
@@ -742,12 +744,16 @@ prove:
   its ports is proven through its parent: `verify --recursive` checks it
   alone, with those names arriving from outside.
 - **Budgets.** On a `match:` net `verify` follows names through a
-  name-aware graph that stops at 100000 classes. Its reason then says the
-  graph was truncated and the live correlation pool is not bounded, but
-  any place that grows without bound truncates it, for example a sink
-  under an `always` environment, even when the names are bounded. A budget
-  place bounds the names: seed it with k tokens, let each transition that
-  mints take one and the join or drop that retires the name give it back,
+  name-aware graph that stops at `nu_max_classes:` classes (a
+  `prove.options` or claim option, 100000 by default). Its reason then
+  says the graph was truncated and the live correlation pool is not
+  bounded, but any place that grows without bound truncates it, for
+  example a sink under an `always` environment, even when the names are
+  bounded. When the graph is large but bounded, raising `nu_max_classes:`
+  can close it, at the cost of time and memory; when a place grows without
+  bound, no limit does. A budget place bounds the names: seed it with k
+  tokens, let each transition that mints take one and the join or drop
+  that retires the name give it back,
   and name it under `budget_places:`. A join that passes the name on under
   `relay:` gives nothing back: the token it freed could mint a name past
   the k live ones (NU-053). The declaration tells `verify` the names are
@@ -792,7 +798,7 @@ prove:
   budget did not help. A note says the budget did not decide the claim.
   `result.report` (Python API) lists the routes libpetri tried. To see the
   name-aware graph's own reason (for example, truncated: raise
-  `nu_max_classes`), verify without `budget_places`. Under an `always` or
+  `nu_max_classes:`), verify without `budget_places`. Under an `always` or
   `bounded` environment `verify` does not pass the budget for `deadlock_free`
   or `joined_or_dead_lettered`, so the name-aware graph decides the claim
   alone, and a note says so. Under such an environment the net may never come
@@ -812,7 +818,15 @@ prove:
   Otherwise the usual cause is a state space too large to close. Bound the
   environment, declare the budget place that bounds the names
   (`budget_places:`, see Budgets above; a safety claim it leaves unknown
-  is decided again without it), or check a smaller net.
+  is decided again without it), raise the class limit a truncated graph
+  stopped at (`nu_max_classes:` on a net with `match:`,
+  `enumeration_max_classes:` on one without; `verify` passes them to
+  libpetri as they are, and a larger limit costs time and memory; libpetri
+  skips the enumeration under an `always` or `bounded` environment and on a net that
+  keeps a `deadline`, `exact` or `window` timing or a delay on a transition
+  with no input, so there the limit does nothing), or check a smaller
+  net. `PetriNet.verify(nu_max_classes=...)` from Python wins over the
+  blueprint's own limit; `None` there keeps the blueprint's.
 
 ## Reading a counterexample
 

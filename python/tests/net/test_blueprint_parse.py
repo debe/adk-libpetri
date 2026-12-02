@@ -431,6 +431,28 @@ ERRORS: list[tuple[str, dict[str, Any], str, str]] = [
         "listed twice",
     ),
     (
+        "nu_max_classes, zero",
+        _t({"in": ["a"]}, prove={"options": {"nu_max_classes": 0}}),
+        "prove.options.nu_max_classes",
+        "expected an integer >= 1",
+    ),
+    (
+        "enumeration_max_classes, not an integer",
+        _t(
+            {"in": ["a"]},
+            prove={
+                "claims": [
+                    {
+                        "place_bound": {"place": "a", "bound": 1},
+                        "options": {"enumeration_max_classes": "1M"},
+                    }
+                ]
+            },
+        ),
+        "prove.claims[0].options.enumeration_max_classes",
+        "expected an integer",
+    ),
+    (
         "budget_places, not a name",
         _t({"in": ["a"]}, prove={"options": {"budget_places": [1]}}),
         "prove.options.budget_places[0]",

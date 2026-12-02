@@ -624,6 +624,12 @@ class ProofOptions:
     """Places whose tokens bound the live names a net mints (libpetri's ``budget_places``,
     NU-040): a transition that takes one and puts down a name without taking one is
     read as minting it."""
+    nu_max_classes: int | None = None
+    """libpetri's class limit for the name-aware state-class graph (Route B)."""
+    enumeration_max_classes: int | None = None
+    """libpetri's class limit for the state-class enumeration, which libpetri runs only
+    on a net without ``match:``, always or bounded environment places, or a deadline, exact
+    or window timing (``verify`` reads a delay on a transition with inputs as immediate)."""
 
     def over(self, base: ProofOptions) -> ProofOptions:
         """These options, falling back to ``base`` key by key."""
@@ -640,6 +646,8 @@ class ProofOptions:
             pick(self.assume_atomic_firing, base.assume_atomic_firing),
             pick(self.assume_atomic_nodes, base.assume_atomic_nodes),
             pick(self.budget_places, base.budget_places),
+            pick(self.nu_max_classes, base.nu_max_classes),
+            pick(self.enumeration_max_classes, base.enumeration_max_classes),
         )
 
 
@@ -2259,6 +2267,8 @@ _OPTION_KEYS = (
     "assume_atomic_firing",
     "assume_atomic_nodes",
     "budget_places",
+    "nu_max_classes",
+    "enumeration_max_classes",
 )
 _CLAIMS: tuple[ClaimKind, ...] = (
     "deadlock_free",
@@ -2396,7 +2406,13 @@ def _options(path: str, raw: Any, names: _Names) -> ProofOptions:
         twice = sorted({b for b in budget if budget.count(b) > 1})
         if twice:
             raise BlueprintError(bpath, f"{twice[0]!r} is listed twice", "list each place once")
-    return ProofOptions(initial, env, mode, sinks, when, atomic, atomic_nodes, budget)
+    nu_max, enum_max = (
+        _int(f"{path}.{key}", d[key], minimum=1) if key in d else None
+        for key in ("nu_max_classes", "enumeration_max_classes")
+    )
+    return ProofOptions(
+        initial, env, mode, sinks, when, atomic, atomic_nodes, budget, nu_max, enum_max
+    )
 
 
 def _claim(path: str, raw: Any, names: _Names) -> Claim:

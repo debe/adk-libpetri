@@ -737,6 +737,16 @@
             "$ref": "#/$defs/placeRef"
           },
           "description": "On a net with match:, places whose tokens bound the live names it mints (libpetri's budget_places): a transition that mints takes a token, and the join or drop that retires the name gives it back (a relay: join does not, or the budget no longer bounds the names). It takes safety claims such as place_bound off the name-aware graph, which any place growing without bound truncates; verify decides a safety claim the budget leaves unknown again without the budget. Outside an always or bounded environment, a truncated deadlock_free or joined_or_dead_lettered then goes to libpetri's name-coloured encoding, which may still answer unknown; under one, verify does not pass the budget for those two claims. A name that a transition taking a budget token puts down without taking one is read as fresh, so verify passes the budget only when the names are declared, and each such transition is a mint verify declares (mint:; one it leaves out over an error branch or timeout counts as none); a budget place no transition takes is still passed."
+        },
+        "nu_max_classes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "libpetri's class limit for the name-aware state-class graph of a net with match: (default 100000). A claim the graph is truncated on falls to libpetri's other routes, or stays unknown; a larger limit can close it, at the cost of time and memory."
+        },
+        "enumeration_max_classes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "libpetri's class limit for the state-class enumeration (default 50000). libpetri runs the enumeration only on a net without match:, with no always or bounded environment (arrivals and the default turn-by-turn inputs are fine), and untimed once verify reads delayed timings as immediate (a deadline, exact or window timing, or a delay on a transition with no input, keeps the net timed); on any other net the limit has no effect. A claim the enumeration is truncated on falls to libpetri's SMT pipeline (its structural checks, then Z3), which may answer unknown; a larger limit can close it, at the cost of time and memory."
         }
       }
     },

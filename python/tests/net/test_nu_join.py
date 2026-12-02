@@ -27,6 +27,7 @@ from adk_libpetri.net.proofs import (
     _deferred,
     _flows,
     claim_options,
+    claim_spec,
     names,
     split_nodes,
     turn_spec,
@@ -1679,6 +1680,160 @@ def test_a_claims_own_budget_places_lay_over_the_shared_ones() -> None:
     assert shared["budget_places"] == ["job"]
 
 
+@requires_z3
+def test_class_limits_in_prove_options_reach_libpetri(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Route B proves the two mints apart; at one class it is truncated, and the
+    # caller's own limit wins over the blueprint's.
+    data = two_mints_data({"arrivals": 2}, budget=False)
+    data["prove"]["options"]["nu_max_classes"] = 1
+    bp = parse_blueprint("n", data)
+    [claim] = bp.proof.claims
+    assert claim_options(bp, claim)["nu_max_classes"] == 1
+    [p] = verify_blueprint(bp)
+    assert p.result.verdict == "unknown" and p.result.route == "nu-scg", p.result.route
+    assert "truncated at 1 classes" in (p.result.reason or ""), p.result.reason
+    [own] = verify_blueprint(bp, nu_max_classes=100_000)
+    assert own.proven and own.result.route == "nu-scg", own.result.reason
+    # A claim's own limit lays over the shared one.
+    data["prove"]["claims"][0]["options"] = {"nu_max_classes": 100_000}
+    [claimed] = verify_blueprint(parse_blueprint("n", data))
+    assert claimed.proven, claimed.result.reason
+
+
+@requires_z3
+def test_an_enumeration_limit_in_prove_options_reaches_libpetri() -> None:
+    # The cycle is enumerated by default; at one class the enumeration stops, and the
+    # structural phase proves it instead.
+    data: dict[str, Any] = {
+        "places": {"a": {"seed": 1}, "b": {}},
+        "transitions": {"T": {"in": ["a"], "out": "b"}, "U": {"in": ["b"], "out": "a"}},
+        "prove": {"claims": ["deadlock_free"]},
+    }
+    [free] = verify_blueprint(parse_blueprint("f", data))
+    assert free.proven and free.result.route == "enumeration", free.result.route
+    data["prove"]["options"] = {"enumeration_max_classes": 1}
+    [capped] = verify_blueprint(parse_blueprint("f", data))
+    assert capped.proven and capped.result.route != "enumeration", capped.result.route
+    # The caller's limit wins over the blueprint's.
+    [caller] = verify_blueprint(parse_blueprint("f", data), enumeration_max_classes=50_000)
+    assert caller.proven and caller.result.route == "enumeration", caller.result.route
+    # A caller's None is no limit of its own: the blueprint's stays.
+    [unset] = verify_blueprint(parse_blueprint("f", data), enumeration_max_classes=None)
+    assert unset.proven and unset.result.route != "enumeration", unset.result.route
+    # A claim's own limit lays over the shared one.
+    data["prove"]["claims"] = [
+        {"deadlock_free": None, "options": {"enumeration_max_classes": 50_000}}
+    ]
+    [own] = verify_blueprint(parse_blueprint("f", data))
+    assert own.proven and own.result.route == "enumeration", own.result.route
+    # A claim's own limit reaches libpetri with no shared one.
+    del data["prove"]["options"]
+    data["prove"]["claims"] = [{"deadlock_free": None, "options": {"enumeration_max_classes": 1}}]
+    [alone] = verify_blueprint(parse_blueprint("f", data))
+    assert alone.proven and alone.result.route != "enumeration", alone.result.route
+
+
+def gated_cycle(environment: Any) -> dict[str, Any]:
+    """The a/b cycle of the enumeration test, and V, which moves the env place c to d."""
+    return {
+        "env": ["c"],
+        "places": {"a": {"seed": 1}, "b": {}, "c": {}, "d": {}},
+        "transitions": {
+            "T": {"in": ["a"], "out": "b"},
+            "U": {"in": ["b"], "out": "a"},
+            "V": {"in": ["c"], "out": "d"},
+        },
+        "prove": {
+            "options": {"environment": {"c": environment}, "sinks": ["d"]},
+            "claims": ["deadlock_free"],
+        },
+    }
+
+
+@requires_z3
+def test_the_enumeration_limit_does_nothing_under_an_always_or_bounded_environment() -> None:
+    # libpetri enumerates a net whose arrivals it closed, never one that keeps env places.
+    [free] = verify_blueprint(parse_blueprint("g", gated_cycle({"arrivals": 1})))
+    assert free.proven and free.result.route == "enumeration", free.result.route
+    for environment in ("always", {"bounded": 1}):
+        data = gated_cycle(environment)
+        [kept] = verify_blueprint(parse_blueprint("g", data))
+        assert kept.proven and kept.result.route == "smt", (environment, kept.result.route)
+        data["prove"]["options"]["enumeration_max_classes"] = 1
+        [capped] = verify_blueprint(parse_blueprint("g", data))
+        assert capped.proven and capped.result.route == "smt", (environment, capped.result.route)
+
+
+def timed_cycle(timing: dict[str, Any] | None, **options: Any) -> Blueprint:
+    """The a/b cycle of the enumeration test with ``timing`` on T, or, for ``None``,
+    with a source transition S that puts a token on the sink s after a delay."""
+    data: dict[str, Any] = {
+        "places": {"a": {"seed": 1}, "b": {}},
+        "transitions": {"T": {"in": ["a"], "out": "b"}, "U": {"in": ["b"], "out": "a"}},
+        "prove": {"options": options, "claims": ["deadlock_free"]},
+    }
+    if timing is None:
+        data["places"]["s"] = {}
+        data["transitions"]["S"] = {"out": "s", "timing": {"delayed": 5}}
+        data["prove"]["options"]["sinks"] = ["s"]
+    else:
+        data["transitions"]["T"]["timing"] = timing
+    return parse_blueprint("f", data)
+
+
+@requires_z3
+@pytest.mark.parametrize(
+    ("timing", "kept", "kind"),
+    [
+        ({"deadline": 5}, "T", "deadline"),
+        ({"exact": 5}, "T", "exact"),
+        ({"window": [1, 5]}, "T", "window"),
+        (None, "S", "delayed"),
+    ],
+    ids=["deadline", "exact", "window", "delayed_source"],
+)
+def test_the_enumeration_limit_does_nothing_on_a_net_that_stays_timed(
+    timing: dict[str, Any] | None, kept: str, kind: str
+) -> None:
+    # verify reads a delay on a transition with inputs as immediate; any other timing
+    # keeps the net timed, and libpetri enumerates only an untimed net.
+    for options in ({}, {"enumeration_max_classes": 1}):
+        bp = timed_cycle(timing, **options)
+        [claim] = bp.proof.claims
+        timings = {t.name: t.timing.kind for t in claim_spec(bp, claim).transitions}
+        assert timings[kept] == kind, timings
+        [r] = verify_blueprint(bp)
+        assert r.result.route != "enumeration", (timing, options, r.result.route)
+
+
+@requires_z3
+def test_a_delayed_transition_with_inputs_is_enumerated_and_takes_the_limit() -> None:
+    bp = timed_cycle({"delayed": 5})
+    [claim] = bp.proof.claims
+    assert {t.timing.kind for t in claim_spec(bp, claim).transitions} == {"immediate"}
+    [free] = verify_blueprint(bp)
+    assert free.proven and free.result.route == "enumeration", free.result.route
+    [capped] = verify_blueprint(timed_cycle({"delayed": 5}, enumeration_max_classes=1))
+    assert capped.proven and capped.result.route != "enumeration", capped.result.route
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"environment_mode": lp.always_available()},
+        {"sink_places": []},
+        {"initial_marking": {}},
+    ],
+    ids=["environment_mode", "sink_places", "initial_marking"],
+)
+def test_a_caller_option_the_blueprint_sets_is_refused(option: dict[str, Any]) -> None:
+    # Only the class limits give way to the caller: the claim's scope describes the
+    # blueprint's environment, sinks and marking, so another overlap stays an error.
+    bp = parse_blueprint("g", gated_cycle({"bounded": 1}))
+    with pytest.raises(TypeError, match="multiple values for keyword argument"):
+        verify_blueprint(bp, **option)
+
+
 UNTAKEN_NOTE = (
     "budget place {} is taken by no transition in this net, so it marks no transition as "
     "a mint; it is still passed, and changes how libpetri decides the claims"
@@ -1762,8 +1917,9 @@ def test_the_budget_free_rerun_gets_the_same_options_as_the_budgeted_run(
 ) -> None:
     # The second, budget-free verification gets every keyword the first one got
     # (assume_atomic_firing included) and the caller's verify options: only
-    # budget_places differs. nu_max_classes=1 truncates the budget-free name-aware
-    # graph, so the budgeted unknown stays; an uncapped rerun would find the violation.
+    # budget_places differs. The caller's class limit replaces the blueprint's on
+    # both calls. nu_max_classes=1 truncates the budget-free name-aware graph, so
+    # the budgeted unknown stays; an uncapped rerun would find the violation.
     from adk_libpetri.net import proofs
 
     seen: list[dict[str, Any]] = []
@@ -1774,12 +1930,38 @@ def test_the_budget_free_rerun_gets_the_same_options_as_the_budgeted_run(
         return verify(net, prop, **kwargs)
 
     monkeypatch.setattr(proofs.lp, "verify", spy)
-    bp = replace_options(fallback_budget_net(1), assume_atomic_firing=True)
+    bp = replace_options(fallback_budget_net(1), assume_atomic_firing=True, nu_max_classes=100_000)
     [p] = verify_blueprint(bp, 2, timeout_ms=1, nu_max_classes=1)
     first, second = seen
     assert first["assume_atomic_firing"] is True
     assert {k: v for k, v in first.items() if k != "budget_places"} == second
     assert (second["nu_max_classes"], second["timeout_ms"]) == (1, 1)
+    assert p.result.verdict == "unknown", p.result.route
+    assert _BUDGET_UNKNOWN not in p.notes, p.notes
+
+
+@requires_z3
+def test_the_blueprints_class_limit_reaches_the_budget_free_rerun(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With no caller limit, the blueprint's own nu_max_classes goes to both calls. It
+    # truncates the budget-free name-aware graph, so the budgeted unknown stays; an
+    # uncapped rerun would find the violation.
+    from adk_libpetri.net import proofs
+
+    seen: list[dict[str, Any]] = []
+    verify = proofs.lp.verify
+
+    def spy(net: Any, prop: Any, **kwargs: Any) -> lp.VerificationResult:
+        seen.append(dict(kwargs))
+        return verify(net, prop, **kwargs)
+
+    monkeypatch.setattr(proofs.lp, "verify", spy)
+    [p] = verify_blueprint(
+        replace_options(fallback_budget_net(1), nu_max_classes=1), 2, timeout_ms=1
+    )
+    first, second = seen
+    assert first["nu_max_classes"] == second["nu_max_classes"] == 1
     assert p.result.verdict == "unknown", p.result.route
     assert _BUDGET_UNKNOWN not in p.notes, p.notes
 
@@ -2029,6 +2211,13 @@ def two_mints(
 ) -> Blueprint:
     """F1 and F2 mint different names, so J, which joins them by name, never fires.
     ``spin`` adds Spin, which fills the unit place ``spill`` without bound."""
+    return parse_blueprint("n", two_mints_data(environment, budget=budget, bound=bound, spin=spin))
+
+
+def two_mints_data(
+    environment: Any, *, budget: bool = True, bound: int = 0, spin: bool = False
+) -> dict[str, Any]:
+    """The source of :func:`two_mints`."""
     options: dict[str, Any] = {"environment": {"job": environment, "job2": environment}}
     if budget:
         options["budget_places"] = ["budget"]
@@ -2052,18 +2241,15 @@ def two_mints(
     if spin:
         places["spill"] = {}
         transitions["Spin"] = {"in": ["job2"], "out": "spill"}
-    return parse_blueprint(
-        "n",
-        {
-            "env": ["job", "job2"],
-            "places": places,
-            "transitions": transitions,
-            "prove": {
-                "options": options,
-                "claims": [{"place_bound": {"place": "done", "bound": bound}}],
-            },
+    return {
+        "env": ["job", "job2"],
+        "places": places,
+        "transitions": transitions,
+        "prove": {
+            "options": options,
+            "claims": [{"place_bound": {"place": "done", "bound": bound}}],
         },
-    )
+    }
 
 
 @requires_z3

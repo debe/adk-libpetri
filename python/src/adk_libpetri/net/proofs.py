@@ -4,9 +4,16 @@ Each claim is one ``verify()`` call on the blueprint's structure (actions are
 never run), and a second, without ``budget_places``, when :func:`_verify` does
 not keep the budgeted result (an unknown safety claim). The caller's ``verify_options``
 (``timeout_ms``, ``total_budget_ms``) apply to each call, so a claim verified
-twice may take up to twice ``total_budget_ms``. A claim's options are the
-shared ``prove.options`` with the claim's own ``options`` laid over them key by
-key.
+twice may take up to twice ``total_budget_ms``. A class limit the caller passes
+(``nu_max_classes``, ``enumeration_max_classes``), other than ``None``, wins over
+the blueprint's; ``None`` keeps the blueprint's. Any other keyword the blueprint
+also sets raises ``TypeError``. A claim's options
+are the shared ``prove.options`` with the claim's own ``options`` laid over
+them key by key.
+
+* **class limits** -- ``nu_max_classes`` and ``enumeration_max_classes`` go
+  to libpetri as they are: the state-class graphs it builds stop there, and a
+  claim they truncate falls to its other routes or stays unknown.
 
 * **initial marking** -- the blueprint's seeds (``turnPermit`` included),
   then ``initial_marking`` place by place.
@@ -978,6 +985,11 @@ def _run(bp: Blueprint, claim: Claim, k: int | None) -> _Run:
     nu_kwargs, nu_notes = _nu_kwargs(bp, o, turns, injecting)
     kwargs.update(nu_kwargs)
     notes.extend(nu_notes)
+    limits = {
+        "nu_max_classes": o.nu_max_classes,
+        "enumeration_max_classes": o.enumeration_max_classes,
+    }
+    kwargs.update((key, n) for key, n in limits.items() if n is not None)
     if o.assume_atomic_firing is not None:
         kwargs["assume_atomic_firing"] = o.assume_atomic_firing
     if o.assume_atomic_firing:
@@ -1069,6 +1081,9 @@ _DEFERRED = (
 
 _QUIESCENCE = ("deadlock_free", "joined_or_dead_lettered")
 
+# The blueprint's keywords a caller's verify option of the same name replaces.
+_LIMITS = frozenset({"nu_max_classes", "enumeration_max_classes"})
+
 # Routes whose budgeted quiescence unknown the budget played no part in (_deferred).
 _REFUSING_ROUTES = ("unavailable", "nu-scg")
 
@@ -1089,12 +1104,18 @@ def _verify(
     refusal or a truncation libpetri already handed to its other routes, which a
     second run would not decide (:func:`_deferred`).
     """
-    result = lp.verify(net, _property(c), **run.kwargs, **verify_options)
+    # Only a class limit the caller sets (not None) gives way; None keeps the
+    # blueprint's, as k=None keeps the claims' own. Any other keyword both set stays
+    # a duplicate-keyword TypeError: the claim's scope describes the blueprint's own.
+    caller = {key: v for key, v in verify_options.items() if not (key in _LIMITS and v is None)}
+    yielded = _LIMITS & caller.keys()
+    own = {key: v for key, v in run.kwargs.items() if key not in yielded}
+    result = lp.verify(net, _property(c), **own, **caller)
     budgeted = "budget_places" in run.kwargs
     if not budgeted or result.is_proven() or result.is_violated() or c.kind in _QUIESCENCE:
         return result, (*run.notes, *(_deferred(result, c) if budgeted else ()))
-    kwargs = {key: v for key, v in run.kwargs.items() if key != "budget_places"}
-    blind = lp.verify(net, _property(c), **kwargs, **verify_options)
+    del own["budget_places"]
+    blind = lp.verify(net, _property(c), **own, **caller)
     if blind.is_proven() or blind.is_violated():
         return blind, (*run.notes, _BUDGET_UNKNOWN)
     return result, run.notes

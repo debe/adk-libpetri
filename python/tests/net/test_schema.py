@@ -148,6 +148,10 @@ BROKEN = [
         broken(prove={"options": {"budget_places": ["eventOut", "eventOut"]}}),
         id="budget place twice",
     ),
+    pytest.param(broken(prove={"options": {"nu_max_classes": 0}}), id="class limit zero"),
+    pytest.param(
+        broken(prove={"options": {"enumeration_max_classes": True}}), id="class limit a bool"
+    ),
     pytest.param(broken(prove={"onload": True}), id="unknown prove key"),
 ]
 """Rejected by the schema; every one past the first five is also a loader error."""
@@ -194,6 +198,15 @@ def test_the_schema_and_the_loader_accept_budget_places() -> None:
     assert not errors(data), errors(data)
     body = {k: v for k, v in data.items() if k not in ("agent_class", "name")}
     assert parse_blueprint("n", body).proof.options.budget_places == ("eventOut",)
+
+
+def test_the_schema_and_the_loader_accept_class_limits() -> None:
+    limits = {"nu_max_classes": 1_000_000, "enumeration_max_classes": 3_000_000}
+    data = {**MINIMAL, "prove": {"options": limits}}
+    assert not errors(data), errors(data)
+    body = {k: v for k, v in data.items() if k not in ("agent_class", "name")}
+    options = parse_blueprint("n", body).proof.options
+    assert (options.nu_max_classes, options.enumeration_max_classes) == (1_000_000, 3_000_000)
 
 
 def test_the_schema_names_every_key_the_loader_accepts() -> None:
