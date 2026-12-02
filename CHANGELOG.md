@@ -334,6 +334,18 @@ existed.
   `python/tests/readme_diagrams`.
 
 
+## Python 1.0.1 - 2026-12-02
+
+- **Python 3.14 and 3.15.** CI tests 3.11, 3.13, 3.14 and 3.15, and the
+  classifiers list them. The free-threaded builds (`3.14t`, `3.15t`) are not
+  tested: on them a chunk of an SSE stream that failed mid-turn can reach the
+  next turn's events (the streaming path is `@experimental`).
+- **A union field's type reads as written.** A load error about a mint into
+  an optional field named its type `Union` on Python 3.14 and later, where a
+  union has a `__name__`; it reads `Job | None` again.
+- **adk.libpetri.org opens on an introduction:** what adk-libpetri is, what
+  the page does, how to read a net and how to start, with a card per net.
+
 ## Python 1.0.0 - 2026-12-02
 
 1.0: blueprints and compiled workflows are stable, and every way a `prove:`
