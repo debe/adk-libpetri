@@ -1,0 +1,323 @@
+{
+  "format": 1,
+  "slug": "quorum",
+  "title": "Pattern B: K of N",
+  "blurb": "Five branches answer; `Quorum_Synthesize` takes exactly three results (`exactly: 3`), so K is in the topology. Late results drain once the quorum is met.",
+  "svg": "quorum",
+  "source": "python/tests/demos/patterns/yaml/yaml_quorum/root_agent.yaml",
+  "net": {
+    "places": [
+      {
+        "name": "eventOut",
+        "id": "p_eventOut",
+        "env": false
+      },
+      {
+        "name": "trigger1",
+        "id": "p_trigger1",
+        "env": false
+      },
+      {
+        "name": "trigger2",
+        "id": "p_trigger2",
+        "env": false
+      },
+      {
+        "name": "trigger3",
+        "id": "p_trigger3",
+        "env": false
+      },
+      {
+        "name": "trigger4",
+        "id": "p_trigger4",
+        "env": false
+      },
+      {
+        "name": "trigger5",
+        "id": "p_trigger5",
+        "env": false
+      },
+      {
+        "name": "quorumResult",
+        "id": "p_quorumResult",
+        "env": false
+      },
+      {
+        "name": "quorumMet",
+        "id": "p_quorumMet",
+        "env": false
+      },
+      {
+        "name": "quorumDiscarded",
+        "id": "p_quorumDiscarded",
+        "env": false
+      },
+      {
+        "name": "userIn",
+        "id": "p_userIn",
+        "env": true
+      }
+    ],
+    "transitions": [
+      {
+        "name": "Quorum_Start",
+        "id": "t_Quorum_Start",
+        "inputs": [
+          {
+            "place": "userIn",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [
+          "quorumResult",
+          "quorumMet",
+          "quorumDiscarded"
+        ],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "trigger1"
+            },
+            {
+              "type": "place",
+              "place": "trigger2"
+            },
+            {
+              "type": "place",
+              "place": "trigger3"
+            },
+            {
+              "type": "place",
+              "place": "trigger4"
+            },
+            {
+              "type": "place",
+              "place": "trigger5"
+            }
+          ]
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "move"
+      },
+      {
+        "name": "Quorum_RunBranch_1",
+        "id": "t_Quorum_RunBranch_1",
+        "inputs": [
+          {
+            "place": "trigger1",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "quorumResult"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:b1"
+      },
+      {
+        "name": "Quorum_RunBranch_2",
+        "id": "t_Quorum_RunBranch_2",
+        "inputs": [
+          {
+            "place": "trigger2",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "quorumResult"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:b2"
+      },
+      {
+        "name": "Quorum_RunBranch_3",
+        "id": "t_Quorum_RunBranch_3",
+        "inputs": [
+          {
+            "place": "trigger3",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "quorumResult"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:b3"
+      },
+      {
+        "name": "Quorum_RunBranch_4",
+        "id": "t_Quorum_RunBranch_4",
+        "inputs": [
+          {
+            "place": "trigger4",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "quorumResult"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:b4"
+      },
+      {
+        "name": "Quorum_RunBranch_5",
+        "id": "t_Quorum_RunBranch_5",
+        "inputs": [
+          {
+            "place": "trigger5",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "quorumResult"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:b5"
+      },
+      {
+        "name": "Quorum_Synthesize",
+        "id": "t_Quorum_Synthesize",
+        "inputs": [
+          {
+            "place": "quorumResult",
+            "kind": "exactly",
+            "n": 3
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "quorumMet"
+        ],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "quorumMet"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "node:synthesize"
+      },
+      {
+        "name": "Quorum_AbsorbLate",
+        "id": "t_Quorum_AbsorbLate",
+        "inputs": [
+          {
+            "place": "quorumResult",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "quorumMet"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "quorumDiscarded"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      }
+    ]
+  },
+  "initial": {
+    "userIn": 1
+  },
+  "claims": [
+    {
+      "label": "one synthesis per turn: place_bound(QUORUM_MET, 1)",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "quorumMet"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "one egress event per turn: place_bound(EVENT_OUT, 1)",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "eventOut"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "deadlock_free",
+      "kind": "deadlock_free",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [],
+      "bound": 0,
+      "sinks": [
+        "eventOut",
+        "quorumMet",
+        "quorumDiscarded",
+        "quorumResult"
+      ],
+      "sinksWhen": {}
+    }
+  ],
+  "tracks": []
+}

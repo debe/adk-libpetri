@@ -1,0 +1,432 @@
+{
+  "format": 1,
+  "slug": "speculative_race",
+  "title": "Pattern A: first wins, three branches",
+  "blurb": "Three ADK nodes race; the first result commits by consuming the turn's one `racePermit` and marks `raceWon`. Branches not yet started are held off by `inhibit: [raceWon]`, and a branch in flight finishes and drains to `raceDiscarded`.",
+  "svg": "speculative-race",
+  "source": "python/tests/demos/patterns/yaml/yaml_race/root_agent.yaml",
+  "net": {
+    "places": [
+      {
+        "name": "triggerA",
+        "id": "p_triggerA",
+        "env": false
+      },
+      {
+        "name": "triggerB",
+        "id": "p_triggerB",
+        "env": false
+      },
+      {
+        "name": "triggerC",
+        "id": "p_triggerC",
+        "env": false
+      },
+      {
+        "name": "branchADone",
+        "id": "p_branchADone",
+        "env": false
+      },
+      {
+        "name": "branchBDone",
+        "id": "p_branchBDone",
+        "env": false
+      },
+      {
+        "name": "branchCDone",
+        "id": "p_branchCDone",
+        "env": false
+      },
+      {
+        "name": "racePermit",
+        "id": "p_racePermit",
+        "env": false
+      },
+      {
+        "name": "raceWon",
+        "id": "p_raceWon",
+        "env": false
+      },
+      {
+        "name": "raceDiscarded",
+        "id": "p_raceDiscarded",
+        "env": false
+      },
+      {
+        "name": "userIn",
+        "id": "p_userIn",
+        "env": true
+      },
+      {
+        "name": "eventOut",
+        "id": "p_eventOut",
+        "env": false
+      }
+    ],
+    "transitions": [
+      {
+        "name": "Race_Start",
+        "id": "t_Race_Start",
+        "inputs": [
+          {
+            "place": "userIn",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [
+          "racePermit",
+          "raceWon",
+          "triggerA",
+          "triggerB",
+          "triggerC",
+          "branchADone",
+          "branchBDone",
+          "branchCDone",
+          "raceDiscarded"
+        ],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "triggerA"
+            },
+            {
+              "type": "place",
+              "place": "triggerB"
+            },
+            {
+              "type": "place",
+              "place": "triggerC"
+            },
+            {
+              "type": "place",
+              "place": "racePermit"
+            }
+          ]
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      },
+      {
+        "name": "Race_RunBranchA",
+        "id": "t_Race_RunBranchA",
+        "inputs": [
+          {
+            "place": "triggerA",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "raceWon"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "branchADone"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:fast"
+      },
+      {
+        "name": "Race_RunBranchB",
+        "id": "t_Race_RunBranchB",
+        "inputs": [
+          {
+            "place": "triggerB",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "raceWon"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "branchBDone"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:medium"
+      },
+      {
+        "name": "Race_RunBranchC",
+        "id": "t_Race_RunBranchC",
+        "inputs": [
+          {
+            "place": "triggerC",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "raceWon"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "branchCDone"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:slow"
+      },
+      {
+        "name": "Race_CommitA",
+        "id": "t_Race_CommitA",
+        "inputs": [
+          {
+            "place": "branchADone",
+            "kind": "one",
+            "n": 1
+          },
+          {
+            "place": "racePermit",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "raceWon"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Race_CommitB",
+        "id": "t_Race_CommitB",
+        "inputs": [
+          {
+            "place": "branchBDone",
+            "kind": "one",
+            "n": 1
+          },
+          {
+            "place": "racePermit",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "raceWon"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Race_CommitC",
+        "id": "t_Race_CommitC",
+        "inputs": [
+          {
+            "place": "branchCDone",
+            "kind": "one",
+            "n": 1
+          },
+          {
+            "place": "racePermit",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "raceWon"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Race_DiscardA",
+        "id": "t_Race_DiscardA",
+        "inputs": [
+          {
+            "place": "branchADone",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "raceWon"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "raceDiscarded"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      },
+      {
+        "name": "Race_DiscardB",
+        "id": "t_Race_DiscardB",
+        "inputs": [
+          {
+            "place": "branchBDone",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "raceWon"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "raceDiscarded"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      },
+      {
+        "name": "Race_DiscardC",
+        "id": "t_Race_DiscardC",
+        "inputs": [
+          {
+            "place": "branchCDone",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "raceWon"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "raceDiscarded"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      }
+    ]
+  },
+  "initial": {
+    "userIn": 1
+  },
+  "claims": [
+    {
+      "label": "one commit per turn: place_bound(RACE_WON, 1)",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "raceWon"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "one egress event per turn: place_bound(EVENT_OUT, 1)",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "eventOut"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "deadlock_free",
+      "kind": "deadlock_free",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [],
+      "bound": 0,
+      "sinks": [
+        "eventOut",
+        "raceWon",
+        "raceDiscarded"
+      ],
+      "sinksWhen": {
+        "raceWon": [
+          "triggerA",
+          "triggerB",
+          "triggerC"
+        ]
+      }
+    },
+    {
+      "label": "permit never stacks: place_bound(RACE_PERMIT, 1)",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: exactly 2 arrival(s) (userIn in any order, not turn by turn)",
+      "places": [
+        "racePermit"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    }
+  ],
+  "tracks": []
+}

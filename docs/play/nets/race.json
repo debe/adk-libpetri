@@ -1,0 +1,271 @@
+{
+  "format": 1,
+  "slug": "race",
+  "title": "The race, guarded by a permit",
+  "blurb": "The fix: `Race_Start` puts down one `permit`, and each commit consumes it. A second commit cannot start, in flight or not, so the verifier proves one answer per turn. Both branches start together, so the slow answer always lands and drains to `late`. The proof also covers a run where `won` holds the slow branch off, but no executor takes it.",
+  "svg": "hero-race",
+  "source": "python/tests/readme_diagrams/hero/race.yaml",
+  "net": {
+    "places": [
+      {
+        "name": "triggerA",
+        "id": "p_triggerA",
+        "env": false
+      },
+      {
+        "name": "triggerB",
+        "id": "p_triggerB",
+        "env": false
+      },
+      {
+        "name": "done",
+        "id": "p_done",
+        "env": false
+      },
+      {
+        "name": "permit",
+        "id": "p_permit",
+        "env": false
+      },
+      {
+        "name": "won",
+        "id": "p_won",
+        "env": false
+      },
+      {
+        "name": "late",
+        "id": "p_late",
+        "env": false
+      },
+      {
+        "name": "userIn",
+        "id": "p_userIn",
+        "env": true
+      },
+      {
+        "name": "eventOut",
+        "id": "p_eventOut",
+        "env": false
+      }
+    ],
+    "transitions": [
+      {
+        "name": "Race_Start",
+        "id": "t_Race_Start",
+        "inputs": [
+          {
+            "place": "userIn",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "triggerA"
+            },
+            {
+              "type": "place",
+              "place": "triggerB"
+            },
+            {
+              "type": "place",
+              "place": "permit"
+            }
+          ]
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "move"
+      },
+      {
+        "name": "Race_RunA",
+        "id": "t_Race_RunA",
+        "inputs": [
+          {
+            "place": "triggerA",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "won"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "done"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "node:fast"
+      },
+      {
+        "name": "Race_RunB",
+        "id": "t_Race_RunB",
+        "inputs": [
+          {
+            "place": "triggerB",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "won"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "done"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "node:slow"
+      },
+      {
+        "name": "Race_Commit",
+        "id": "t_Race_Commit",
+        "inputs": [
+          {
+            "place": "done",
+            "kind": "one",
+            "n": 1
+          },
+          {
+            "place": "permit",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "won"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Race_Drop",
+        "id": "t_Race_Drop",
+        "inputs": [
+          {
+            "place": "done",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "won"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "late"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": false,
+        "action": "move"
+      }
+    ]
+  },
+  "initial": {
+    "userIn": 1
+  },
+  "claims": [
+    {
+      "label": "one answer per turn",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "eventOut"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "deadlock_free",
+      "kind": "deadlock_free",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [],
+      "bound": 0,
+      "sinks": [
+        "eventOut",
+        "won",
+        "late"
+      ],
+      "sinksWhen": {
+        "won": [
+          "triggerA",
+          "triggerB"
+        ]
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "id": "story",
+      "title": "Step through a turn",
+      "steps": [
+        {
+          "fire": "Race_Start",
+          "branch": 0,
+          "text": "The question arrives on `userIn`. `Race_Start` starts both branches and puts down the one `permit`."
+        },
+        {
+          "fire": "Race_RunA",
+          "branch": 0,
+          "text": "The fast branch runs its ADK node and answers onto `done`."
+        },
+        {
+          "fire": "Race_Commit",
+          "branch": 0,
+          "text": "`Race_Commit` starts: it takes the answer and the `permit`. Its action is in flight, so `won` is still empty."
+        },
+        {
+          "fire": "Race_RunB",
+          "branch": 0,
+          "text": "The slow branch answers too, onto `done`. It started with the fast one, before `won` was marked."
+        },
+        {
+          "fire": "complete:Race_Commit",
+          "branch": 0,
+          "text": "The commit lands: one answer on `eventOut`, and `won` is marked. The second answer waits on `done`, and no `permit` is left to commit it."
+        },
+        {
+          "fire": "Race_Drop",
+          "branch": 0,
+          "text": "`Race_Drop`, at priority -10, reads `won` and sets the late answer aside on `late`. Only one answer left the net, on `eventOut`."
+        }
+      ]
+    }
+  ]
+}

@@ -37,13 +37,16 @@ python3 -m venv "$WORK/venv"
 "$WORK/venv/bin/pip" install -q --upgrade pip
 "$WORK/venv/bin/pip" install -q "${WHEEL}[dev]"
 
-# The suite finds spec/ (conformance) and docs/diagrams (readme_diagrams)
-# relative to the tests' parent's parent, so mirror that layout.
-mkdir -p "$WORK/python" "$WORK/docs/diagrams"
+# The suite finds spec/ (conformance), docs/diagrams (readme_diagrams) and
+# docs/play plus docs/index.html (play) relative to the tests' parent's
+# parent, so mirror that layout.
+mkdir -p "$WORK/python" "$WORK/docs/diagrams" "$WORK/docs/play"
 cp -R "$PY_DIR/tests" "$WORK/python/tests"
 cp "$PY_DIR/pyproject.toml" "$WORK/python/pyproject.toml"
 cp -R "$PROJECT_ROOT/spec" "$WORK/spec"
 cp -R "$PROJECT_ROOT/docs/diagrams/dot" "$PROJECT_ROOT/docs/diagrams/hero" "$WORK/docs/diagrams/"
+cp -R "$PROJECT_ROOT/docs/play/nets" "$WORK/docs/play/"
+cp "$PROJECT_ROOT/docs/index.html" "$WORK/docs/index.html"
 
 INSTALLED="$("$WORK/venv/bin/python" -c 'import adk_libpetri, pathlib; print(pathlib.Path(adk_libpetri.__file__).parent)')"
 case "$INSTALLED" in

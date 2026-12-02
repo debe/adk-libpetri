@@ -3,17 +3,22 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "Renders the README diagrams: illustrative sketches built via the libpetri npm package (dot/sketch-*.dot), plus every DOT file in dot/ (including those exported by Java's ReadmeDiagramsTest and Python's tests/readme_diagrams), to SVG via graphviz.",
+  "description": "Renders the README diagrams: illustrative sketches built via the libpetri npm package (dot/sketch-*.dot), plus every DOT file in dot/ (including those exported by Java's ReadmeDiagramsTest and Python's tests/readme_diagrams), to SVG via graphviz. `npm run play` builds adk.libpetri.org (docs/index.html) from docs/play/nets.",
   "scripts": {
     "sketches": "tsx src/index.ts",
     "render": "mkdir -p svg && for f in dot/*.dot; do dot -Tsvg \"$f\" -o \"svg/$(basename \"$f\" .dot).svg\" || exit 1; done",
     "build": "npm run sketches && npm run render && npm run hero",
-    "hero": "tsx src/hero.ts"
+    "hero": "tsx src/hero.ts",
+    "play": "tsx src/play/build.ts",
+    "play:test": "tsx --test src/play/*.test.ts",
+    "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "libpetri": "^10.1.0"
   },
   "devDependencies": {
+    "@types/node": "^22.20.7",
+    "esbuild": "^0.28.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   }

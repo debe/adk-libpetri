@@ -1,0 +1,273 @@
+{
+  "format": 1,
+  "slug": "race_naive",
+  "title": "A race, guarded the obvious way",
+  "blurb": "Two ADK nodes answer the same question, and only the first answer may leave. The obvious guard commits only while nobody has won (`inhibit: [won]`). The net is deadlock-free, yet the verifier finds a run where two answers leave: a second commit starts while the first one's action is still in flight, before `won` is marked. libpetri's note on the counterexample says the Rust executor, which libpetri-py runs on, may start a transition again while its action runs. This commit's action (`emit`) is synchronous, so even there it never runs twice at once; with an asynchronous commit, libpetri-py can take this run.",
+  "svg": "hero-race-naive",
+  "source": "python/tests/readme_diagrams/hero/race_naive.yaml",
+  "net": {
+    "places": [
+      {
+        "name": "triggerA",
+        "id": "p_triggerA",
+        "env": false
+      },
+      {
+        "name": "triggerB",
+        "id": "p_triggerB",
+        "env": false
+      },
+      {
+        "name": "done",
+        "id": "p_done",
+        "env": false
+      },
+      {
+        "name": "won",
+        "id": "p_won",
+        "env": false
+      },
+      {
+        "name": "late",
+        "id": "p_late",
+        "env": false
+      },
+      {
+        "name": "userIn",
+        "id": "p_userIn",
+        "env": true
+      },
+      {
+        "name": "eventOut",
+        "id": "p_eventOut",
+        "env": false
+      }
+    ],
+    "transitions": [
+      {
+        "name": "Race_Start",
+        "id": "t_Race_Start",
+        "inputs": [
+          {
+            "place": "userIn",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "triggerA"
+            },
+            {
+              "type": "place",
+              "place": "triggerB"
+            }
+          ]
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "move"
+      },
+      {
+        "name": "Race_RunA",
+        "id": "t_Race_RunA",
+        "inputs": [
+          {
+            "place": "triggerA",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "won"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "done"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "node:fast"
+      },
+      {
+        "name": "Race_RunB",
+        "id": "t_Race_RunB",
+        "inputs": [
+          {
+            "place": "triggerB",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "won"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "done"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": false,
+        "action": "node:slow"
+      },
+      {
+        "name": "Race_Commit",
+        "id": "t_Race_Commit",
+        "inputs": [
+          {
+            "place": "done",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "won"
+        ],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "won"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Race_Drop",
+        "id": "t_Race_Drop",
+        "inputs": [
+          {
+            "place": "done",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "won"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "late"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": false,
+        "action": "move"
+      }
+    ]
+  },
+  "initial": {
+    "userIn": 1
+  },
+  "claims": [
+    {
+      "label": "one answer per turn",
+      "kind": "place_bound",
+      "verdict": "violated",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "eventOut"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "deadlock_free",
+      "kind": "deadlock_free",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [],
+      "bound": 0,
+      "sinks": [
+        "eventOut",
+        "won",
+        "late"
+      ],
+      "sinksWhen": {
+        "won": [
+          "triggerA",
+          "triggerB"
+        ]
+      }
+    }
+  ],
+  "tracks": [
+    {
+      "id": "counterexample",
+      "title": "libpetri's counterexample to “one answer per turn”",
+      "claim": "one answer per turn",
+      "notes": [
+        "NOTE (CONC-002): the counterexample starts 'Race_Commit' again while its earlier firing is still in flight (inflight:Race_Commit marked). The Rust executor starts a transition again while its action runs; the Java and TypeScript executors never do, so on them this counterexample may be a false alarm."
+      ],
+      "fires": [
+        "Race_Start",
+        "Race_RunA",
+        "Race_Commit",
+        "Race_RunB",
+        "Race_Commit",
+        "complete:Race_Commit",
+        "complete:Race_Commit"
+      ],
+      "markings": [
+        {
+          "userIn": 1
+        },
+        {
+          "triggerA": 1,
+          "triggerB": 1
+        },
+        {
+          "done": 1,
+          "triggerB": 1
+        },
+        {
+          "inflight:Race_Commit": 1,
+          "triggerB": 1
+        },
+        {
+          "done": 1,
+          "inflight:Race_Commit": 1
+        },
+        {
+          "inflight:Race_Commit": 2
+        },
+        {
+          "eventOut": 1,
+          "inflight:Race_Commit": 1,
+          "won": 1
+        },
+        {
+          "eventOut": 2,
+          "won": 2
+        }
+      ]
+    }
+  ]
+}

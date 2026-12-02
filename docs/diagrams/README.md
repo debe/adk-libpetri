@@ -65,13 +65,35 @@ the `adk-libpetri verify` output the Python step wrote to `hero/`. Both director
 checked in, so a reader on GitHub sees the diagrams without running
 anything. When a diagram is removed, delete its `.dot` and its `.svg`.
 
+### Net player (adk.libpetri.org)
+
+`docs/index.html` is the page GitHub Pages serves at adk.libpetri.org: the
+two hero nets, their verdicts and libpetri's counterexample, to replay or to
+fire by hand. It is built in two more steps and a check, from the repository
+root, after the three above when a hero blueprint or its DOT file changed (the
+page embeds `svg/hero-race*.svg`). The Python step runs in the `python/` venv:
+
+```bash
+cd python && PLAY_WRITE=1 pytest tests/play    # writes docs/play/nets/*.json
+cd ../docs/diagrams && npm run play             # writes docs/index.html
+npm run play:test                               # checks the firing rule
+```
+
+`pytest tests/play` golden-checks the JSON files and that `docs/index.html`
+embeds them (with `PLAY_WRITE=1` it skips the page check, which `npm run play`
+answers next). `npm run play:test` checks the player's firing rule against
+libpetri's counterexamples and, in every marking each net can reach, against
+the steps of libpetri's state-class graph; it needs Node.js and runs locally
+only, not in CI.
+
 ## Required tools
 
 - The golden checks need only Java and Maven, or Python with the
   `python/` dev install; CI runs both without graphviz.
-- Node.js 20 or later for the `tsx` runner, and graphviz `dot` on the
-  path, are needed only to regenerate the SVGs locally. On Debian or
-  Ubuntu install graphviz with `apt install graphviz`.
+- Node.js 20 or later for the `tsx` runner is needed only to regenerate
+  the SVGs and to build or test the net player (`docs/index.html`), and
+  graphviz `dot` on the path only for the SVGs. On Debian or Ubuntu
+  install graphviz with `apt install graphviz`.
 
 ## What gets rendered
 

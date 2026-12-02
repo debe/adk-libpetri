@@ -1,0 +1,354 @@
+{
+  "format": 1,
+  "slug": "optimistic_commit",
+  "title": "Pattern C: preference with a fallback",
+  "blurb": "A cheap and a slow path start together. `Opt_Validate` routes the cheap answer to pass or fail, an xor, and exactly one of `Opt_CommitCheap` and `Opt_CommitSlow` commits. Fire `Opt_Validate` to choose the branch.",
+  "svg": "optimistic-commit",
+  "source": "python/tests/demos/patterns/yaml/yaml_optimistic/root_agent.yaml",
+  "net": {
+    "places": [
+      {
+        "name": "cheapTrigger",
+        "id": "p_cheapTrigger",
+        "env": false
+      },
+      {
+        "name": "slowTrigger",
+        "id": "p_slowTrigger",
+        "env": false
+      },
+      {
+        "name": "cheapDone",
+        "id": "p_cheapDone",
+        "env": false
+      },
+      {
+        "name": "slowDone",
+        "id": "p_slowDone",
+        "env": false
+      },
+      {
+        "name": "validationPassed",
+        "id": "p_validationPassed",
+        "env": false
+      },
+      {
+        "name": "validationFailed",
+        "id": "p_validationFailed",
+        "env": false
+      },
+      {
+        "name": "committed",
+        "id": "p_committed",
+        "env": false
+      },
+      {
+        "name": "slowDiscarded",
+        "id": "p_slowDiscarded",
+        "env": false
+      },
+      {
+        "name": "cheapPending",
+        "id": "p_cheapPending",
+        "env": false
+      },
+      {
+        "name": "userIn",
+        "id": "p_userIn",
+        "env": true
+      },
+      {
+        "name": "eventOut",
+        "id": "p_eventOut",
+        "env": false
+      }
+    ],
+    "transitions": [
+      {
+        "name": "Opt_StartBoth",
+        "id": "t_Opt_StartBoth",
+        "inputs": [
+          {
+            "place": "userIn",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [
+          "committed",
+          "validationPassed",
+          "validationFailed",
+          "cheapTrigger",
+          "slowTrigger",
+          "cheapDone",
+          "slowDone",
+          "cheapPending",
+          "slowDiscarded"
+        ],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "cheapTrigger"
+            },
+            {
+              "type": "place",
+              "place": "slowTrigger"
+            }
+          ]
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      },
+      {
+        "name": "Opt_RunCheap",
+        "id": "t_Opt_RunCheap",
+        "inputs": [
+          {
+            "place": "cheapTrigger",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "cheapDone"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:cheap"
+      },
+      {
+        "name": "Opt_RunSlow",
+        "id": "t_Opt_RunSlow",
+        "inputs": [
+          {
+            "place": "slowTrigger",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "committed"
+        ],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "slowDone"
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:slow"
+      },
+      {
+        "name": "Opt_Validate",
+        "id": "t_Opt_Validate",
+        "inputs": [
+          {
+            "place": "cheapDone",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "xor",
+          "children": [
+            {
+              "type": "and",
+              "children": [
+                {
+                  "type": "place",
+                  "place": "validationPassed"
+                },
+                {
+                  "type": "place",
+                  "place": "cheapPending"
+                }
+              ]
+            },
+            {
+              "type": "and",
+              "children": [
+                {
+                  "type": "place",
+                  "place": "validationFailed"
+                },
+                {
+                  "type": "place",
+                  "place": "cheapPending"
+                }
+              ]
+            }
+          ]
+        },
+        "priority": 0,
+        "timing": null,
+        "split": true,
+        "action": "node:validate"
+      },
+      {
+        "name": "Opt_CommitCheap",
+        "id": "t_Opt_CommitCheap",
+        "inputs": [
+          {
+            "place": "validationPassed",
+            "kind": "one",
+            "n": 1
+          },
+          {
+            "place": "cheapPending",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [],
+        "inhibitors": [
+          "committed"
+        ],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "committed"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Opt_CommitSlow",
+        "id": "t_Opt_CommitSlow",
+        "inputs": [
+          {
+            "place": "slowDone",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "validationFailed"
+        ],
+        "inhibitors": [
+          "committed"
+        ],
+        "resets": [],
+        "output": {
+          "type": "and",
+          "children": [
+            {
+              "type": "place",
+              "place": "eventOut"
+            },
+            {
+              "type": "place",
+              "place": "committed"
+            }
+          ]
+        },
+        "priority": 10,
+        "timing": null,
+        "split": true,
+        "action": "emit"
+      },
+      {
+        "name": "Opt_DiscardSlow",
+        "id": "t_Opt_DiscardSlow",
+        "inputs": [
+          {
+            "place": "slowDone",
+            "kind": "one",
+            "n": 1
+          }
+        ],
+        "reads": [
+          "committed"
+        ],
+        "inhibitors": [],
+        "resets": [],
+        "output": {
+          "type": "place",
+          "place": "slowDiscarded"
+        },
+        "priority": -10,
+        "timing": null,
+        "split": true,
+        "action": "move"
+      }
+    ]
+  },
+  "initial": {
+    "userIn": 1
+  },
+  "claims": [
+    {
+      "label": "one commit per turn: place_bound(COMMITTED, 1)",
+      "kind": "place_bound",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "committed"
+      ],
+      "bound": 1,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "validation verdicts exclusive: mutual_exclusion(PASSED, FAILED)",
+      "kind": "mutual_exclusion",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [
+        "validationPassed",
+        "validationFailed"
+      ],
+      "bound": 0,
+      "sinks": [],
+      "sinksWhen": {}
+    },
+    {
+      "label": "deadlock_free",
+      "kind": "deadlock_free",
+      "verdict": "proven",
+      "scope": "userIn: the 1 token(s) initial_marking seeds, no further turn",
+      "places": [],
+      "bound": 0,
+      "sinks": [
+        "eventOut",
+        "committed",
+        "slowDiscarded",
+        "validationPassed",
+        "validationFailed",
+        "cheapPending"
+      ],
+      "sinksWhen": {
+        "committed": [
+          "slowTrigger"
+        ]
+      }
+    }
+  ],
+  "tracks": []
+}
