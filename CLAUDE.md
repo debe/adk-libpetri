@@ -51,7 +51,7 @@ PUBLICAPI_WRITE=1 pytest tests/test_public_api.py   # regenerate spec/api/python
 adk-libpetri skill                       # print the coding-agent skill (net/SKILL.md)
 ```
 
-Python 3.11+, google-adk `~=2.15.1`, libpetri-py `>=8.2,<9`. `REQUIRE_Z3=1`
+Python 3.11+, google-adk `~=2.15.1`, libpetri-py `>=8.3,<9`. `REQUIRE_Z3=1`
 makes `tests/test_z3_gate.py` fail without the `z3` binary. Never name a test
 directory `docs/` (the TypeDoc rule in `.gitignore` would hide it).
 `tests/test_public_api.py` golden-checks the public API in
@@ -385,10 +385,12 @@ and not behind `origin/main`, `build` and `twine` importable by `python3`,
 before the upload, which cannot be undone), a CHANGELOG section for the
 version, and a tag that does not yet exist.
 
-**Versioning is 0.x.** A minor may break API. The turn-based path is the
-settled part; `@Experimental` surfaces (SSE, BIDI/live) may change in any
-release. Do not describe anything as "stable for 1.x" anywhere in the
-repo: that phrasing predates the first real release and was removed.
+**Versioning.** Python is 1.x and follows semver for every surface not
+marked `@experimental`: the turn-based path, `adk_libpetri.net` (blueprints,
+the CLI) and `adk_libpetri.workflow`. SSE, BIDI/live, checkpoints, `web/`
+and its `MarkingTraces` stay `@experimental` and may change in any release.
+Java is 0.x: a minor may break API, and its `@Experimental` surfaces (SSE,
+BIDI/live) may change in any release. Do not describe the Java port as stable.
 
 **No `-SNAPSHOT`.** Mirroring libpetri, `java/pom.xml` carries a bare
 release version on `main` between releases. There is no post-release bump

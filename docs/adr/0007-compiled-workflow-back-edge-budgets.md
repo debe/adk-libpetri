@@ -2,8 +2,8 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-06
-- **Scope:** Python `0.1.0`, `from_workflow` (`@experimental`). Amends design
-  commitment 6.
+- **Scope:** Python `0.1.0`, `from_workflow` (stable since `1.0.0`). Amends
+  design commitment 6.
 
 ## Context
 

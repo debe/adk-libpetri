@@ -116,7 +116,7 @@ class OtelEventStore(tracer: Tracer, delegate: Any, subnet_of: Callable[[str], s
     def events(self, **filters: Any) -> list[Any]
     def is_enabled(self) -> bool
     def set_invocation_context(self, ctx: otel_context.Context) -> otel_context.Context
-class PerSessionEventStore (Protocol)  @experimental
+class PerSessionEventStore (Protocol)
     def for_session(self, key: SessionKey, initial: Mapping[str, int] | None = None, /) -> EventStoreProtocol
 SUBNET_ATTRIBUTE: 'libpetri.subnet'
 TRANSITION_ATTRIBUTE: 'libpetri.transition'
@@ -143,21 +143,21 @@ class TransferTarget(agent_name: str) -> None
 USER_IN: <Place userIn: Content>
 
 [adk_libpetri.net]
-class ActionPlan(transition: str, kind: ActionKind, takes: tuple[In, ...], reads: tuple[Place[Any], ...], branches: tuple[Branch, ...], routes: Mapping[str, int] = <factory>, default: int | None = None, error: int | None = None, node: Any = None, author: str = '', witnesses: frozenset[str] = frozenset(), mints: tuple[tuple[str, tuple[str, ...]], ...] = (), keys: tuple[tuple[str, tuple[str, ...]], ...] = (), relays: tuple[tuple[str, tuple[str, ...]], ...] = ()) -> None  @experimental
+class ActionPlan(transition: str, kind: ActionKind, takes: tuple[In, ...], reads: tuple[Place[Any], ...], branches: tuple[Branch, ...], routes: Mapping[str, int] = <factory>, default: int | None = None, error: int | None = None, node: Any = None, author: str = '', witnesses: frozenset[str] = frozenset(), mints: tuple[tuple[str, tuple[str, ...]], ...] = (), keys: tuple[tuple[str, tuple[str, ...]], ...] = (), relays: tuple[tuple[str, tuple[str, ...]], ...] = (), contract: tuple[tuple[str, str, tuple[str, ...]], ...] = ()) -> None
     def action(self, scope: NetScope, prefix: str = '') -> Action
 BLUEPRINT_VERSION: 1
-class Blueprint(name: str, spec: NetSpec, seeds: Mapping[str, tuple[Any, ...]], env: tuple[str, ...], plans: Mapping[str, ActionPlan], mounts: tuple[Mount, ...] = (), proof: ProofPlan = <factory>, source: str | None = None, asynchronous: tuple[str, ...] = (), rest: tuple[str, ...] = (), node_transitions: tuple[str, ...] = (), release: str | None = None) -> None  @experimental
+class Blueprint(name: str, spec: NetSpec, seeds: Mapping[str, tuple[Any, ...]], env: tuple[str, ...], plans: Mapping[str, ActionPlan], mounts: tuple[Mount, ...] = (), proof: ProofPlan = <factory>, source: str | None = None, asynchronous: tuple[str, ...] = (), rest: tuple[str, ...] = (), node_transitions: tuple[str, ...] = (), release: str | None = None) -> None
     def actions(self, scope: NetScope, prefix: str = '') -> dict[str, Action]
     def initial_counts(self) -> dict[str, int]
     def initial_marking(self) -> dict[str, list[Any]]
-class BlueprintError(Exception)  @experimental
+class BlueprintError(Exception)
     def with_source(self, source: str | None) -> BlueprintError
-class NetProof(label: str, result: lp.VerificationResult, kind: ClaimKind, scope: str = '', notes: tuple[str, ...] = ()) -> None  @experimental
+class NetProof(label: str, result: lp.VerificationResult, kind: ClaimKind, scope: str = '', notes: tuple[str, ...] = ()) -> None
     property proven: bool
     property violated: bool
-class NetRunError(RuntimeError)  @experimental
-class NodeError(node: str, error_code: str, message: str) -> None  @experimental
-class PetriNet  @experimental
+class NetRunError(RuntimeError)
+class NodeError(node: str, error_code: str, message: str) -> None
+class PetriNet
     field rerun_on_resume: bool
     field blueprint_version: int
     field nodes: list[EdgeItem]
@@ -183,9 +183,10 @@ class PetriNet  @experimental
     property spec: NetSpec
     def verify(self, k: int | None = None, **verify_options: Any) -> list[NetProof]
 RELEASED: <dict>
+class RelayContractError(Exception)
 def is_released(event: Any) -> bool
-def parse_blueprint(name: str, data: Mapping[str, Any], *, nodes: Mapping[str, Any] | None = None, package: str | None = None, source: str | None = None) -> Blueprint  @experimental
-def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any) -> list[NetProof]  @experimental
+def parse_blueprint(name: str, data: Mapping[str, Any], *, nodes: Mapping[str, Any] | None = None, package: str | None = None, source: str | None = None) -> Blueprint
+def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any) -> list[NetProof]
 
 [adk_libpetri.runner]
 class Builder(net: lp.BuiltNet, spec: NetSpec | None, actions: dict[str, Any] | None) -> None
@@ -311,7 +312,7 @@ def serve(agents_dir: str = '.', *, host: str = '127.0.0.1', port: int = 8000, r
 
 [adk_libpetri.workflow]
 class AmbiguousRouteError(adk_libpetri.workflow.report.WorkflowRunError)
-class CompiledWorkflow(workflow: Workflow, spec: NetSpec, report: TranslationReport, verification_spec: NetSpec, max_concurrency: int | None, budgets: dict[tuple[str, str], int]) -> None  @experimental
+class CompiledWorkflow(workflow: Workflow, spec: NetSpec, report: TranslationReport, verification_spec: NetSpec, max_concurrency: int | None, budgets: dict[tuple[str, str], int]) -> None
     def actions(self, scope: TurnScope, author: str | None = None) -> dict[str, Action]
     def idle_place(self, node: str) -> Place[None]
     def initial_counts(self) -> dict[str, int]
@@ -328,7 +329,7 @@ class LoopBudgetExhausted(adk_libpetri.workflow.report.WorkflowRunError)
 class NodeOutput(node: str, output: Any) -> None
 class NotInterruptibleError(adk_libpetri.workflow.report.WorkflowRunError)
 class Parked(node: str, interrupt_id: str, trigger: WfToken, run_id: str = '1') -> None
-class PetriWorkflow  @experimental
+class PetriWorkflow
     field rerun_on_resume: bool
     field edges: list[EdgeItem]
     field max_concurrency: int | None
@@ -356,15 +357,15 @@ class TranslationReport(workflow: str, findings: list[Finding] = <factory>) -> N
     property rejected: list[Finding]
 class WfToken(input: Any, branch: str | None = None, use_sub_branch: bool = False) -> None
 class WorkflowFailure(node: str, error_code: str, message: str, error: BaseException | None = None, node_path: str = '', from_node: bool = False) -> None
-class WorkflowProof(label: str, result: lp.VerificationResult, kind: Kind = 'safety', scope: str = '', notes: tuple[str, ...] = ()) -> None  @experimental
+class WorkflowProof(label: str, result: lp.VerificationResult, kind: Kind = 'safety', scope: str = '', notes: tuple[str, ...] = ()) -> None
     property proven: bool
     property violated: bool
 class WorkflowRunError(RuntimeError)
 class WorkflowTranslationError(ValueError)
-def compile_workflow(workflow: Workflow, *, interruptible: Iterable[str] = (), back_edge_budget: Mapping[tuple[str, str], int] | None = None, multi_route: MultiRoute = 'reject', state: StateMode = 'reject') -> CompiledWorkflow  @experimental
-def route_coverage(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]  @experimental
-def verify_workflow(cw: CompiledWorkflow, k: int | None = None, *, deadlock: bool = True, **verify_options: Any) -> list[WorkflowProof]  @experimental
-def workflow_properties(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]  @experimental
+def compile_workflow(workflow: Workflow, *, interruptible: Iterable[str] = (), back_edge_budget: Mapping[tuple[str, str], int] | None = None, multi_route: MultiRoute = 'reject', state: StateMode = 'reject') -> CompiledWorkflow
+def route_coverage(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]
+def verify_workflow(cw: CompiledWorkflow, k: int | None = None, *, deadlock: bool = True, **verify_options: Any) -> list[WorkflowProof]
+def workflow_properties(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]
 
 [adk_libpetri.subnet.actions]
 alias ActionMap = collections.abc.Mapping[str, collections.abc.Callable[[adk_libpetri._spec.Ctx], None] | collections.abc.Callable[[adk_libpetri._spec.Ctx], collections.abc.Awaitable[None]]]

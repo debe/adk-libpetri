@@ -1,4 +1,4 @@
-"""``PetriWorkflow``: a compiled ADK workflow served as an ADK node (``@experimental``).
+"""``PetriWorkflow``: a compiled ADK workflow served as an ADK node.
 
 Drop-in for ``Runner(node=workflow)``::
 
@@ -52,7 +52,6 @@ from libpetri import EventStoreProtocol
 from pydantic import Field, PrivateAttr
 
 from .._aio import OrchestratorLoop
-from .._experimental import experimental
 from .._net_node import NetNodeBase
 from ..bridge import NodeEventStore
 from ..runner.petri_runner import Builder, PetriRunner
@@ -71,7 +70,6 @@ from .report import NotInterruptibleError
 from .tokens import Resumed
 
 
-@experimental
 class PetriWorkflow(NetNodeBase):
     rerun_on_resume: bool = True
 

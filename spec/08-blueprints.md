@@ -66,27 +66,37 @@ config; ADK's loader builds it and the node serves it under the stock
 - **NET-011** `prove:` runs one `verify()` per claim (`deadlock_free`,
   `place_bound`, `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered`)
   on the composed net, with shared options and per-claim options laid over
-  them, and a second without `budget_places` when the budgeted result does
-  not stand. The caller's verify options apply to each call, and win over the
+  them. The caller's verify options apply to each call, and win over the
   blueprint's own `nu_max_classes` and `enumeration_max_classes` (a caller's
   `None` keeps the blueprint's), which go to libpetri as they are. `verify(k=N)`
-  replaces the `arrivals` bounds and the number of turns.
+  replaces the `arrivals` bounds and the number of turns; `k` below 1 is a
+  `ValueError`, and a `priority_semantics` verify option other than the
+  default a `TypeError`.
   With no `environment` the inputs come turn by turn (the next after an answer
-  and the turn's node runs): one turn for a safety claim, two for
-  `deadlock_free` and `joined_or_dead_lettered`. Every `env:` place, and for a
-  safety claim `turnAbort`, arrives; an explicit `environment` that leaves out
-  an `env:` place is a load error, as is `assume_atomic_firing` on a net with
-  nodes without `assume_atomic_nodes`. `budget_places` is passed to libpetri
+  and the turn's node runs): the first turn for a safety claim, the first two
+  for `deadlock_free` and `joined_or_dead_lettered`, and each verdict's scope
+  says so ("the first turn only"). Every `env:` place, and for a safety claim
+  `turnAbort`, arrives; the claims about the net at rest leave `turnAbort` out.
+  Load errors keep a proof from holding vacuously: an explicit `environment`
+  that leaves out an `env:` place, an `arrivals` maximum of 0, an
+  `initial_marking` that closes an `env:` place with 0 tokens, and
+  `assume_atomic_firing` on a net with nodes without `assume_atomic_nodes`.
+  A `node:` that takes a name and relays it (NU-051) is checked at run time
+  when the net's names are declared:
+  an output that does not hold the name its input held, in the same field,
+  fails as the node's error (`RelayContractError`, or a `NodeError` on its
+  `error:` branch). A mounted child's relay is checked against the child's
+  own names; where those do not cover it, it is assumed, and its note says
+  so. `budget_places` is passed to libpetri
   only on a net with `match:` whose names are declared, and only when every
   transition with an input arc on a budget place that puts down a name
   without taking one is a declared mint. Under an `always` or `bounded`
   environment it is not passed for `deadlock_free` or
   `joined_or_dead_lettered`, with a note. A budget place no transition takes
   is still passed, with a note. A budgeted proven or violated is kept as
-  libpetri returns it (libpetri's NU-050 settles a name-blind one). A safety
-  claim left unknown with the budget is verified again
-  without it, and that verdict is kept, with a note, when it is proven or
-  violated. `on_load: true` fails the load on a claim not proven. A violated
+  libpetri returns it (libpetri's NU-050 settles a name-blind one), and so is
+  a budgeted unknown (since libpetri 8.3 it tries the name-aware graph once
+  itself). `on_load: true` fails the load on a claim not proven. A violated
   claim is reported as violated, not as an error.
 - **NET-012** The CLI: `adk-libpetri check FILE` validates and builds a
   blueprint without Z3; `adk-libpetri verify FILE [--k N] [--recursive]`

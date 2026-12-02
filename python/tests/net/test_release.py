@@ -123,7 +123,9 @@ def test_the_turn_model_takes_the_release_and_splits_nothing() -> None:
 def test_the_release_net_proves_over_two_overlapping_turns() -> None:
     proofs = PetriNet.from_config(str(RELEASE)).verify(k=2)
     assert [(p.label, p.result.verdict) for p in proofs if not p.proven] == []
-    assert all("2 turns, each input after the previous release" in p.scope for p in proofs)
+    assert all(
+        "the first 2 turns only, each input after the previous release" in p.scope for p in proofs
+    )
 
 
 def test_a_turn_that_may_never_release_keeps_the_next_from_coming() -> None:

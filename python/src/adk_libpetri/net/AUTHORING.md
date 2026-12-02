@@ -18,9 +18,9 @@ release.
    Fix: <hint>` line. Fix the key the path names, then run it again.
 3. `adk-libpetri verify FILE`. It proves each `prove:` claim and prints one
    `PROVEN`, `VIOLATED` or `UNKNOWN` line per claim, then an `under:` line
-   naming the run the claim covers (`1 turn`, `2 turns, ...`). A violated
-   claim also prints its counterexample: the transitions that fire, in
-   order, and the marking after each step.
+   naming the run the claim covers (`the first turn only`, `the first 2
+   turns only, ...`). A violated claim also prints its counterexample: the
+   transitions that fire, in order, and the marking after each step.
 4. Fix from the counterexample: find the step where the bad marking appears.
    That transition's arcs are the bug. Re-run `verify`. Exit code 0 means
    every claim is proven.
@@ -262,7 +262,7 @@ transitions:
   Quorum_Start:
     in: [userIn]
     out: {and: [question, go1, go2, go3]}
-    reset: [question, vote, met, late]
+    reset: [question, go1, go2, go3, vote, met, late]
   Quorum_Vote1: {in: [go1], read: [question], out: vote, node: voter_a}
   Quorum_Vote2: {in: [go2], read: [question], out: vote, node: voter_b}
   Quorum_Vote3: {in: [go3], read: [question], out: vote, node: voter_c}
@@ -723,8 +723,11 @@ prove:
   joins one turn's name is never counted against another's.
   `joined_or_dead_lettered: p` says no run leaves a token on p at rest:
   every name that reaches p is joined, or dropped by a join that discards
-  it (the late-work motif's `Late_Drop`). A node that takes a name is
-  assumed to copy it, in the same field (a note says so under the verdict).
+  it (the late-work motif's `Late_Drop`). A node that takes a name must
+  copy it, in the same field: checked at run time, where a break fails as
+  the node's error (`RelayContractError`, or a `NodeError` on its `error:`
+  branch). A mounted child's relay is checked against the child's own
+  names; where those do not cover it, it is assumed, with a note.
   When the names cannot be followed, libpetri decides no claim by name, and
   a note names the transition where the name is lost and why. That
   happens, for example, when a key reads a different field from the one the
@@ -781,12 +784,11 @@ prove:
   the claim is unknown otherwise. A proven stands, except where a `match:`
   transition takes a key place with `all` or `at_least`: name-blind, that
   arc drains every name's tokens there, not only the matched name's, so
-  libpetri answers unknown and its reason names the join. A safety claim
-  the budget leaves unknown is decided again without the budget, and when
-  that decides it, a note says so.
-  The budgeted run comes first and may take several times `timeout_ms`,
-  because libpetri grants that timeout afresh to each solver phase.
-  `total_budget_ms`, passed to `PetriNet.verify`, caps each of the two runs.
+  libpetri answers unknown and its reason names the join. When the budget
+  leaves a safety claim unknown, libpetri tries the name-aware graph once
+  itself. A budgeted run may take several times `timeout_ms`, because
+  libpetri grants that timeout afresh to each solver phase.
+  `total_budget_ms`, passed to `PetriNet.verify`, caps each claim's run.
   `deadlock_free` and `joined_or_dead_lettered` still go through the
   name-aware graph first. If that graph is truncated and a budget is
   declared, libpetri hands the claim to its name-coloured encoding (under
@@ -795,14 +797,14 @@ prove:
   a sure remedy for a truncated quiescence claim. Its reason is then often
   libpetri's name-blind quiescence guard ("cannot decide it soundly",
   NU-050), which does not say that the graph was truncated or why the
-  budget did not help. A note says the budget did not decide the claim.
-  `result.report` (Python API) lists the routes libpetri tried. To see the
-  name-aware graph's own reason (for example, truncated: raise
-  `nu_max_classes:`), verify without `budget_places`. Under an `always` or
-  `bounded` environment `verify` does not pass the budget for `deadlock_free`
-  or `joined_or_dead_lettered`, so the name-aware graph decides the claim
-  alone, and a note says so. Under such an environment the net may never come
-  to rest, so prefer `{arrivals: k}` for claims about the net at rest.
+  budget did not help. `result.report` (Python API) lists the routes
+  libpetri tried. To see the name-aware graph's own reason (for example,
+  truncated: raise `nu_max_classes:`), verify without `budget_places`.
+  Under an `always` or `bounded` environment `verify` does not pass the
+  budget for `deadlock_free` or `joined_or_dead_lettered`, so the name-aware
+  graph decides the claim alone, and a note says so. Under such an
+  environment the net may never come to rest, so prefer `{arrivals: k}`
+  for claims about the net at rest.
 - Proofs check the structure only and never run an action. A node with an
   xor may take any branch. They are untimed: a `delayed` transition may
   fire as soon as it is enabled, so state what a delay ensures with an arc
@@ -817,8 +819,7 @@ prove:
   `relay:` they suggest a line to add (run `check` after adding it).
   Otherwise the usual cause is a state space too large to close. Bound the
   environment, declare the budget place that bounds the names
-  (`budget_places:`, see Budgets above; a safety claim it leaves unknown
-  is decided again without it), raise the class limit a truncated graph
+  (`budget_places:`, see Budgets above), raise the class limit a truncated graph
   stopped at (`nu_max_classes:` on a net with `match:`,
   `enumeration_max_classes:` on one without; `verify` passes them to
   libpetri as they are, and a larger limit costs time and memory; libpetri

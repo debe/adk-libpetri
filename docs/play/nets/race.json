@@ -61,7 +61,9 @@
         ],
         "reads": [],
         "inhibitors": [],
-        "resets": [],
+        "resets": [
+          "won"
+        ],
         "output": {
           "type": "and",
           "children": [

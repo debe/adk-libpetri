@@ -12,6 +12,7 @@ transitions:
   Race_Start:
     in: [userIn]
     out: {and: [triggerA, triggerB, permit]}
+    reset: [won]
   Race_RunA: {in: [triggerA], out: done, inhibit: [won], node: fast}
   Race_RunB: {in: [triggerB], out: done, inhibit: [won], node: slow}
   Race_Commit:

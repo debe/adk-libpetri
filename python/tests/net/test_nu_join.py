@@ -17,14 +17,19 @@ from google.adk.agents.config_agent_utils import from_config
 from google.adk.workflow import FunctionNode
 
 from adk_libpetri.net import NodeError, PetriNet, parse_blueprint
-from adk_libpetri.net.blueprint import Blueprint, Claim, NetScope, _take
+from adk_libpetri.net.blueprint import (
+    Blueprint,
+    Claim,
+    NetScope,
+    RelayContractError,
+    _contract_names,
+    _keep_contract,
+    _take,
+)
 from adk_libpetri.net.counterexample import step_lines, steps
 from adk_libpetri.net.proofs import (
-    _BUDGET_UNKNOWN,
-    _DEFERRED,
     TURNS_LEFT,
     Names,
-    _deferred,
     _flows,
     claim_options,
     claim_spec,
@@ -278,6 +283,92 @@ async def test_an_answer_in_time_joins_its_own_turns_name(serve: Serve) -> None:
     assert {p: n for p, n in left.items() if n} == {"eventOut": 1}
 
 
+async def test_a_relay_that_renames_the_name_fails_its_turn(
+    serve: Serve, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Nu_Ask relays the name (NU-051), which the ν proofs assume: a specialist that
+    # answers under another name breaks it, and the run fails rather than let the
+    # reply join a name it was never asked under.
+    from bp_nu_join import agent
+
+    async def renaming(node_input: agent.Work) -> agent.Work:
+        return agent.Work(f"answer to {node_input.text}", "forged")
+
+    monkeypatch.setattr(agent, "specialist", renaming)
+    node = load(serve)
+    assert node.blueprint.plans["Nu_Ask"].contract == (("reply", "work", ("turn",)),)
+    s = await session(node)
+    turn = await s.say("fast")
+    assert turn.error is not None
+    assert isinstance(turn.error, RelayContractError), turn.error
+    assert "put 'forged' at turn on reply" in str(turn.error), turn.error
+
+
+async def test_a_relay_that_renames_its_input_in_place_fails_its_turn(
+    serve: Serve, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The node gets its input token itself: the names it took are read before it runs.
+    from bp_nu_join import agent
+
+    async def in_place(node_input: agent.Work) -> agent.Work:
+        object.__setattr__(node_input, "turn", "forged")
+        return node_input
+
+    monkeypatch.setattr(agent, "specialist", in_place)
+    s = await session(load(serve))
+    turn = await s.say("fast")
+    assert isinstance(turn.error, RelayContractError), turn.error
+    assert "put 'forged' at turn on reply" in str(turn.error), turn.error
+
+
+def test_a_relay_with_a_read_or_a_second_input_reads_the_name_from_its_own_input() -> None:
+    # The node's value is {place: token} here, or a list for an all input: the
+    # contract reads the name from the input that carries it, not the whole value.
+    from bp_nu_join.agent import Work
+
+    cfg = {"cfg": S, "extra": S}
+    ask = {"in": ["work"], "out": "reply", "node": "specialist"}
+    for decl, tokens in (
+        ({**ask, "read": ["cfg"]}, {"work": Work("q", "N1"), "cfg": "x"}),
+        ({**ask, "in": ["work", "extra"]}, {"work": Work("q", "N1"), "extra": "x"}),
+        ({**ask, "in": [{"place": "work", "all": True}]}, {"work": [Work("q", "N1")]}),
+    ):
+        plan = nu_variant(cfg, Nu_Ask=decl).plans["Nu_Ask"]
+        assert plan.contract == (("reply", "work", ("turn",)),), decl
+        value = _take(cast(Any, _Ctx(tokens)), plan, with_reads=True)
+        held = _contract_names(plan, value)
+        if isinstance(value, list):
+            value.pop()  # a node that empties its all input still passes the name on
+        [reply] = [p for p in plan.branches[0].places if p.name == "reply"]
+        _keep_contract(plan, held, [(reply, Work("answer", "N1"))])
+        for bad in (Work("answer", "forged"), "no field"):
+            with pytest.raises(RelayContractError, match="took the name 'N1'"):
+                _keep_contract(plan, held, [(reply, bad)])
+
+
+def test_a_relay_whose_names_are_not_declared_is_not_checked() -> None:
+    # The joins key reply by self, but Nu_Ask takes the name at work.turn: the names
+    # are not declared, the ν proofs assume nothing, so no contract is checked.
+    bp = nu_variant(
+        {"reply": S, "dropped": S},
+        Nu_Reply={
+            "in": ["reply", "waiting"],
+            "match": {"reply": "self", "waiting": "self"},
+            "out": "eventOut",
+            "priority": 10,
+            "action": "emit",
+        },
+        Nu_DropLate={
+            "in": ["reply", "retired"],
+            "match": {"reply": "self", "retired": "self"},
+            "out": "dropped",
+        },
+    )
+    found = names(bp)
+    assert found is not None and not found.declared
+    assert bp.plans["Nu_Ask"].contract == ()
+
+
 async def test_a_late_reply_joins_the_retired_name_and_is_dropped(serve: Serve) -> None:
     from bp_nu_join import agent
 
@@ -386,8 +477,9 @@ def nu_variant(
 
 
 RELAY_NOTE = (
-    "relay contract (NU-051) assumed for node Nu_Ask: a run puts the name it took into each "
-    "place it marks that carries one, in the same field"
+    "relay contract (NU-051) for node Nu_Ask: a run puts the name it took into each place it "
+    "marks that carries one, in the same field; checked at run time (a run that breaks it "
+    "fails as the node's error: RelayContractError, or a NodeError on its error: branch)"
 )
 
 
@@ -1143,6 +1235,59 @@ def test_under_a_release_without_the_drop_a_late_reply_is_stranded() -> None:
     assert all("Route B" in p.result.report for p in (reply, retired))
 
 
+async def test_a_mounted_relay_is_checked_against_the_childs_own_names(
+    serve: Serve, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bp_nu_join import agent
+
+    async def renaming(node_input: agent.Work) -> agent.Work:
+        return agent.Work(f"answer to {node_input.text}", "forged")
+
+    monkeypatch.setattr(agent, "specialist", renaming)
+    node = from_config(str(NU / "relay_mount.yaml"))
+    assert isinstance(node, PetriNet)
+    found = names(node.blueprint)
+    assert found is not None
+    assert found.notes == (RELAY_NOTE.replace("Nu_Ask", "inner/Nu_Ask"),)
+    s = await session(serve(node))
+    turn = await s.say("fast")
+    assert isinstance(turn.error, RelayContractError), turn.error
+
+
+def test_a_mounted_relay_without_names_of_its_own_is_assumed() -> None:
+    from bp_nu_join import agent
+
+    child = from_config(str(NU / "relay_child.yaml"))
+    work, s = {"type": ".agent.Work"}, {"type": "str"}
+    data = {
+        "places": {"q": work, "waiting": s, "r": work},
+        "subnets": {"c": {"net": "nu_relay", "bind": {"ask": "q", "answered": "r"}}},
+        "transitions": {
+            "P_Open": {
+                "in": ["userIn"],
+                "out": {"and": ["q", "waiting"]},
+                "node": "open_work",
+                "mint": ["q.turn", "waiting"],
+            },
+            "P_Join": {
+                "in": ["r", "waiting"],
+                "match": {"r": "turn", "waiting": "self"},
+                "out": "eventOut",
+                "action": "emit",
+            },
+        },
+    }
+    nodes = {"nu_relay": child, "open_work": FunctionNode(func=agent.open_work)}
+    bp = parse_blueprint("p", data, nodes=nodes, package="bp_nu_join")
+    found = names(bp)
+    assert found is not None and found.declared
+    assert found.notes == (
+        "relay contract (NU-051) assumed, not checked at run time, for mounted node "
+        "c/Relay_Ask: a run puts the name it took into each place it marks that carries "
+        "one, in the same field (the mounted net's own names do not cover it)",
+    )
+
+
 def load_mount() -> Blueprint:
     node = from_config(str(NU / "mount.yaml"))
     assert isinstance(node, PetriNet)
@@ -1259,7 +1404,7 @@ def test_with_a_budget_a_name_from_an_env_place_is_decided_name_blind(
         (True, "proven"),
         (True, "violated"),
     ]
-    # deadlock_free stays unknown with the budget too, for the same reason: no _DEFERRED.
+    # deadlock_free stays unknown with the budget too, for the same reason.
     assert proofs[0].result.route == "nu-scg", proofs[0].result.route
     assert proofs[0].notes == (ENV_NOTE,), proofs[0].notes
     assert proofs[1].notes == (ENV_NOTE,), proofs[1].notes
@@ -1691,7 +1836,9 @@ def test_class_limits_in_prove_options_reach_libpetri(monkeypatch: pytest.Monkey
     assert claim_options(bp, claim)["nu_max_classes"] == 1
     [p] = verify_blueprint(bp)
     assert p.result.verdict == "unknown" and p.result.route == "nu-scg", p.result.route
-    assert "truncated at 1 classes" in (p.result.reason or ""), p.result.reason
+    assert any(
+        a.outcome == "truncated" and a.limit == ("nu_max_classes", 1) for a in p.result.attempts
+    ), p.result.attempts
     [own] = verify_blueprint(bp, nu_max_classes=100_000)
     assert own.proven and own.result.route == "nu-scg", own.result.reason
     # A claim's own limit lays over the shared one.
@@ -1842,7 +1989,7 @@ UNTAKEN_NOTE = (
 
 def test_a_budget_place_no_transition_takes_is_still_passed() -> None:
     # A child net that takes its names on ports takes no budget token, yet proves with
-    # its parent's budget declared (a large mounted net): dropping it lost that.
+    # its parent's budget declared (a 177-place net in the field): dropping it lost that.
     data = budget_net(budget=("budget", "spare"))
     data["places"]["spare"] = {"seed": 1}
     bp = parse_blueprint("n", data)
@@ -1898,28 +2045,26 @@ def fallback_budget_net(bound: int) -> Blueprint:
 
 
 @requires_z3
-def test_a_violated_safety_claim_the_budget_left_unknown_is_decided_without_it() -> None:
+def test_a_budgeted_violation_the_encoding_leaves_unknown_is_found_by_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # On the bound of 1 Z3 answers unknown on the name-coloured encoding whatever the
-    # timeout (60 s too), so 1 ms only keeps the budgeted run fast. Without the budget
-    # the name-aware graph finds the violation.
+    # timeout, so 1 ms only keeps it fast. libpetri (8.3) then tries the name-aware
+    # graph itself, which finds the violation: one verify call.
     bp = fallback_budget_net(1)
     [claim] = bp.proof.claims
     assert claim_options(bp, claim, 2)["budget_places"] == ["budget"]
+    calls = spy_verify(monkeypatch)
     [p] = verify_blueprint(bp, 2, timeout_ms=1)
     assert p.result.verdict == "violated", p.result.reason or p.result.report
     assert p.result.route == "nu-scg", p.result.route
-    assert _BUDGET_UNKNOWN in p.notes, p.notes
+    assert [budget for budget, _ in calls] == [True]
 
 
 @requires_z3
-def test_the_budget_free_rerun_gets_the_same_options_as_the_budgeted_run(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The second, budget-free verification gets every keyword the first one got
-    # (assume_atomic_firing included) and the caller's verify options: only
-    # budget_places differs. The caller's class limit replaces the blueprint's on
-    # both calls. nu_max_classes=1 truncates the budget-free name-aware graph, so
-    # the budgeted unknown stays; an uncapped rerun would find the violation.
+def test_the_class_limits_reach_the_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The blueprint's nu_max_classes and assume_atomic_firing go to the call; the
+    # caller's class limit and timeout replace or join them.
     from adk_libpetri.net import proofs
 
     seen: list[dict[str, Any]] = []
@@ -1930,84 +2075,26 @@ def test_the_budget_free_rerun_gets_the_same_options_as_the_budgeted_run(
         return verify(net, prop, **kwargs)
 
     monkeypatch.setattr(proofs.lp, "verify", spy)
-    bp = replace_options(fallback_budget_net(1), assume_atomic_firing=True, nu_max_classes=100_000)
-    [p] = verify_blueprint(bp, 2, timeout_ms=1, nu_max_classes=1)
-    first, second = seen
-    assert first["assume_atomic_firing"] is True
-    assert {k: v for k, v in first.items() if k != "budget_places"} == second
-    assert (second["nu_max_classes"], second["timeout_ms"]) == (1, 1)
-    assert p.result.verdict == "unknown", p.result.route
-    assert _BUDGET_UNKNOWN not in p.notes, p.notes
+    bp = replace_options(fallback_budget_net(1), assume_atomic_firing=True, nu_max_classes=7)
+    verify_blueprint(bp, 2, timeout_ms=1)
+    verify_blueprint(bp, 2, timeout_ms=1, nu_max_classes=1)
+    own, caller = seen
+    assert (own["nu_max_classes"], own["assume_atomic_firing"]) == (7, True)
+    assert (caller["nu_max_classes"], caller["timeout_ms"]) == (1, 1)
 
 
 @requires_z3
-def test_the_blueprints_class_limit_reaches_the_budget_free_rerun(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # With no caller limit, the blueprint's own nu_max_classes goes to both calls. It
-    # truncates the budget-free name-aware graph, so the budgeted unknown stays; an
-    # uncapped rerun would find the violation.
-    from adk_libpetri.net import proofs
-
-    seen: list[dict[str, Any]] = []
-    verify = proofs.lp.verify
-
-    def spy(net: Any, prop: Any, **kwargs: Any) -> lp.VerificationResult:
-        seen.append(dict(kwargs))
-        return verify(net, prop, **kwargs)
-
-    monkeypatch.setattr(proofs.lp, "verify", spy)
-    [p] = verify_blueprint(
-        replace_options(fallback_budget_net(1), nu_max_classes=1), 2, timeout_ms=1
-    )
-    first, second = seen
-    assert first["nu_max_classes"] == second["nu_max_classes"] == 1
-    assert p.result.verdict == "unknown", p.result.route
-    assert _BUDGET_UNKNOWN not in p.notes, p.notes
-
-
-class _Unknown:
-    """A budgeted unknown, as far as ``_verify`` and ``_deferred`` read one."""
-
-    route = "structural"
-    report = ""
-    reason = "stub"
-    verdict = "unknown"
-
-    def is_proven(self) -> bool:
-        return False
-
-    def is_violated(self) -> bool:
-        return False
-
-
-@requires_z3
-def test_a_proven_safety_claim_the_budget_left_unknown_is_decided_without_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # The stub stands in for the budgeted unknown: the real budgeted run proves this
-    # true bound of 2 as soon as Z3 has 2 ms. The run without the budget is real.
-    from adk_libpetri.net import proofs
-
+def test_a_budgeted_true_bound_is_proven_in_one_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 1 ms leaves the structural route and Z3 unknown, so libpetri's own name-aware
+    # try decides it: the proven direction of the violation test above.
     bp = fallback_budget_net(2)
     [claim] = bp.proof.claims
     assert claim_options(bp, claim, 2)["budget_places"] == ["budget"]
-    calls: list[tuple[bool, Any]] = []
-    verify = proofs.lp.verify
-
-    def stub(net: Any, prop: Any, **kwargs: Any) -> Any:
-        budgeted = "budget_places" in kwargs
-        result = _Unknown() if budgeted else verify(net, prop, **kwargs)
-        calls.append((budgeted, result))
-        return result
-
-    monkeypatch.setattr(proofs.lp, "verify", stub)
-    [p] = verify_blueprint(bp, 2)
-    assert [(b, r.verdict) for b, r in calls] == [(True, "unknown"), (False, "proven")]
-    assert p.result is calls[1][1]
+    calls = spy_verify(monkeypatch)
+    [p] = verify_blueprint(bp, 2, timeout_ms=1)
     assert p.proven, p.result.reason or p.result.report
     assert p.result.route == "nu-scg", p.result.route
-    assert _BUDGET_UNKNOWN in p.notes, p.notes
+    assert [budget for budget, _ in calls] == [True]
 
 
 @requires_z3
@@ -2082,7 +2169,7 @@ def test_a_net_that_is_never_quiescent_is_proven_vacuously_only_once_the_analysi
 @pytest.mark.parametrize(
     "claim", ["deadlock_free", {"joined_or_dead_lettered": "reply"}], ids=["deadlock", "joined"]
 )
-def test_a_quiescence_claim_libpetri_refuses_before_any_route_gets_no_deferred_note(
+def test_a_quiescence_claim_libpetri_refuses_before_any_route_gives_the_same_reason(
     claim: Any,
 ) -> None:
     # The inhibitor on B_Answer makes libpetri refuse the claim before any route runs
@@ -2099,7 +2186,6 @@ def test_a_quiescence_claim_libpetri_refuses_before_any_route_gets_no_deferred_n
         assert p.result.verdict == "unknown", p.result.report
         assert p.result.route == "unavailable", p.result.route
         assert "VER-004" in (p.result.reason or ""), p.result.reason
-        assert _DEFERRED not in p.notes, p.notes
         reasons.append(p.result.reason)
     assert reasons[0] == reasons[1], reasons
 
@@ -2125,7 +2211,7 @@ def unbounded_mint(claim: Any, *, budget: bool) -> Blueprint:
 @pytest.mark.parametrize(
     "claim", ["deadlock_free", {"joined_or_dead_lettered": "A"}], ids=["deadlock", "joined"]
 )
-def test_a_quiescence_claim_the_budget_does_not_bound_says_why_it_stays_unknown(
+def test_a_quiescence_claim_the_budget_does_not_bound_lists_its_routes(
     claim: Any,
 ) -> None:
     # The graph truncates; with the budget libpetri tries other routes, which leave it
@@ -2134,11 +2220,10 @@ def test_a_quiescence_claim_the_budget_does_not_bound_says_why_it_stays_unknown(
     [without] = verify_blueprint(unbounded_mint(claim, budget=False), nu_max_classes=200)
     assert without.result.verdict == "unknown"
     assert "truncated" in (without.result.reason or ""), without.result.reason
-    assert not any(n.startswith(_DEFERRED) for n in without.notes), without.notes
     [p] = verify_blueprint(unbounded_mint(claim, budget=True), nu_max_classes=200)
     assert p.result.verdict == "unknown", p.result.report
-    assert "NU-050" in (p.result.reason or ""), p.result.reason
-    assert _DEFERRED in p.notes, p.notes
+    # libpetri 8.3 lists every route it ran, the truncated name-aware graph among them.
+    assert any(a.outcome == "truncated" for a in p.result.attempts), p.result.attempts
 
 
 def bounded_mint(claim: Any) -> Blueprint:
@@ -2169,41 +2254,13 @@ def bounded_mint(claim: Any) -> Blueprint:
 @pytest.mark.parametrize(
     "claim", ["deadlock_free", {"joined_or_dead_lettered": "A"}], ids=["deadlock", "joined"]
 )
-def test_a_quiescence_claim_the_budget_bounds_is_proven_without_the_deferred_note(
-    claim: Any,
-) -> None:
+def test_a_quiescence_claim_the_budget_bounds_is_proven(claim: Any) -> None:
     # The graph truncates and libpetri hands the claim to its name-coloured encoding,
-    # which proves it from the budget. The report still says Route B was inconclusive,
-    # so the note must not claim the budget left the claim undecided.
+    # which proves it from the budget. A clean budgeted net gets no note.
     [p] = verify_blueprint(bounded_mint(claim), nu_max_classes=200)
     assert p.proven, p.result.report
     assert p.result.route == "smt", p.result.route
-    assert "Route B inconclusive" in p.result.report
     assert p.notes == (), p.notes
-
-
-@pytest.mark.parametrize("kind", ["deadlock_free", "joined_or_dead_lettered", "place_bound"])
-def test_only_a_budgeted_quiescence_unknown_gets_the_deferred_note(kind: Any) -> None:
-    claim = Claim(kind, kind)
-    unknown = cast(lp.VerificationResult, _Unknown())
-    want = (_DEFERRED,) if kind != "place_bound" else ()
-    assert _deferred(unknown, claim) == want
-    # The name-aware graph's own refusal, or none ran: the budget played no part.
-    for route in ("nu-scg", "unavailable"):
-        refused = _Unknown()
-        refused.route = route
-        assert _deferred(cast(lp.VerificationResult, refused), claim) == ()
-    # A decided verdict gets no note: the budget decided it.
-    assert _deferred(cast(lp.VerificationResult, _Violated()), claim) == ()
-
-
-class _Violated(_Unknown):
-    """A budgeted violated, as far as ``_deferred`` reads one."""
-
-    verdict = "violated"
-
-    def is_violated(self) -> bool:
-        return True
 
 
 def two_mints(
@@ -2318,20 +2375,16 @@ def test_a_true_name_blind_violation_stands(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 @requires_z3
-def test_a_budgeted_unknown_the_rerun_cannot_decide_stays_as_it_is(
+def test_a_budgeted_unknown_stays_as_libpetri_returns_it(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # 1 ms: the budgeted run times out, and libpetri's own try on the name-aware graph
+    # (8.3) cannot decide the reset arc either. One call, its result kept as it is.
     calls = spy_verify(monkeypatch)
-    # 1 ms: the budgeted run times out, and the run without the budget is unknown too
-    # (the reset arc). Its result is libpetri's budget-free one, whose reason can ask for
-    # the budget place the blueprint declares; at 1 ms both reasons may read the same,
-    # so the identity check tells the two results apart.
     [p] = verify_blueprint(reset_net(), timeout_ms=1)
     assert p.result.verdict == "unknown", p.result.report
-    assert [budget for budget, _ in calls] == [True, False], "not verified again without it"
+    assert [budget for budget, _ in calls] == [True], "verified once, with the budget"
     assert p.result is calls[0][1]
-    assert "budget place" not in (p.result.reason or ""), p.result.reason
-    assert _BUDGET_UNKNOWN not in p.notes, p.notes
 
 
 @requires_z3

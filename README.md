@@ -92,8 +92,9 @@ The YAML twins of the three commit patterns
 nets as the hand-written demos and pass the same tests and proofs. The proofs
 are structural and untimed, and they treat every xor as a free choice, so a
 claim holds whatever a node returns. On a net that joins tokens by name
-(`match:`), a node that takes a name is assumed to copy it into its output,
-and a note under the verdict says so. Each verdict prints its scope. The design
+(`match:`), a node that takes a name must copy it into its output, in the
+same field: a run that breaks this fails as the node's error
+(`RelayContractError`). Each verdict prints its scope. The design
 is [ADR 0008](docs/adr/0008-petri-net-blueprints.md); the format is in
 [`python/README.md`](python/README.md#3-write-the-net-in-yaml-petrinet).
 
@@ -139,7 +140,7 @@ stacks
 pip install adk-libpetri
 ```
 
-Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.2,<9`. Proofs need a `z3`
+Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.3,<9`. Proofs need a `z3`
 binary (4.8+) on `PATH`; the runtime does not. From a clone, verify the
 figure's naive race:
 
@@ -322,16 +323,16 @@ Live/BIDI and the two end-to-end demos.
 
 ## Project status
 
-Early-stage, versioned **0.x**: a minor release may break API. The runtime,
-the stock subnets and the proved demos pass on every build, and the boundary
-between the net and ADK is still moving. Settled: the turn-based path
-(`PetriAgent`, the non-streaming subnets, `SessionExecutorRegistry`).
-Experimental, and marked so in source: SSE, BIDI/live, checkpoints,
-compiled workflows and blueprints.
+Python is **1.x** and follows semver: the turn-based path (`PetriAgent`, the
+non-streaming subnets, `SessionExecutorRegistry`), blueprints with the
+`adk-libpetri` CLI, and compiled workflows are stable, and a breaking change
+waits for 2.0. Experimental, and marked so in source: SSE, BIDI/live,
+checkpoints, and `adk-libpetri web` with its `MarkingTraces`. Java is **0.x**: a
+minor release may break its API.
 
 | Port | ADK | libpetri | Release |
 |---|---|---|---|
-| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.2,<9` (PyPI, over the Rust runtime) | 0.2.5 |
+| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.3,<9` (PyPI, over the Rust runtime) | 1.0.0, unreleased |
 | **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 

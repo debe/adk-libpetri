@@ -1,4 +1,4 @@
-"""Load, check and verify a blueprint file, as data (``@experimental``).
+"""Load, check and verify a blueprint file, as data.
 
 What ``adk-libpetri check``/``verify`` print comes from here:
 :func:`load_net` builds the node the way ``adk web`` does,
@@ -17,8 +17,6 @@ import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Literal
-
-from .._experimental import experimental
 
 JSON_FORMAT = 1
 """The ``"format"`` of every ``to_dict()`` payload; bumped when a key changes meaning."""
@@ -195,7 +193,6 @@ def nets_of(node: Any, *, recursive: bool) -> list[Any]:
 # ----------------------------------------------------------------------------
 
 
-@experimental
 @dataclass(frozen=True)
 class NetSummary:
     name: str
@@ -231,7 +228,6 @@ def summary(node: Any) -> NetSummary:
     )
 
 
-@experimental
 @dataclass(frozen=True)
 class CheckReport:
     """``ok``, with the net's size and any warnings; or the error, with its YAML key
@@ -249,7 +245,6 @@ class CheckReport:
         return {"format": JSON_FORMAT, **asdict(self)}
 
 
-@experimental
 def check_file(path: str) -> CheckReport:
     """Load ``path`` and build its net, or compile its workflow (no Z3)."""
     try:
@@ -262,7 +257,6 @@ def check_file(path: str) -> CheckReport:
 Verdict = Literal["proven", "violated", "unknown"]
 
 
-@experimental
 @dataclass(frozen=True)
 class ClaimResult:
     """One claim's verdict; a violated one carries its counterexample."""
@@ -285,7 +279,6 @@ class ClaimResult:
     """A ``place_bound`` claim's bound."""
 
 
-@experimental
 @dataclass(frozen=True)
 class VerifyReport:
     path: str
@@ -359,7 +352,6 @@ def verify_net(node: Any, k: int | None = None) -> list[ClaimResult]:
     return [_claim(node.name, p, c) for p, c in zip(node.verify(k), claims, strict=True)]
 
 
-@experimental
 def verify_file(path: str, k: int | None = None, *, recursive: bool = False) -> VerifyReport:
     """Run the ``prove:`` claims of ``path`` (and, ``recursive``, of each mounted child),
     or a ``PetriWorkflow``'s claims."""

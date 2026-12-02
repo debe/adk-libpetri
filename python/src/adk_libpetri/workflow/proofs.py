@@ -1,4 +1,4 @@
-"""Z3 proofs for a compiled workflow (``@experimental``)."""
+"""Z3 proofs for a compiled workflow."""
 
 from __future__ import annotations
 
@@ -8,7 +8,6 @@ from typing import Any, Literal
 import libpetri as lp
 
 from .. import colours as C
-from .._experimental import experimental
 from .._spec import NetSpec
 from .compiler import CONFLICT, TURN_ACTIVE, CompiledWorkflow, TurnScope
 
@@ -19,7 +18,6 @@ DEFAULT_K = 1
 """User inputs the proofs assume when ``k`` is ``None``."""
 
 
-@experimental
 @dataclass(frozen=True)
 class WorkflowProof:
     """One claim's verdict, with :class:`~adk_libpetri.net.NetProof`'s surface.
@@ -48,7 +46,6 @@ class WorkflowProof:
         return self.result.is_violated()
 
 
-@experimental
 def workflow_properties(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]:
     """The safety claims every compiled workflow should satisfy."""
     props: dict[str, lp.SmtProperty] = {
@@ -70,7 +67,6 @@ def workflow_properties(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]:
     return props
 
 
-@experimental
 def route_coverage(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]:
     """The lint: no node ends its branch on a route with no edge."""
     unmatched = [p.name for p in cw.unmatched_places()]
@@ -97,7 +93,6 @@ def _options(cw: CompiledWorkflow, k: int, exact: bool) -> dict[str, Any]:
     }
 
 
-@experimental
 def verify_workflow(
     cw: CompiledWorkflow, k: int | None = None, *, deadlock: bool = True, **verify_options: Any
 ) -> list[WorkflowProof]:

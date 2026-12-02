@@ -1,4 +1,4 @@
-"""A violated claim's counterexample as steps and as a picture (``@experimental``).
+"""A violated claim's counterexample as steps and as a picture.
 
 A proof that fails returns the firing sequence that breaks the claim and the
 marking before the first firing and after each. :func:`steps` reads that
@@ -36,7 +36,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from .._experimental import experimental
 from .graph import _PALETTES, NetGraph, Theme
 
 _INFLIGHT = "inflight:"
@@ -49,7 +48,6 @@ def _shown(m: Mapping[str, int]) -> dict[str, int]:
     return {k: v for k, v in m.items() if v and not k.startswith(_HIDDEN)}
 
 
-@experimental
 @dataclass(frozen=True)
 class Step:
     """One step of a counterexample: what fired and the marking after it.
@@ -82,7 +80,6 @@ def _bad(claim: Any, marking: Mapping[str, int], last: bool) -> frozenset[str]:
             return frozenset()
 
 
-@experimental
 def steps(claim: Any) -> list[Step]:
     """A violated claim's (a :class:`~adk_libpetri.net.report.ClaimResult`) steps, initial first."""
     fires: Sequence[str] = claim.fires
@@ -155,7 +152,6 @@ def violation(claim: Any, last: Step | None) -> str:
             return "the claim fails here"
 
 
-@experimental
 def step_lines(claim: Any) -> list[str]:
     """One line per step, compact: the initial marking, then what each firing changed.
 
@@ -282,7 +278,6 @@ def _style() -> str:
     )
 
 
-@experimental
 def counterexample_svg(
     graph: NetGraph | None,
     claim: Any,

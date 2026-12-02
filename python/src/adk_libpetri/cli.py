@@ -1,4 +1,4 @@
-"""``adk-libpetri``: check and verify net blueprints from the shell (``@experimental``).
+"""``adk-libpetri``: check and verify net blueprints from the shell.
 
 ::
 
@@ -6,7 +6,7 @@
     adk-libpetri verify agents/my_net/root_agent.yaml       # run the prove: claims
     adk-libpetri verify FILE --k 2 --recursive              # 2 arrivals; children too
     adk-libpetri verify FILE --json                         # verdicts as JSON
-    adk-libpetri web agents/                                # ADK's dev UI, Petri-aware
+    adk-libpetri web agents/                                # ADK's dev UI (@experimental)
     adk-libpetri guide                                      # print AUTHORING.md
     adk-libpetri guide "permit race"                        # one section of it
     adk-libpetri schema                                     # print the JSON Schema
@@ -248,7 +248,7 @@ def _parser() -> argparse.ArgumentParser:
     )
     w = sub.add_parser(
         "web",
-        help="serve ADK's dev UI for Petri nets: the net drawn in its graph panel",
+        help="serve ADK's dev UI for Petri nets (experimental): the net in its graph panel",
     )
     w.add_argument("agents_dir", nargs="?", default=".", help="the folder holding the agents")
     w.add_argument("--host", default="127.0.0.1")

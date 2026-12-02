@@ -1,4 +1,4 @@
-"""``from_workflow``: compile an ADK 2 graph ``Workflow`` into a libpetri net (``@experimental``).
+"""``from_workflow``: compile an ADK 2 graph ``Workflow`` into a libpetri net.
 
 The compiler reads ``workflow.graph`` (after ADK's own validation) and emits a
 :class:`~adk_libpetri.NetSpec`, per-session action bindings and a
@@ -75,7 +75,6 @@ from google.adk.workflow._base_node import START, BaseNode
 
 from .. import colours as C
 from .._aio import on_loop
-from .._experimental import experimental
 from .._spec import (
     Action,
     Ctx,
@@ -232,7 +231,6 @@ class _NodePlan:
     :attr:`CompiledWorkflow.verification_spec`)."""
 
 
-@experimental
 @dataclass
 class CompiledWorkflow:
     """What :func:`compile_workflow` returns: the net, its report and its proof net."""
@@ -304,7 +302,6 @@ class CompiledWorkflow:
         return _actions(self, scope, author or self.name)
 
 
-@experimental
 def compile_workflow(
     workflow: Workflow,
     *,

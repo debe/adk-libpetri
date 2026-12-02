@@ -7,13 +7,10 @@ from typing import TYPE_CHECKING, Protocol, TypeAlias, runtime_checkable
 
 from libpetri import EventStoreProtocol
 
-from .._experimental import experimental
-
 if TYPE_CHECKING:
     from ..runner.session_key import SessionKey
 
 
-@experimental
 @runtime_checkable
 class PerSessionEventStore(Protocol):
     """A store that gives each session's runner a link of its own, as

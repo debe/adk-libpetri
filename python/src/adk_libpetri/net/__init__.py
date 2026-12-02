@@ -1,4 +1,4 @@
-"""Petri-net blueprints in ADK's YAML (``@experimental``).
+"""Petri-net blueprints in ADK's YAML.
 
 ``agent_class: adk_libpetri.net.PetriNet`` in a YAML agent config.
 """
@@ -10,6 +10,7 @@ from .blueprint import (
     BlueprintError,
     NetRunError,
     NodeError,
+    RelayContractError,
     parse_blueprint,
 )
 from .node import RELEASED, PetriNet, is_released
@@ -25,6 +26,7 @@ __all__ = [
     "NetRunError",
     "NodeError",
     "PetriNet",
+    "RelayContractError",
     "is_released",
     "parse_blueprint",
     "verify_blueprint",

@@ -1,0 +1,14 @@
+# A relay node with no names of its own: mounted under a net that mints and
+# joins them, its relay contract is assumed, not checked.
+agent_class: adk_libpetri.net.PetriNet
+name: nu_relay
+nodes:
+  - [.agent.specialist]
+places:
+  ask: {type: .agent.Work}
+  answered: {type: .agent.Work}
+ports:
+  ask: {direction: in}
+  answered: {direction: out}
+transitions:
+  Relay_Ask: {in: [ask], out: answered, node: specialist}

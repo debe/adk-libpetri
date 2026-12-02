@@ -1,4 +1,4 @@
-"""``PetriNet``: a net blueprint written in ADK's YAML, served as an ADK node (``@experimental``).
+"""``PetriNet``: a net blueprint written in ADK's YAML, served as an ADK node.
 
 ::
 
@@ -75,7 +75,6 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from .. import colours as C
 from .._aio import HotStream, OrchestratorLoop
-from .._experimental import experimental
 from .._net_node import SCOPE_ATTACHMENT, NetNodeBase
 from .._spec import And, NetSpec, Out, Timeout, Xor, _out_places
 from ..bridge import NodeEventStore, TransitionFailure
@@ -453,7 +452,6 @@ async def _answer_as(ctx: Any, scope: TurnScope, source: str, item: Any) -> None
         ctx._output_delegated = True
 
 
-@experimental
 class PetriNet(NetNodeBase):
     """A Petri-net blueprint as an ADK node; see the module docstring for the format."""
 
@@ -545,17 +543,18 @@ class PetriNet(NetNodeBase):
         return self._blueprint.spec
 
     def verify(self, k: int | None = None, **verify_options: Any) -> list[NetProof]:
-        """Check the ``prove:`` claims, one ``libpetri.verify`` each (two where a
-        budgeted claim is decided again without ``budget_places``).
+        """Check the ``prove:`` claims, one ``libpetri.verify`` each.
         ``verify_options`` go to every call, so ``total_budget_ms`` caps each
         call, not the claim. A class limit (``nu_max_classes``,
         ``enumeration_max_classes``) other than ``None`` wins over the
         blueprint's own, and ``None`` keeps the blueprint's; any other option
-        the blueprint also sets raises ``TypeError``.
+        the blueprint also sets raises ``TypeError``, and so does a
+        ``priority_semantics`` other than the default.
 
-        ``k`` replaces the number of turns and every ``arrivals`` bound; ``None``
-        keeps the claims' own (one turn for a safety claim, two for
-        ``deadlock_free`` and ``joined_or_dead_lettered``).
+        ``k`` (at least 1, else ``ValueError``) replaces the number of turns
+        and every ``arrivals`` bound; ``None`` keeps the claims' own (one turn
+        for a safety claim, two for ``deadlock_free`` and
+        ``joined_or_dead_lettered``).
         """
         return verify_blueprint(self._blueprint, k, **verify_options)
 

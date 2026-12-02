@@ -18,8 +18,8 @@ digraph hero_race_naive {
     p_userIn [label="userIn", shape="ellipse", style="filled,dashed", fillcolor="#f8d7da", color="#721c24", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_triggerA [label="triggerA", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_triggerB [label="triggerB", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
-    p_done [label="done", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_won [label="won", shape="ellipse", style="filled", fillcolor="#cce5ff", color="#004085", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03", peripheries=2];
+    p_done [label="done", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_eventOut [label="eventOut", shape="ellipse", style="filled", fillcolor="#cce5ff", color="#004085", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03", peripheries=2];
     p_late [label="late", shape="ellipse", style="filled", fillcolor="#cce5ff", color="#004085", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03", peripheries=2];
     t_Race_Start [label="Race_Start", shape="box", style="filled", fillcolor="#fff3cd", color="#856404", penwidth=1, height=0.4, width=0.8];
@@ -34,6 +34,7 @@ digraph hero_race_naive {
     t_Race_Start -> j_Race_Start__and_0 [color="#333333", style="solid", arrowhead="normal"];
     j_Race_Start__and_0 -> p_triggerA [color="#333333", style="solid", arrowhead="normal"];
     j_Race_Start__and_0 -> p_triggerB [color="#333333", style="solid", arrowhead="normal"];
+    t_Race_Start -> p_won [color="#fd7e14", style="bold", arrowhead="normal", label="reset", penwidth=2];
     p_triggerA -> t_Race_RunA [color="#333333", style="solid", arrowhead="normal"];
     t_Race_RunA -> p_done [color="#333333", style="solid", arrowhead="normal"];
     p_won -> t_Race_RunA [color="#dc3545", style="solid", arrowhead="odot", constraint=false];

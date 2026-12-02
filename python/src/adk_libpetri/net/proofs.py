@@ -1,10 +1,9 @@
-"""``prove:``: a blueprint's claims, checked by ``libpetri.verify`` (``@experimental``).
+"""``prove:``: a blueprint's claims, checked by ``libpetri.verify``.
 
 Each claim is one ``verify()`` call on the blueprint's structure (actions are
-never run), and a second, without ``budget_places``, when :func:`_verify` does
-not keep the budgeted result (an unknown safety claim). The caller's ``verify_options``
-(``timeout_ms``, ``total_budget_ms``) apply to each call, so a claim verified
-twice may take up to twice ``total_budget_ms``. A class limit the caller passes
+never run). The caller's ``verify_options`` (``timeout_ms``, ``total_budget_ms``)
+apply to each call; a ``priority_semantics`` other than the default raises
+``TypeError``. A class limit the caller passes
 (``nu_max_classes``, ``enumeration_max_classes``), other than ``None``, wins over
 the blueprint's; ``None`` keeps the blueprint's. Any other keyword the blueprint
 also sets raises ``TypeError``. A claim's options
@@ -66,7 +65,6 @@ from typing import Any, Literal, assert_never
 import libpetri as lp
 
 from .. import colours as C
-from .._experimental import experimental
 from .._spec import (
     IMMEDIATE,
     VOID,
@@ -93,6 +91,27 @@ TURNS_LEFT = "turn:remaining"
 TURNS_ANSWERED = "turn:answered"
 TURNS_QUIET = "turn:quiet"
 TURNS_RELEASED = "turn:released"
+TURNS_BUSY = "turn:busy"
+
+# Every-turn proofs (:func:`turn_spec` with ``session=True``) wait for libpetri to
+# fire turn:next only at rest (a verify option naming rest transitions). Without
+# it the untimed verifier may start the next turn while a transition of this one
+# is still enabled, which the eager executor never does, and reports violations
+# no run has. Until then claims keep the bounded turns their scope names.
+SESSION_PROOFS = False
+
+
+def _drained(spec: NetSpec) -> set[str]:
+    """Places a transition tests non-monotonically: an inhibitor, a reset, or an
+    ``all`` or ``at_least`` input (VER-004's split criterion)."""
+    out = {p.name for t in spec.transitions for p in (*t.inhibitors, *t.resets)}
+    return out | {
+        i.place.name for t in spec.transitions for i in t.inputs if i.kind in ("all", "at_least")
+    }
+
+
+def _out_names(t: TransitionSpec) -> set[str]:
+    return {p.name for p in _out_places(t.output)} if t.output is not None else set()
 
 
 def quiet_place(transition: str) -> str:
@@ -100,7 +119,6 @@ def quiet_place(transition: str) -> str:
     return f"{TURNS_QUIET}:{transition}"
 
 
-@experimental
 @dataclass(frozen=True)
 class NetProof:
     """One claim's verdict. Read :attr:`proven`: ``unknown`` is not a proof."""
@@ -109,8 +127,9 @@ class NetProof:
     result: lp.VerificationResult
     kind: ClaimKind
     scope: str = ""
-    """What the proof assumed arrives from outside, e.g. ``userIn, turnAbort: at most
-    1 each (1 turn)``: a claim proven over one turn says nothing about the second."""
+    """What the proof assumed arrives from outside, e.g. ``the first turn only;
+    turnAbort: at most 1 arrival(s)``: a claim proven over one turn says nothing
+    about the second."""
     notes: tuple[str, ...] = ()
     """Assumptions the verdict rests on, and options that had no effect."""
 
@@ -163,9 +182,9 @@ def _describe(
     """The run a claim covers, in words (``NetProof.scope``)."""
     parts: list[str] = []
     if turns == 1:
-        parts.append("1 turn")
+        parts.append("the first turn only")
     elif turns is not None:
-        parts.append(f"{turns} turns, each input after the previous {after}")
+        parts.append(f"the first {turns} turns only, each input after the previous {after}")
     elif seeded:
         parts.append(f"userIn: the {seeded} token(s) initial_marking seeds, no further turn")
     if places and mode is not None:
@@ -344,13 +363,68 @@ def names(bp: Blueprint) -> Names | None:
         return Names((), (), relays, tuple(notes), declared=False)
     matched = {t.name for t in g.joins}
     contract = [r for r in relays if r not in matched]
-    if contract:
-        node = "node" if len(contract) == 1 else "nodes"
+    kept = _kept(bp)
+    checked = [r for r in contract if r in bp.plans or _entries(g, r) <= kept.get(r, set())]
+    mounted = [r for r in contract if r not in checked]
+    if checked:
+        node = "node" if len(checked) == 1 else "nodes"
         notes.append(
-            f"relay contract (NU-051) assumed for {node} {', '.join(contract)}: a run puts the "
-            "name it took into each place it marks that carries one, in the same field"
+            f"relay contract (NU-051) for {node} {', '.join(checked)}: a run puts the name it "
+            "took into each place it marks that carries one, in the same field; checked at "
+            "run time (a run that breaks it fails as the node's error: RelayContractError, "
+            "or a NodeError on its error: branch)"
+        )
+    if mounted:
+        node = "node" if len(mounted) == 1 else "nodes"
+        notes.append(
+            f"relay contract (NU-051) assumed, not checked at run time, for mounted {node} "
+            f"{', '.join(mounted)}: a run puts the name it took into each place it marks that "
+            "carries one, in the same field (the mounted net's own names do not cover it)"
         )
     return Names(tuple(mints), tuple(sorted(g.carriers)), relays, tuple(notes))
+
+
+def relay_contract(bp: Blueprint) -> dict[str, tuple[tuple[str, str, _Path], ...]]:
+    """Per root ``node:`` that takes a name and is no join, the relay contract its
+    runs are checked against (:attr:`ActionPlan.contract`): each name-carrying
+    place it marks, with each name-carrying input and the field path that input
+    holds a name at. Empty unless the names are declared (:func:`names`): only
+    then do the ν proofs assume the contract. A mounted child's nodes run its own
+    plans, checked against the child's own contract; where that does not cover
+    the parent's, the note under the verdict says it is assumed."""
+    g = _graph(bp)
+    if g is None or _key_breaks(g) or _mint_check(g)[2]:
+        return {}
+    matched = {t.name for t in g.joins}
+    out: dict[str, tuple[tuple[str, str, _Path], ...]] = {}
+    for t in _relays(bp, g):
+        if t in matched or t not in bp.plans:
+            continue
+        out[t] = tuple(sorted(_entries(g, t)))
+    return {t: entries for t, entries in out.items() if entries}
+
+
+def _entries(g: _Graph, t: str) -> set[tuple[str, str, _Path]]:
+    """``t``'s relay contract entries: (place it marks, input, field path)."""
+    held = {
+        (p, path)
+        for p in g.ins[t] & g.coloured
+        for path in g.reach.get(p, {})
+        if isinstance(path, tuple)
+    }
+    return {(o, p, path) for o in g.passed[t] & g.coloured for p, path in held}
+
+
+def _kept(bp: Blueprint) -> dict[str, set[tuple[str, str, _Path]]]:
+    """Per transition, mounted ones under their parent names, the relay contract
+    entries its runs check (each blueprint checks its own plans' contract)."""
+    out = {t: set(plan.contract) for t, plan in bp.plans.items() if plan.contract}
+    for m in bp.mounts:
+        if m.child is None:
+            continue
+        for t, entries in _kept(m.child).items():
+            out[m.transition(t)] = {(m.places[o], m.places[p], path) for o, p, path in entries}
+    return out
 
 
 @dataclass(frozen=True)
@@ -708,10 +782,50 @@ class _Run:
     notes: tuple[str, ...]
     turns: int | None
     """Turns in sequence (two or more run on :func:`turn_spec`), or ``None``."""
+    session: bool = False
+    """The claim runs on :func:`turn_spec`'s session: every turn, without end."""
+
+    @property
+    def model(self) -> str:
+        """Which net the claim is checked on: ``session``, ``turns`` or ``net``."""
+        if self.session:
+            return "session"
+        return "turns" if self.turns is not None and self.turns > 1 else "net"
 
 
-def turn_spec(bp: Blueprint) -> NetSpec | None:
+def _untested(spec: NetSpec) -> list[Place[Any]]:
+    """Places no transition consumes, reads or inhibits: nothing in the net sees them."""
+    tested = {
+        p.name
+        for t in spec.transitions
+        for p in (*(i.place for i in t.inputs), *t.reads, *t.inhibitors)
+    }
+    return [p for p in spec.places if p.name not in tested]
+
+
+def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
     """``bp``'s net as a session runs it turn after turn.
+
+    ``session``: the turns never end. ``turn:next`` takes no ``turn:remaining``
+    token and keeps no ``turn:answered``: it takes the answer off ``eventOut``,
+    as the runtime's egress does, and clears every place no transition of the
+    net consumes, reads or inhibits (:func:`_untested`). Those places change
+    nothing a later turn does, so clearing them only keeps the reachable
+    markings finite: a claim about one of them is then a claim about one turn,
+    every turn. With a release, ``turn:next`` takes the release and clears
+    ``eventOut`` too.
+
+    Under ``session`` the in-flight split is the session's own: every transition
+    whose output another tests with an inhibitor, reset or drain (libpetri's
+    VER-004 criterion) is split into itself, which takes its inputs and marks
+    ``inflight:T`` and ``turn:busy``, and ``complete:T``, which puts its output
+    down. ``turn:next`` waits until ``turn:busy`` is empty, as the next input
+    comes after the turn's work, and the claim is verified with
+    ``assume_atomic_firing`` since nothing is left for libpetri to split. Left to
+    libpetri, an action in flight when the next turn starts could stay in flight
+    through every later turn, and the session would never be finite. Two firings
+    of one transition may still be in flight together: ``turn:busy`` counts them
+    and orders nothing.
 
     ``turn:next`` puts the next turn's input on ``userIn`` once an answer is on
     ``eventOut`` (it moves the answer to ``turn:answered``) and no node run is
@@ -760,13 +874,17 @@ def turn_spec(bp: Blueprint) -> NetSpec | None:
     if user_in is None or event_out is None or C.USER_IN.name not in bp.env:
         return None
     left: Place[Any] = Place(TURNS_LEFT, VOID)
+    counted = () if session else (one(left),)
     if bp.release is not None:
         release = spec.place_named(bp.release)
         assert release is not None
         nxt = TransitionSpec(
             TURN_NEXT,
-            (one(left), one(release)),
-            And((OutPlace(user_in), OutPlace(Place(TURNS_RELEASED, VOID)))),
+            (*counted, one(release)),
+            OutPlace(user_in)
+            if session
+            else And((OutPlace(user_in), OutPlace(Place(TURNS_RELEASED, VOID)))),
+            resets=tuple(p for p in _untested(spec) if p.name != user_in.name) if session else (),
         )
         return NetSpec(
             spec.name, (*spec.transitions, nxt), spec.extra_places, spec.ports, spec.membership
@@ -776,7 +894,18 @@ def turn_spec(bp: Blueprint) -> NetSpec | None:
     ts: list[TransitionSpec] = []
     running: list[Place[Any]] = []
     quiets: list[Place[Any]] = []
+    busy: Place[Any] = Place(TURNS_BUSY, VOID)
+    drained = _drained(spec) if session else set()
     for t in spec.transitions:
+        if t.name not in nodes and t.output is not None and _out_names(t) & drained:
+            # The session's own in-flight split (VER-004's start and completion),
+            # so that turn:next can wait for it: see the docstring.
+            flight: Place[Any] = Place(f"inflight:{t.name}", VOID)
+            ts.append(replace(t, output=And((OutPlace(flight), OutPlace(busy)))))
+            ts.append(TransitionSpec(f"complete:{t.name}", (one(flight), one(busy)), t.output))
+            if busy not in running:
+                running.append(busy)
+            continue
         if t.name not in nodes:
             ts.append(t)
             continue
@@ -795,10 +924,13 @@ def turn_spec(bp: Blueprint) -> NetSpec | None:
     ts.append(
         TransitionSpec(
             TURN_NEXT,
-            (one(left), one(event_out)),
-            And((OutPlace(user_in), OutPlace(answered))),
+            (*counted, one(event_out)),
+            OutPlace(user_in) if session else And((OutPlace(user_in), OutPlace(answered))),
             reads=tuple(quiets),
             inhibitors=tuple(running),
+            resets=tuple(p for p in _untested(spec) if p.name not in (user_in.name, event_out.name))
+            if session
+            else (),
         )
     )
     return NetSpec(spec.name, tuple(ts), spec.extra_places, spec.ports, spec.membership)
@@ -812,7 +944,7 @@ def split_nodes(bp: Blueprint) -> tuple[str, ...]:
 
 
 def _nu_kwargs(
-    bp: Blueprint, o: ProofOptions, turns: int | None, injecting: bool
+    bp: Blueprint, o: ProofOptions, ordered: bool, injecting: bool
 ) -> tuple[dict[str, Any], list[str]]:
     """The ν keywords for ``libpetri.verify`` (:func:`names`), and their notes.
 
@@ -828,8 +960,7 @@ def _nu_kwargs(
     kwargs: dict[str, Any] = {}
     notes = list(nu.notes)
     if nu.declared:
-        ordered = turns is not None and turns > 1 and bp.release is None
-        split: set[str] = set(split_nodes(bp)) if ordered else set()
+        split: set[str] = set(split_nodes(bp)) if ordered and bp.release is None else set()
         # A split node's deposit is its complete:T:run step: that step mints.
         kwargs["mint_transitions"] = [f"complete:{t}:run" if t in split else t for t in nu.mints]
         kwargs["fragment_mode"] = "extended"
@@ -922,8 +1053,99 @@ def _copying(bp: Blueprint, copying: list[str]) -> list[str]:
     return notes
 
 
-def _run(bp: Blueprint, claim: Claim, k: int | None) -> _Run:
+def _session(bp: Blueprint, claim: Claim, o: ProofOptions, k: int | None) -> bool:
+    """Whether ``claim`` runs on the session (:func:`turn_spec`, ``session=True``):
+    a safety claim or ``deadlock_free`` under the default turn order, with no
+    ``k`` (which asks for that many turns) and ``userIn`` left open, on a net
+    that joins no tokens by name: a ν net keeps the bounded turns, since clearing
+    what a turn leaves would make libpetri split a name join, which it cannot
+    (VER-004), and without the clearing its names are unbounded."""
+    return (
+        SESSION_PROOFS
+        and claim.kind != "joined_or_dead_lettered"
+        and names(bp) is None
+        and o.environment is None
+        and k is None
+        and C.USER_IN.name not in (o.initial_marking or {})
+        and C.USER_IN.name in bp.env
+        and turn_spec(bp) is not None
+    )
+
+
+def _session_run(bp: Blueprint, claim: Claim, o: ProofOptions) -> _Run:
+    """``claim`` over every turn of a session that never ends (:func:`turn_spec`).
+
+    The first input is on ``userIn``; ``turn:next`` puts each later one down
+    after the turn's answer. Every other ``env:`` place, and ``turnAbort`` for a
+    safety claim, holds at most one token at a time and is refilled whenever
+    empty (``bounded(1)``): tokens arrive at any moment, without end.
+    ``deadlock_free`` leaves ``turnAbort`` out, as an abort could clear a turn
+    that would otherwise hang.
+    """
+    deadlock = claim.kind == "deadlock_free"
+    marking = bp.initial_counts()
+    if o.initial_marking is not None:
+        marking.update(o.initial_marking)
+    marking[C.USER_IN.name] = marking.get(C.USER_IN.name, 0) + 1
+    if bp.release is None:
+        marking.update((quiet_place(t), 1) for t in split_nodes(bp))
+    kwargs: dict[str, Any] = {"initial_marking": {p: n for p, n in marking.items() if n}}
+    seeded = set(o.initial_marking or ())
+    places = [p for p in bp.env if p != C.USER_IN.name and p not in seeded]
+    abort = C.TURN_ABORT.name
+    if not deadlock and bp.spec.has_place(C.TURN_ABORT) and abort not in places + list(seeded):
+        places.append(abort)
+    mode: EnvMode | None = ("bounded", 1, 1) if places else None
+    if mode is not None:
+        kwargs["environment_places"] = places
+        kwargs["environment_mode"] = _lp_mode(mode)
+    if deadlock:
+        sinks = list(o.sinks if o.sinks is not None else bp.rest)
+        if bp.release is not None and bp.release not in sinks:
+            sinks.append(bp.release)
+        if bp.release is None:
+            sinks += [quiet_place(t) for t in split_nodes(bp)]
+        kwargs["sink_places"] = sinks
+        if o.sinks_when is not None:
+            kwargs["sink_places_when"] = {m: list(ps) for m, ps in o.sinks_when.items()}
+    injecting = deadlock and mode is not None
+    nu_kwargs, notes = _nu_kwargs(bp, o, True, injecting)
+    kwargs.update(nu_kwargs)
+    notes += _common(kwargs, o, bp)
+    # turn_spec(session=True) holds every in-flight split itself.
+    kwargs["assume_atomic_firing"] = True
+    after = "answer" if bp.release is None else "release"
+    scope = "every turn, each input after the previous " + after
+    if places and mode is not None:
+        scope += "; " + _describe(places, mode, None, 0, after)
+    if deadlock and bp.spec.has_place(C.TURN_ABORT):
+        scope += "; no turnAbort"
+    return _Run(kwargs, scope, tuple(notes), None, session=True)
+
+
+def _common(kwargs: dict[str, Any], o: ProofOptions, bp: Blueprint) -> list[str]:
+    """The class limits and atomic-firing keywords every run takes, and their notes."""
+    limits = {
+        "nu_max_classes": o.nu_max_classes,
+        "enumeration_max_classes": o.enumeration_max_classes,
+    }
+    kwargs.update((key, n) for key, n in limits.items() if n is not None)
+    if o.assume_atomic_firing is not None:
+        kwargs["assume_atomic_firing"] = o.assume_atomic_firing
+    if not o.assume_atomic_firing:
+        return []
+    return [
+        "assumes every firing is one step"
+        + (", node runs included (assume_atomic_nodes)" if bp.asynchronous else "")
+    ]
+
+
+def _run(bp: Blueprint, claim: Claim, k: int | None, *, session: bool = True) -> _Run:
+    """How ``claim`` is checked. ``session=False`` gives the bounded turns even where
+    the claim would run on the session (:func:`_session`)."""
     o: ProofOptions = claim.options.over(bp.proof.options)
+    if session and _session(bp, claim, o, k):
+        return _session_run(bp, claim, o)
     deadlock = claim.kind == "deadlock_free"
     quiescent = deadlock or claim.kind == "joined_or_dead_lettered"
     marking = bp.initial_counts()
@@ -982,21 +1204,10 @@ def _run(bp: Blueprint, claim: Claim, k: int | None) -> _Run:
         if o.sinks_when is not None:
             kwargs["sink_places_when"] = {m: list(ps) for m, ps in o.sinks_when.items()}
     injecting = quiescent and mode is not None and mode[0] != "arrivals"
-    nu_kwargs, nu_notes = _nu_kwargs(bp, o, turns, injecting)
+    nu_kwargs, nu_notes = _nu_kwargs(bp, o, turns is not None and turns > 1, injecting)
     kwargs.update(nu_kwargs)
     notes.extend(nu_notes)
-    limits = {
-        "nu_max_classes": o.nu_max_classes,
-        "enumeration_max_classes": o.enumeration_max_classes,
-    }
-    kwargs.update((key, n) for key, n in limits.items() if n is not None)
-    if o.assume_atomic_firing is not None:
-        kwargs["assume_atomic_firing"] = o.assume_atomic_firing
-    if o.assume_atomic_firing:
-        notes.append(
-            "assumes every firing is one step"
-            + (", node runs included (assume_atomic_nodes)" if bp.asynchronous else "")
-        )
+    notes.extend(_common(kwargs, o, bp))
     seeded_inputs = kwargs["initial_marking"].get(C.USER_IN.name, 0) if turns is None else 0
     after = "answer" if bp.release is None else "release"
     scope = _describe(places, mode, turns, seeded_inputs, after)
@@ -1004,23 +1215,22 @@ def _run(bp: Blueprint, claim: Claim, k: int | None) -> _Run:
 
 
 def claim_options(bp: Blueprint, claim: Claim, k: int | None = None) -> dict[str, Any]:
-    """The keywords ``claim``'s first ``libpetri.verify`` call gets, on :func:`claim_spec`.
-
-    A budgeted safety claim libpetri leaves unknown is decided again without
-    ``budget_places`` (:func:`_verify`).
-    """
+    """The keywords ``claim``'s ``libpetri.verify`` call gets, on :func:`claim_spec`."""
     return _run(bp, claim, k).kwargs
 
 
 def claim_spec(bp: Blueprint, claim: Claim, k: int | None = None) -> NetSpec:
     """The net ``claim`` is checked on: :func:`turn_spec` when its turns are
     ordered, with every ``delayed`` timing read as immediate (:func:`untimed`)."""
-    turns = _run(bp, claim, k).turns
-    if turns is not None and turns > 1:
-        spec = turn_spec(bp)
-        assert spec is not None
-        return untimed(spec)
-    return untimed(bp.spec)
+    return untimed(_spec_for(bp, _run(bp, claim, k).model))
+
+
+def _spec_for(bp: Blueprint, model: str) -> NetSpec:
+    if model == "net":
+        return bp.spec
+    spec = turn_spec(bp, session=model == "session")
+    assert spec is not None
+    return spec
 
 
 def untimed(spec: NetSpec) -> NetSpec:
@@ -1045,95 +1255,65 @@ def _built(spec: NetSpec) -> lp.BuiltNet:
     return spec.build({t: _structural for t in spec.transition_names})
 
 
-@experimental
 def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any) -> list[NetProof]:
-    """One ``verify()`` per ``prove:`` claim, in order, and a second without
-    ``budget_places`` where :func:`_verify` decides it again; ``verify_options``
-    apply to each call (see the module docstring)."""
-    nets: dict[bool, lp.BuiltNet] = {}
-    # turn_spec keeps a split join's name on its start, where the join takes its tokens.
+    """One ``verify()`` per ``prove:`` claim, in order; ``verify_options`` apply to
+    each call (see the module docstring)."""
+    if k is not None and k < 1:
+        raise ValueError(f"k must be at least 1, got {k}: with no input arriving every claim holds")
+    nets: dict[str, lp.BuiltNet] = {}
+
+    def net(model: str) -> lp.BuiltNet:
+        # turn_spec keeps a split join's name on its start, where the join takes its tokens.
+        if model not in nets:
+            nets[model] = _built(untimed(_spec_for(bp, model)))
+        return nets[model]
+
     proofs: list[NetProof] = []
     for c in bp.proof.claims:
         run = _run(bp, c, k)
-        ordered = run.turns is not None and run.turns > 1
-        if ordered not in nets:
-            spec = turn_spec(bp) if ordered else bp.spec
-            assert spec is not None
-            nets[ordered] = _built(untimed(spec))
-        result, notes = _verify(nets[ordered], c, run, verify_options)
+        result, notes = _verify(net(run.model), c, run, verify_options)
+        if run.session and not (result.is_proven() or result.is_violated()):
+            notes = (*notes, *_bounded(bp, c, net, verify_options))
         proofs.append(NetProof(c.label, result, c.kind, run.scope, notes))
     return proofs
 
 
-_BUDGET_UNKNOWN = (
-    "budget_places is not used for this verdict: with it, libpetri left the safety claim "
-    "unknown (the budget takes it off the name-aware graph), and without it the claim is "
-    "decided"
-)
+def _bounded(bp: Blueprint, c: Claim, net: Any, verify_options: dict[str, Any]) -> tuple[str, ...]:
+    """The note for a session claim libpetri left unknown: the verdict over the
+    bounded turns (``verify(k=...)``'s model), which says what holds so far."""
+    run = _run(bp, c, None, session=False)
+    result, _ = _verify(net(run.model), c, run, verify_options)
+    verdict = "proven" if result.is_proven() else "violated" if result.is_violated() else "unknown"
+    return (
+        f"every turn is undecided; over {run.scope} the claim is {verdict}. A session "
+        "that never ends stays finite when each turn clears what it leaves behind "
+        "(a reset in the turn's first transition, a budget place)",
+    )
 
-_DEFERRED = (
-    "budget_places did not decide this claim either: libpetri's reason may be its "
-    "name-blind quiescence guard's; its report (result.report in the Python API, "
-    "not printed by the CLI) lists the routes it tried, and where the name-aware "
-    "graph ran and was truncated, verifying without budget_places gives that "
-    "graph's own reason"
-)
-
-_QUIESCENCE = ("deadlock_free", "joined_or_dead_lettered")
 
 # The blueprint's keywords a caller's verify option of the same name replaces.
 _LIMITS = frozenset({"nu_max_classes", "enumeration_max_classes"})
-
-# Routes whose budgeted quiescence unknown the budget played no part in (_deferred).
-_REFUSING_ROUTES = ("unavailable", "nu-scg")
 
 
 def _verify(
     net: lp.BuiltNet, c: Claim, run: _Run, verify_options: dict[str, Any]
 ) -> tuple[lp.VerificationResult, tuple[str, ...]]:
-    """``c``'s verdict, and its notes.
+    """``c``'s verdict, and its notes: one ``libpetri.verify`` call.
 
     libpetri's budgeted verdicts are sound (NU-050: a name-blind violated goes to
-    its name-aware graph, and a name-blind proven on a join that drains a key place
-    is unknown), so a proven or violated stands. With ``budget_places`` it keeps a
-    safety claim off its name-aware graph, and only a name-blind violated brings it
-    back there, so an unknown safety claim is decided again without the budget: the
-    name-aware graph may decide what the budget left unknown, and the budgeted
-    unknown stays when it does not. A quiescence claim is not: libpetri runs the
-    name-aware graph on it first, budget or not, so its unknown is that graph's own
-    refusal or a truncation libpetri already handed to its other routes, which a
-    second run would not decide (:func:`_deferred`).
+    its name-aware graph, a name-blind proven on a join that drains a key place is
+    unknown, and since 8.3 a budgeted unknown tries the name-aware graph once), so
+    the verdict stands as it comes.
     """
     # Only a class limit the caller sets (not None) gives way; None keeps the
     # blueprint's, as k=None keeps the claims' own. Any other keyword both set stays
     # a duplicate-keyword TypeError: the claim's scope describes the blueprint's own.
     caller = {key: v for key, v in verify_options.items() if not (key in _LIMITS and v is None)}
+    if caller.get("priority_semantics") not in (None, "none", 0):
+        raise TypeError(
+            "priority_semantics is not supported: verify() reads delays as immediate "
+            "(untimed), and conflict priority over that net could prune runs the net has"
+        )
     yielded = _LIMITS & caller.keys()
     own = {key: v for key, v in run.kwargs.items() if key not in yielded}
-    result = lp.verify(net, _property(c), **own, **caller)
-    budgeted = "budget_places" in run.kwargs
-    if not budgeted or result.is_proven() or result.is_violated() or c.kind in _QUIESCENCE:
-        return result, (*run.notes, *(_deferred(result, c) if budgeted else ()))
-    del own["budget_places"]
-    blind = lp.verify(net, _property(c), **own, **caller)
-    if blind.is_proven() or blind.is_violated():
-        return blind, (*run.notes, _BUDGET_UNKNOWN)
-    return result, run.notes
-
-
-def _deferred(result: lp.VerificationResult, c: Claim) -> tuple[str, ...]:
-    """The note for a budgeted quiescence claim left unknown. libpetri's reason may be
-    its name-blind guard's, so the note says where, in the Python API, the routes can
-    be found, and how to get the name-aware graph's reason, without reading libpetri's
-    report, whose wording is libpetri's to change. A result with route
-    ``"unavailable"`` gets no note: libpetri refused before any route ran (VER-004,
-    VER-006, a declaration refusal) and never reached the budget, so a run without it
-    gives the same reason. Nor does one with route ``"nu-scg"``: with a budget
-    declared, libpetri hands a truncated quiescence claim to its other routes (NU-053)
-    and never returns it from the name-aware graph, so a ``"nu-scg"`` unknown is that
-    graph's own refusal (for example VER-006's, of a name from an ``env:`` place),
-    which a run without the budget gives again."""
-    undecided = not (result.is_proven() or result.is_violated())
-    if c.kind in _QUIESCENCE and result.route not in _REFUSING_ROUTES and undecided:
-        return (_DEFERRED,)
-    return ()
+    return lp.verify(net, _property(c), **own, **caller), run.notes

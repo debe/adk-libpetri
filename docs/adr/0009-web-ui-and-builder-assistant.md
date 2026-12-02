@@ -4,7 +4,8 @@
   Visual Agent Builder: the Petri builder assistant is gone, see below)
 - **Date:** 2026-10-07
 - **Scope:** Python `0.1.0`, `adk_libpetri.web`, `net.graph`, `net.report`,
-  `net.counterexample`, `bridge.marking_trace` (all `@experimental`).
+  `net.counterexample`, `bridge.marking_trace` (`web` and `marking_trace`
+  `@experimental`; the `net` modules stable since `1.0.0`).
   google-adk `~=2.15.1` (first written against `2.11.0`; the builder parts,
   now removed, against `2.13.0`).
 

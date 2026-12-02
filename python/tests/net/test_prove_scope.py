@@ -54,7 +54,9 @@ def test_deadlock_freedom_covers_the_second_turn() -> None:
     proofs = {p.label: p for p in node.verify()}
     assert proofs["deadlock_free"].violated
     assert TURN_NEXT in (proofs["deadlock_free"].result.counterexample_transitions or [])
-    assert proofs["deadlock_free"].scope.startswith("2 turns, each input after the previous")
+    assert proofs["deadlock_free"].scope.startswith(
+        "the first 2 turns only, each input after the previous"
+    )
     assert proofs["one turn"].proven
     assert proofs["one turn"].scope.startswith("userIn: the 1 token(s) initial_marking seeds")
 

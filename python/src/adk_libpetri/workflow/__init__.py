@@ -1,4 +1,4 @@
-"""``from_workflow``: run and prove ADK 2 graph workflows as libpetri nets (``@experimental``)."""
+"""``from_workflow``: run and prove ADK 2 graph workflows as libpetri nets."""
 
 from .agent import PetriWorkflow
 from .compiler import CompiledWorkflow, compile_workflow

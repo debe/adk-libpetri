@@ -57,16 +57,16 @@ unknown.
    first: on a net with `match:` they say where a name is lost (a transition,
    or an `env:` place), and for a missing `mint:` or `relay:` they suggest a
    line to add; run `check` after adding it. Otherwise the usual cause is a
-   state space too large to close: bound the environment (`prove: options:
-   environment:`), declare the budget place that bounds the names
-   (`budget_places:`, `adk-libpetri guide "prove:"`), which takes safety
-   claims off the name-aware graph (`verify` decides one the budget leaves
-   unknown again without it; outside an `always` or `bounded` environment,
-   a truncated `deadlock_free` or `joined_or_dead_lettered` then goes to
-   libpetri's name-coloured encoding, which may still answer unknown; under
-   one, `verify` does not pass the budget for those two claims), raise the
-   class limit a truncated graph stopped at (`nu_max_classes:` on a net
-   with `match:`, or
+   state space too large to close: bound the environment
+   (`prove: options: environment:`), declare the budget place
+   that bounds the names (`budget_places:`, `adk-libpetri guide "prove:"`),
+   which takes safety claims off the name-aware graph (libpetri tries that
+   graph once more when the budget leaves one unknown; outside an `always`
+   or `bounded` environment, a truncated `deadlock_free` or
+   `joined_or_dead_lettered` then goes to libpetri's name-coloured encoding,
+   which may still answer unknown; under one, `verify` does not pass the
+   budget for those two claims), raise the class limit a truncated graph
+   stopped at (`nu_max_classes:` on a net with `match:`, or
    `enumeration_max_classes:` on a net without `match:` whose environment
    is closed or takes arrivals and that is untimed once `verify` reads
    `delayed` as immediate (a `deadline`, `exact` or `window` timing, or a

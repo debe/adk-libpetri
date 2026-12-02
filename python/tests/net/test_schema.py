@@ -142,6 +142,14 @@ BROKEN = [
         broken(prove={"options": {"environment": {"userIn": {"arrival": 1}}}}),
         id="unknown environment mode",
     ),
+    pytest.param(
+        broken(prove={"options": {"environment": {"userIn": {"arrivals": 0}}}}),
+        id="no arrivals",
+    ),
+    pytest.param(
+        broken(prove={"options": {"environment": {"userIn": {"arrivals": [0, 0]}}}}),
+        id="no arrivals in a range",
+    ),
     pytest.param(broken(prove={"options": {"sink": ["eventOut"]}}), id="unknown option"),
     pytest.param(broken(prove={"options": {"budget_places": []}}), id="empty budget_places"),
     pytest.param(

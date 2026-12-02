@@ -26,7 +26,6 @@ from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any, ClassVar, Literal
 
-from .._experimental import experimental
 from .._spec import And, Forward, NetSpec, Out, OutPlace, Timeout, Timing, Xor
 
 ArcKind = Literal["in", "out", "read", "inhibit", "reset"]
@@ -197,7 +196,6 @@ class _Edge:
     route: Any = None
 
 
-@experimental
 @dataclass(frozen=True)
 class NetGraph:
     name: str
@@ -1137,7 +1135,6 @@ def _count(kind: str, n: int) -> str:
     return str(n) if kind == "exactly" else "1"
 
 
-@experimental
 def net_graph(
     spec: NetSpec,
     *,
@@ -1219,7 +1216,6 @@ def net_graph(
     return NetGraph(spec.name, places, tuple(transitions), tuple(arcs), adk_nodes, tuple(subnets))
 
 
-@experimental
 def blueprint_graph(bp: Any) -> NetGraph:
     """The graph of a parsed :class:`~adk_libpetri.net.blueprint.Blueprint`."""
     g = net_graph(

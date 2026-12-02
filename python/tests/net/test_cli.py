@@ -135,12 +135,12 @@ def test_verify_exits_1_and_prints_the_counterexample_of_a_violated_claim() -> N
 def test_verify_k_changes_the_number_of_user_inputs() -> None:
     code, out = run("verify", str(CLI / "parent.yaml"))
     assert code == 0, out
-    assert "under: 1 turn" in out
+    assert "under: the first turn only" in out
     code, out = run("verify", str(CLI / "parent.yaml"), "--k", "2")
     # Two turns, each input after the previous answer: still one answer a turn.
     assert code == 0, out
     assert "PROVEN   place_bound(eventOut, 1)" in out
-    assert "under: 2 turns, each input after the previous answer" in out
+    assert "under: the first 2 turns only, each input after the previous answer" in out
 
 
 def test_verify_reports_a_load_error_like_check() -> None:

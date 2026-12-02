@@ -1,0 +1,7 @@
+# root.yaml mounted: its relay node Nu_Ask is checked against its own names.
+agent_class: adk_libpetri.net.PetriNet
+name: nu_relay_mount
+nodes:
+  - [root.yaml]
+subnets:
+  inner: {net: nu_join, bind: {userIn: userIn, eventOut: eventOut}}

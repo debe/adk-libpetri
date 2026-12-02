@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-06
-- **Scope:** Python `0.1.0`, `adk_libpetri.net` (`@experimental`).
+- **Scope:** Python `0.1.0`, `adk_libpetri.net` (stable since `1.0.0`).
   google-adk `~=2.13.0` (first written against `2.11.0`), libpetri-py `>=7.3,<8`.
 
 ## Context
@@ -207,8 +207,7 @@ signalled by the runner. Toolsets and instruction providers are rejected.
 
 `prove: {options, claims, on_load}`. Claims are `deadlock_free`,
 `place_bound`, `unreachable`, `mutual_exclusion` and
-`joined_or_dead_lettered`, each one libpetri `verify()` call (two when a
-budgeted safety claim left unknown is decided again without `budget_places`; the caller's verify
+`joined_or_dead_lettered`, each one libpetri `verify()` call (the caller's verify
 options, such as `total_budget_ms`, apply to each call), each with an
 optional `label` and `options` laid over the shared ones key by key. Options
 are `initial_marking`, `environment` (`always`, `arrivals`, `bounded`; one
@@ -221,18 +220,18 @@ token and puts down a name it neither took nor mints as a declared mint (a
 `mint:` verify leaves out over an error branch or timeout counts as none),
 since libpetri reads that name as fresh; a budget place no transition takes is
 still passed (it marks no mint); under an `always` or `bounded` environment
-it is not passed for `deadlock_free` or `joined_or_dead_lettered`; a
-safety claim the budget leaves unknown is decided again without it; libpetri
-8.2 settles a name-blind verdict itself, NU-050). With no `environment`, the inputs come as a session's turns do:
-`userIn` holds one input, and the next arrives only after an answer is on
-`eventOut` and no node run is in flight (a verification-only `turn:next`;
-each node transition is split into its start and a `complete:T:run` deposit,
-in the shape of libpetri's own completion step, which VER-004 never splits
-again; each start holds a `turn:quiet:T` token of its own, so the runs of
-different nodes stay independent for VER-024's partial-order reduction). A
-safety claim covers one turn,
-`deadlock_free` and `joined_or_dead_lettered` two, and `k` sets the number
-for both. On a net with `match:`, the mint transitions, the places that
+it is not passed for `deadlock_free` or `joined_or_dead_lettered`; libpetri
+settles a name-blind verdict itself, NU-050, and since 8.3 tries the
+name-aware graph once on a budgeted unknown). With no `environment`, the
+inputs come as a session's turns do: `userIn` holds one input, and the next
+arrives only after an answer is on `eventOut` and no node run is in flight
+(a verification-only `turn:next`; each node transition is split into its
+start and a `complete:T:run` deposit, in the shape of libpetri's own
+completion step, which VER-004 never splits again; each start holds a
+`turn:quiet:T` token of its own, so the runs of different nodes stay
+independent for VER-024's partial-order reduction). A safety claim covers
+one turn, `deadlock_free` and `joined_or_dead_lettered` two, and `k` sets the
+number for both. On a net with `match:`, the mint transitions, the places that
 carry a name to a key and libpetri's extended fragment are derived from
 `match:`, `relay:` and `mint:` (NU-051); a net that breaks the contract
 libpetri's name-aware route rests on declares no names and stays unknown,
@@ -257,8 +256,11 @@ a `node:` transition's route is covered whichever branch the node picks. A
 claim proven on the blueprint therefore holds for every value and route the
 nodes produce, with one assumption on a net with `match:`: a node that takes
 a name puts it, in the same field, into every output that carries one (the
-relay contract, NU-051). Nothing checks this when the node runs; a note
-under the verdict names each node it is assumed for. `move` and `emit` are
+relay contract, NU-051). It is checked at run time for the blueprint's own
+nodes and for a mounted child's that the child's own names cover (a run that
+breaks it fails as the node's error: `RelayContractError`, or a `NodeError`
+on its `error:` branch), and assumed, with a note under the verdict, for any
+other mounted relay. `move` and `emit` are
 synchronous, so `assume_atomic_firing` is exact for a claim that only needs
 them to be atomic (the race permit); a `node:` action is asynchronous, so the
 loader refuses the option on a net with nodes unless
@@ -279,6 +281,23 @@ loader refuses the option on a net with nodes unless
   the runtime.
 - `deadlock_free` and `joined_or_dead_lettered` cover runs where no action
   fails: they never let `turnAbort` arrive. Safety claims do, at any time.
+- Each verdict's scope says how far it reaches ("the first turn only", "the
+  first 2 turns only, ..."). Claims over every turn of a session that never
+  ends need the verifier to start the next turn only at rest (nothing else
+  enabled, nothing in flight): without that, the untimed model lets a
+  transition left enabled at the end of a turn fire in the next one, which
+  the eager executor never does. adk-libpetri models such a session
+  (`turn_spec(session=True)`), behind `SESSION_PROOFS`, off until libpetri
+  offers that schedule.
+- A proof cannot hold vacuously: an `arrivals` maximum of 0, an
+  `initial_marking` that closes an `env:` place with 0 tokens and `k` below 1
+  are refused.
+- The relay contract the ν proofs assume (NU-051: a `node:` that takes a name
+  puts it into each name-carrying place it marks, in the same field) is
+  checked at run time for the blueprint's own nodes: a run that breaks it
+  fails as the node's error (`RelayContractError`, or a `NodeError` on its
+  `error:` branch). A mounted child's relay is checked against the child's
+  own names; where those do not cover it, it is assumed, with a note.
 - A turn ends on `eventOut` only, so a turn that ends elsewhere (a stock
   `llm_agent`'s `transfer`) hangs; `deadlock_free` over two turns reports it.
 - A mounted child's own `prove:` does not run with the parent; `verify

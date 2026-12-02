@@ -1,4 +1,4 @@
-"""Net blueprints: a Petri net as data, parsed into a :class:`Blueprint` (``@experimental``).
+"""Net blueprints: a Petri net as data, parsed into a :class:`Blueprint`.
 
 :func:`parse_blueprint` is a pure function from the YAML mapping of an
 ``agent_class: adk_libpetri.net.PetriNet`` file (``places``, ``transitions``,
@@ -66,7 +66,6 @@ from google.genai import types
 
 from .. import colours as C
 from .._aio import HotStream, on_future, on_loop
-from .._experimental import experimental
 from .._spec import (
     VOID,
     Action,
@@ -107,7 +106,6 @@ T = TypeVar("T")
 # ----------------------------------------------------------------------------
 
 
-@experimental
 class BlueprintError(Exception):
     """A blueprint that cannot be built: where (a YAML key path), what, and the fix.
 
@@ -135,12 +133,15 @@ class BlueprintError(Exception):
         return f"{text}. Fix: {self.hint}" if self.hint else text
 
 
-@experimental
 class NetRunError(RuntimeError):
     """A blueprint net failed at run time for a reason of its own (not a node's error)."""
 
 
-@experimental
+class RelayContractError(Exception):
+    """A ``node:`` that takes a name put a different one, or none, where its output
+    carries it (the relay contract, NU-051, which the ν proofs assume)."""
+
+
 @dataclass(frozen=True, slots=True)
 class NodeError:
     """The token a node's failure puts on its transition's ``error`` branch.
@@ -536,7 +537,6 @@ class Branch:
     places: tuple[Place[Any], ...]
 
 
-@experimental
 @dataclass(frozen=True)
 class ActionPlan:
     """What a transition's action does, decided when the blueprint is parsed.
@@ -573,6 +573,12 @@ class ActionPlan:
     """``match:``: per matched input, the field path its token holds the name at."""
     relays: tuple[tuple[str, tuple[str, ...]], ...] = ()
     """``relay:``: per relay target, the field path its token holds the joined name at."""
+    contract: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+    """The relay contract (NU-051) a ``node:`` that takes a name keeps: per output
+    place, name-carrying input and field path, the output token must hold there
+    the name an input token held there. A run that breaks it fails as the node's
+    error (:class:`RelayContractError`), so the ν proofs' assumption holds at run
+    time. Set by :func:`parse_blueprint`, only where the names are declared."""
 
     def action(self, scope: NetScope, prefix: str = "") -> Action:
         """The action, for a blueprint mounted at ``prefix`` (``""``: the root)."""
@@ -672,7 +678,6 @@ class ProofPlan:
     on_load: bool = False
 
 
-@experimental
 @dataclass(frozen=True)
 class Blueprint:
     """A parsed net: structure, actions, seeds, environment, mounts, proofs."""
@@ -913,7 +918,6 @@ class _Places:
         return p
 
 
-@experimental
 def parse_blueprint(
     name: str,
     data: Mapping[str, Any],
@@ -1042,7 +1046,7 @@ def _parse(
         *(p for m in mounts for p in m.rest),
     )
     proof = _proof(data.get("prove"), spec, tuple(env), asynchronous, mounts)
-    return Blueprint(
+    bp = Blueprint(
         name=name,
         spec=spec,
         seeds=seeds,
@@ -1056,6 +1060,13 @@ def _parse(
         node_transitions=node_transitions,
         release=release,
     )
+    from .proofs import relay_contract
+
+    contract = relay_contract(bp)
+    if not contract:
+        return bp
+    plans = {t: replace(p, contract=contract.get(t, ())) for t, p in bp.plans.items()}
+    return replace(bp, plans=plans)
 
 
 def _libpetri_builds(spec: NetSpec) -> None:
@@ -2332,9 +2343,10 @@ def _env_mode(path: str, v: Any) -> EnvMode:
         if len(n) != 2:
             raise BlueprintError(f"{path}.arrivals", "write arrivals: [min, max]")
         lo = _int(f"{path}.arrivals[0]", n[0], minimum=0)
-        hi = _int(f"{path}.arrivals[1]", n[1], minimum=lo)
+        hi = _int(f"{path}.arrivals[1]", n[1], minimum=max(lo, 1))
         return ("arrivals", lo, hi)
-    return ("arrivals", 0, _int(f"{path}.arrivals", n, minimum=0))
+    # arrivals: 0 lets nothing arrive, and every claim about the net would hold vacuously.
+    return ("arrivals", 0, _int(f"{path}.arrivals", n, minimum=1))
 
 
 def _bool(path: str, d: Mapping[str, Any], key: str) -> bool | None:
@@ -2400,7 +2412,7 @@ def _options(path: str, raw: Any, names: _Names) -> ProofOptions:
             raise BlueprintError(
                 bpath,
                 f"budget_places lists one or more places, got {raw_budget!r}",
-                "write budget_places: [budget]",
+                "write budget_places: [turnBudget]",
             )
         budget = tuple(names.known(f"{bpath}[{i}]", b) for i, b in enumerate(raw_budget))
         twice = sorted({b for b in budget if budget.count(b) > 1})
@@ -2481,6 +2493,14 @@ def _check_claim(
         own = getattr(claim.options, key) is not None
         return f"prove.claims[{i}].options.{key}" if own else f"prove.options.{key}"
 
+    closed = [p for p, n in (o.initial_marking or {}).items() if p in env and n == 0]
+    if closed:
+        raise BlueprintError(
+            where("initial_marking"),
+            f"initial_marking closes the environment place {closed[0]} with 0 tokens: nothing "
+            "arrives on it, and a claim about what the net does with it holds vacuously",
+            f"seed {closed[0]} with at least 1, or leave it out to keep it open",
+        )
     if o.environment is not None:
         seeded = set(o.initial_marking or ())
         missing = [p for p in env if p not in o.environment and p not in seeded]
@@ -2764,6 +2784,7 @@ def _node_action(plan: ActionPlan, scope: NetScope, prefix: str = "") -> Action:
 
     async def run(ctx: Ctx) -> None:
         value = _take(ctx, plan, with_reads=True)
+        held = _contract_names(plan, value)  # before the node, which may change its input
         begun = scope.begin_node(plan.transition)
         # No turn open: the tokens stay in flight until the next turn runs the node.
         turn = begun if isinstance(begun, OpenTurn) else await on_future(begun)
@@ -2806,6 +2827,7 @@ def _node_action(plan: ActionPlan, scope: NetScope, prefix: str = "") -> Action:
             if plan.branches:
                 try:
                     tokens = [(p, token_for(p)) for p in plan.branches[index].places]
+                    _keep_contract(plan, held, tokens)
                 except Exception as bad:  # a wrong output is the node's error
                     err = bad
         if err is not None:
@@ -2831,6 +2853,52 @@ def _node_action(plan: ActionPlan, scope: NetScope, prefix: str = "") -> Action:
                 ctx.output(p, token)
 
     return run
+
+
+_Held = dict[tuple[str, tuple[str, ...]], list[Any]]
+
+
+def _contract_names(plan: ActionPlan, value: Any) -> _Held:
+    """Per output place and field path of ``plan.contract``, the names the taken
+    tokens held there."""
+    wants: _Held = {}
+    for place, taken, path in plan.contract:
+        wants.setdefault((place, path), []).extend(
+            _at(t, path) for t in _tokens_of(plan, value, taken)
+        )
+    return wants
+
+
+def _keep_contract(plan: ActionPlan, wants: _Held, tokens: list[tuple[Place[Any], Any]]) -> None:
+    """Raise :class:`RelayContractError` when an output token breaks ``plan.contract``
+    (``wants``: :func:`_contract_names`, read before the node ran)."""
+    out = {p.name: token for p, token in tokens}
+    for (place, path), want in wants.items():
+        if place not in out:
+            continue
+        got = _at(out[place], path)
+        if got not in want:
+            where = ".".join(path) or "the token"
+            took = want[0] if len(want) == 1 else want
+            raise RelayContractError(
+                f"{plan.transition} took the name {took!r} and put {got!r} at {where} on "
+                f"{place}: a node that takes a name must pass it on unchanged (NU-051)"
+            )
+
+
+def _tokens_of(plan: ActionPlan, value: Any, place: str) -> list[Any]:
+    """The tokens :func:`_take` (``with_reads``) put into ``value`` for ``place``."""
+    taken = [i.place.name for i in plan.takes if not i.place.is_unit]
+    taken = [n for n in taken if n not in plan.witnesses] + [p.name for p in plan.reads]
+    token = value if len(set(taken)) == 1 else value[place]
+    one = all(i.kind == "one" for i in plan.takes if i.place.name == place)
+    return [token] if one else list(token)
+
+
+def _at(token: Any, path: tuple[str, ...]) -> Any:
+    for f in path:
+        token = token.get(f) if isinstance(token, Mapping) else getattr(token, f, None)
+    return token
 
 
 def _route(plan: ActionPlan, route: Any) -> int | None:

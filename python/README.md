@@ -10,9 +10,11 @@ stock ADK `Runner`.
 The design, the commitments and the Java port live in the
 [repository README](https://github.com/debe/adk-libpetri/blob/main/README.md). This page covers what is Python-specific.
 
-> **0.x and experimental.** The turn-based path mirrors the Java port; SSE,
-> BIDI/live, `from_workflow` and `PetriNet` blueprints are `@experimental` and
-> may change in any release.
+> **1.x, semver.** The turn-based path, `PetriNet` blueprints with the
+> `adk-libpetri` CLI, and compiled workflows (`from_workflow`) are stable: a
+> breaking change waits for 2.0. SSE, BIDI/live, checkpoints, and
+> `adk-libpetri web` with its `MarkingTraces`, are `@experimental` and may
+> change in any release.
 
 ## Install
 
@@ -20,7 +22,7 @@ The design, the commitments and the Java port live in the
 pip install adk-libpetri
 ```
 
-Versioning is 0.x: a minor release may break the API (see the
+Versioning follows semver from 1.0 (see the
 [CHANGELOG](https://github.com/debe/adk-libpetri/blob/main/CHANGELOG.md)).
 
 Python 3.11+. Pulls `google-adk~=2.15.1` and `libpetri`. Proofs need a `z3`
@@ -294,8 +296,7 @@ The format, in short:
   net's own, which the runner signals on a failure.
 - **`prove:`** `{options, claims, on_load}`: `deadlock_free`, `place_bound`,
   `unreachable`, `mutual_exclusion` and `joined_or_dead_lettered` (no token
-  left on a place at rest), one `verify()` each (two when a `budget_places`
-  result is decided again without the budget), on the composed net. On a
+  left on a place at rest), one `verify()` each, on the composed net. On a
   net with `match:` the proofs follow each name from its `mint:`.
   `on_load: true` fails the load when a claim is not proven.
 
@@ -325,9 +326,11 @@ versions.
 `PetriNet.verify(k=2)` returns the same verdicts in Python. The proofs are on the net's
 structure, untimed, with every xor a free choice, so a claim holds whatever
 the nodes return, except that on a net with `match:` a node that takes a name
-is assumed to copy it into its output (a note under the verdict says so). By
-default the user's inputs come turn by turn, the next
-after the previous answer: a safety claim covers one turn, `deadlock_free`
+must copy it into its output, in the same field: a run that breaks this fails
+as the node's error (`RelayContractError`, or a `NodeError` on its `error:`
+branch), and a mounted child's relay that the child's own names do not cover
+is assumed, with a note. By default the user's inputs come turn by turn, the
+next after the previous answer: a safety claim covers one turn, `deadlock_free`
 and `joined_or_dead_lettered` two, and `--k` sets the number for all of them.
 Safety claims also let `turnAbort` and every `env:` place arrive;
 `deadlock_free` and `joined_or_dead_lettered` cover runs where nothing

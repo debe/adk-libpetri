@@ -1,4 +1,6 @@
-"""``@experimental``: marks a surface that may change in any release (SSE, BIDI, from_workflow).
+"""``@experimental``: marks a surface that may change in any release.
+
+SSE, BIDI/live, checkpoints and the web UI (with ``MarkingTraces``) carry it.
 
 A marker only, as in Java: no runtime warning.
 """
