@@ -2,6 +2,7 @@ package org.libpetri.adk.runner;
 
 import com.google.adk.events.Event;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.processors.PublishProcessor;
 import java.lang.ref.SoftReference;
 import java.time.Duration;
 import java.util.Collection;
@@ -21,10 +22,12 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import org.libpetri.core.Arc;
 import org.libpetri.core.EnvironmentPlace;
 import org.libpetri.core.PetriNet;
 import org.libpetri.core.Place;
 import org.libpetri.core.Token;
+import org.libpetri.core.Transition;
 import org.libpetri.event.EventStore;
 import org.libpetri.adk.Experimental;
 import org.libpetri.adk.bridge.EventStoreToFlowableBridge;
@@ -119,19 +122,63 @@ import org.libpetri.runtime.TerminationReason;
 public final class PetriRunner implements AutoCloseable {
 
     private final PetriNet net;
+    private final PetriNet structure;
     private final PetriNetExecutor executor;
     private final Map<Place<?>, EnvironmentPlace<?>> envPlaces;
     private final EventStoreToFlowableBridge bridge;
     private final Future<?> orchestratorTask;
     private final Set<String> checkpointExcludes;
+    /** {@code PetriAgent}'s turns on this runner, admitted one at a time. */
+    final TurnGate turnGate = new TurnGate();
+    /**
+     * {@code PetriAgent}'s turn-end signals for the latest transition failure,
+     * complete once the net holds them: the failed turn waits for the net to
+     * take them before it admits the next.
+     */
+    final AtomicReference<CompletableFuture<?>> failureSignals =
+            new AtomicReference<>(CompletableFuture.completedFuture(null));
+    /**
+     * Set when {@code PetriAgent} signals a failure's turn-end places, cleared
+     * by the next turn before its input goes in, which then waits for them to
+     * be taken: a failure between turns has no turn of its own to wait.
+     */
+    final java.util.concurrent.atomic.AtomicBoolean failureSignalled =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    /**
+     * How many failures {@code PetriAgent} has signalled on this runner,
+     * counted before each failure's aborts go out. A turn reads it right after
+     * its input goes in, so a failure that ends the turn tells by its number
+     * whether its abort went out before the input.
+     */
+    final java.util.concurrent.atomic.AtomicLong failuresSignalled =
+            new java.util.concurrent.atomic.AtomicLong();
+    /**
+     * The number of the last failure whose turn-end signals are out. A turn
+     * reads it before its input goes in: a failure numbered up to it came
+     * before the turn, which waits for its signals to be taken and then goes
+     * on past it.
+     */
+    final java.util.concurrent.atomic.AtomicLong failuresDone =
+            new java.util.concurrent.atomic.AtomicLong();
+    /**
+     * Each failure once {@code PetriAgent} has signalled its turn-end places,
+     * with its number; {@code null} while nothing handles this runner's
+     * failures, and the turns then hear {@link #failures()} itself.
+     */
+    volatile PublishProcessor<HandledFailure> handledFailures;
+
+    /** A failure whose turn-end signals are out, and its number. */
+    record HandledFailure(TransitionFailure failure, long number) {}
 
     private PetriRunner(PetriNet net,
+                        PetriNet structure,
                         PetriNetExecutor executor,
                         Map<Place<?>, EnvironmentPlace<?>> envPlaces,
                         EventStoreToFlowableBridge bridge,
                         Future<?> orchestratorTask,
                         Set<String> checkpointExcludes) {
         this.net = net;
+        this.structure = structure;
         this.executor = executor;
         this.envPlaces = envPlaces;
         this.bridge = bridge;
@@ -306,6 +353,20 @@ public final class PetriRunner implements AutoCloseable {
         shutdown();
     }
 
+    /** The net this runner runs (for the adapters' turn bookkeeping). */
+    PetriNet net() {
+        return net;
+    }
+
+    /**
+     * The net as the caller built it, before the runner added its egress
+     * drain. Unlike {@link #net()} it keeps the composition's subnet
+     * membership ({@link PetriNet#subnetOf}), which the rebuilt net loses.
+     */
+    PetriNet structure() {
+        return structure;
+    }
+
     /** Direct access to the underlying executor for advanced uses. */
     public PetriNetExecutor executor() {
         return executor;
@@ -368,6 +429,12 @@ public final class PetriRunner implements AutoCloseable {
         return Optional.of(marking);
     }
 
+    /**
+     * Start building a runner for {@code net}. The runner adds
+     * {@link #DRAIN_EVENT_OUT}, which takes each {@code EVENT_OUT} token once
+     * its event is sent, so a long session's marking does not grow, unless the
+     * net touches {@code EVENT_OUT} itself.
+     */
     public static Builder builder(PetriNet net) {
         return new Builder(net);
     }
@@ -416,6 +483,60 @@ public final class PetriRunner implements AutoCloseable {
         }
     }
 
+    /** The transition a runner adds to take each {@code EVENT_OUT} token it has sent. */
+    public static final String DRAIN_EVENT_OUT = "PetriRunner_DrainEventOut";
+
+    private static final Map<PetriNet, PetriNet> DRAINED = new WeakHashMap<>();
+
+    /**
+     * {@code net} plus a transition that consumes each {@code EVENT_OUT} token.
+     * The egress bridge sends an event when its token is added, so the token
+     * itself is spent: without a consumer, a session's marking would grow by
+     * one event per turn. A net that touches {@code EVENT_OUT} itself (an
+     * input, read, inhibitor or reset arc) runs as given, and so does one
+     * that declares {@code EVENT_OUT} terminal: its first event ends the run,
+     * and libpetri rejects an input arc on a terminal place. Proofs check the
+     * net without the drain, where tokens only pile up, so a bound they prove
+     * on {@code EVENT_OUT} also holds for the running net. One drained net per
+     * net, so sessions share its compiled form.
+     */
+    static PetriNet withEgressDrain(PetriNet net) {
+        synchronized (DRAINED) {
+            var known = DRAINED.get(net);
+            if (known != null) return known;
+            var running = drained(net);
+            // A net kept as given is not cached: the value would hold its key.
+            if (running != net) DRAINED.put(net, running);
+            return running;
+        }
+    }
+
+    private static PetriNet drained(PetriNet net) {
+        var out = AdkColours.EVENT_OUT;
+        if (!net.places().contains(out) || net.terminals().contains(out)) return net;
+        for (var t : net.transitions()) {
+            if (t.name().equals(DRAIN_EVENT_OUT)
+                    || t.inputPlaces().contains(out)
+                    || t.readPlaces().contains(out)
+                    || t.inhibitors().stream().anyMatch(a -> a.place().equals(out))
+                    || t.resets().stream().anyMatch(a -> a.place().equals(out))) {
+                return net;
+            }
+        }
+        var b = PetriNet.builder(net.name());
+        net.places().forEach(b::place);
+        net.transitions().forEach(b::transition);
+        net.terminals().forEach(b::terminal);
+        return b.transition(Transition.builder(DRAIN_EVENT_OUT)
+                        .inputs(Arc.In.one(out))
+                        .action(ctx -> {
+                            ctx.input(out);
+                            return CompletableFuture.completedFuture(null);
+                        })
+                        .build())
+                .build();
+    }
+
     private static final ActionFailureHandler LOUD_ACTION_FAILURE = (transition, cause) ->
             System.getLogger("org.libpetri.adk.runner").log(
                     System.Logger.Level.WARNING,
@@ -439,7 +560,9 @@ public final class PetriRunner implements AutoCloseable {
      *       It carries the ambient {@link ExecutionContextProvider} configured
      *       on the builder, or {@link ExecutionContextProvider#NOOP} when none
      *       was set; drop it and transition actions lose ambient-context
-     *       propagation such as tracing and baggage.</li>
+     *       propagation such as tracing and baggage, and the stock agents
+     *       tell their runs apart by the orchestrator thread instead of by
+     *       the run's executor.</li>
      *   <li>Install an {@link ActionFailureHandler}, normally
      *       {@link #loudActionFailure()}. Without one, a throwing action is
      *       silent on this runner's default {@code EventStore.noop()} wiring
@@ -728,6 +851,11 @@ public final class PetriRunner implements AutoCloseable {
          * span scoped under the workflow root. Defaults to
          * {@link ExecutionContextProvider#NOOP}.
          *
+         * <p>The runner adds its own {@link PetriNetExecutor} to every
+         * firing's context, under {@code PetriNetExecutor.class}, unless the
+         * provider names that class: the stock agents keep their per-run
+         * state by it.
+         *
          * <p>Note: this is the only sanctioned use of
          * {@code ExecutionContextProvider}. For observability that does
          * <i>not</i> involve action-side ambient context (counting
@@ -901,6 +1029,25 @@ public final class PetriRunner implements AutoCloseable {
         }
 
         /**
+         * {@code provider} plus the run's own {@link PetriNetExecutor} under
+         * its class, unless {@code provider} names that class itself: what an
+         * action keeps per run (the stock agent's work in flight, which an
+         * abort cancels) is kept by it, so one bound net can serve many
+         * sessions' runners. {@code run} is set before the run starts.
+         */
+        private static ExecutionContextProvider withRun(ExecutionContextProvider provider,
+                                                        AtomicReference<PetriNetExecutor> run) {
+            return (transition, consumed) -> {
+                var context = provider.createContext(transition, consumed);
+                var executor = run.get();
+                if (executor == null || context.containsKey(PetriNetExecutor.class)) return context;
+                var withRun = new LinkedHashMap<Class<?>, Object>(context);
+                withRun.put(PetriNetExecutor.class, executor);
+                return withRun;
+            };
+        }
+
+        /**
          * Build the executor, submit it to the orchestrator pool, and return
          * the running runner.
          *
@@ -908,14 +1055,17 @@ public final class PetriRunner implements AutoCloseable {
          * (no {@link #restore(Map)}, no checkpoint found by
          * {@link #resumeFrom}) seeds that place with its one token, unless
          * {@link #initialMarking(Map)} names the place, which then decides.
-         * A net that has {@link AdkColours#TURN_ABORT} gets it declared as an
-         * environment place if the caller did not, so {@code PetriAgent} can
-         * signal it. Both serve the turn permit of {@code LlmAgentSubnet}.
-         * Neither applies to an agent composed through
+         * That does not apply to an agent composed through
          * {@code DEF.instantiate(prefix)}, whose permit is the prefixed
          * {@code prefix/turnPermit}: a fresh start throws
          * {@link IllegalStateException} unless {@link #initialMarking(Map)}
          * seeds that place.
+         *
+         * <p>{@link AdkColours#TURN_ABORT}, {@link AdkColours#TURN_FAILED},
+         * and an instance's own {@code prefix/turnAbort} and
+         * {@code prefix/turnFailed} (an instantiated agent with those ports
+         * left unbound) are each declared as an environment place if the
+         * caller did not, so {@code PetriAgent} can signal them.
          */
         public PetriRunner start() {
             if (orchestratorExecutor == null) {
@@ -942,8 +1092,8 @@ public final class PetriRunner implements AutoCloseable {
                     : withTurnPermit(initialMarking);
             if (restore == null) requireInstancePermitsSeeded(seed);
             var envPlaces = new LinkedHashMap<>(this.envPlaces);
-            if (net.places().contains(AdkColours.TURN_ABORT)) {
-                envPlaces.putIfAbsent(AdkColours.TURN_ABORT, EnvironmentPlace.of(AdkColours.TURN_ABORT));
+            for (var place : net.places()) {
+                if (TurnEnds.isTurnEnd(place)) envPlaces.putIfAbsent(place, EnvironmentPlace.of(place));
             }
             var bridge = new EventStoreToFlowableBridge(AdkColours.EVENT_OUT, primaryEventStore);
 
@@ -952,24 +1102,27 @@ public final class PetriRunner implements AutoCloseable {
             // otherwise create and own a pool it never uses. When absent, fall
             // back to the orchestrator pool so the factory contract, which
             // does not accept null, stays satisfied.
+            var running = withEgressDrain(net);
+            var self = new AtomicReference<PetriNetExecutor>();
             var executor = executorFactory.build(new ExecutorSpec(
-                    net,
+                    running,
                     seed,
                     Optional.ofNullable(restore),
                     envPlaces.values(),
                     bridge,
                     actionExecutor != null ? actionExecutor : orchestratorExecutor,
-                    contextProvider,
+                    withRun(contextProvider, self),
                     Optional.ofNullable(executionScope),
                     Optional.ofNullable(environment),
                     Optional.ofNullable(deadlineTolerance)));
 
+            self.set(executor);
             if (deferredExecutorRef != null) {
                 deferredExecutorRef.set(executor);
             }
 
             var task = orchestratorExecutor.submit((Runnable) executor::run);
-            return new PetriRunner(net, executor, Map.copyOf(envPlaces), bridge, task,
+            return new PetriRunner(running, net, executor, Map.copyOf(envPlaces), bridge, task,
                     Set.copyOf(checkpointExcludes));
         }
     }

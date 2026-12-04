@@ -4,7 +4,7 @@
   `llmRequest: LlmRequest`, `llmResponse: LlmResponse`, `toolCalls: ToolCalls`,
   `toolResults: ToolResults`, `legacySessionWrite: LegacySessionWrite`,
   `transfer: TransferTarget`, and the unit places `endInvocation`,
-  `turnPermit`, `turnAbort`. Names are identical across ports.
+  `turnPermit`, `turnAbort`, `turnFailed`. Names are identical across ports.
 - **COL-002** `ToolCalls` carries the calls and the model turn they came from
   (verbatim, so thought signatures survive a re-ask), or none.
 - **COL-003** `ToolResults` carries the responses and, required, the model

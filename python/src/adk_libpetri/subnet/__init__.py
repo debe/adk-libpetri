@@ -12,9 +12,12 @@ from . import (
     tool_dispatch,
     transfer_router,
 )
+from ._common import Flight, InFlight
 from .actions import bind, bind_composed, merge
 
 __all__ = [
+    "Flight",
+    "InFlight",
     "actions",
     "bind",
     "bind_composed",

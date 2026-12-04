@@ -17,6 +17,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.cli.utils._nested_agent_loader import NestedAgentLoader
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.workflow import BaseNode, FunctionNode, Node
+from google.adk.workflow._parallel_worker import _ParallelWorker
 
 # (module, name): private modules or names imported by src/adk_libpetri.
 IMPORTED = [
@@ -93,6 +94,8 @@ INSTANCE_ATTRIBUTES = [
     (FunctionNode, "_unwrapped_func"),
     (FunctionTool, "_require_confirmation"),  # compiler.py: interrupts
     (Node, "_inner_node"),  # compiler.py: a parallel-worker Node's item retries
+    (_ParallelWorker, "_node"),  # compiler.py: a parallel worker's item node
+    (Context, "_invocation_context"),  # compiler.py: a child run's branch
     (NestedAgentLoader, "_is_single_agent"),  # web/loader.py: list_agents
 ]
 
@@ -105,3 +108,21 @@ def test_private_instance_attribute_is_still_set(cls: type, name: str) -> None:
     assert name in private or f"self.{name}" in inspect.getsource(cls), (
         f"{cls.__name__} no longer sets {name}"
     )
+
+
+def test_the_loader_frames_net_node_reads_are_still_there() -> None:
+    """``net/node.py``'s ``_loader_paths`` reads the YAML file a node is built
+    from off ADK's loader frames: ``from_config``'s local ``abs_path``, and
+    ``self.abs_path`` in the mapper's ``_build``, ``_resolve_node_like`` and
+    ``map``. Renamed, a blueprint's relative refs resolve against the wrong
+    directory."""
+    loader = importlib.import_module("google.adk.agents.config_agent_utils")
+    assert "abs_path" in loader.from_config.__code__.co_varnames
+    mappers = [
+        cls
+        for _, cls in inspect.getmembers(loader, inspect.isclass)
+        if cls.__module__ == loader.__name__
+        and "self.abs_path" in inspect.getsource(cls)
+        and all(hasattr(cls, m) for m in ("_build", "_resolve_node_like", "map"))
+    ]
+    assert mappers, "no loader class with abs_path and _build/_resolve_node_like/map"

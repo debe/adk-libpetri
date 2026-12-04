@@ -56,11 +56,19 @@ config; ADK's loader builds it and the node serves it under the stock
   from an ADK `LlmAgent` named in `from:`). Bound ports fuse with parent
   places of the same type; every other child place and transition is
   prefixed `inst/`, so a blueprint mounts twice; seeds, env places and
-  actions carry over under the prefix. A child's `turnAbort` fuses with the
-  parent's unless bound elsewhere. A mounted `llm_agent` is
-  fingerprint-equal to `llm_agent.DEF` under its prefix. Session runners are
-  keyed by node name and net digest; a node's own registry closes its
-  runners when the node is collected.
+  actions carry over under the prefix. Each mount keeps its own
+  `inst/turnAbort` (a bind to `turnAbort` means the same; bound to another
+  place, it is that place), and the runner signals every abort place on an
+  abort or failure. In a net that puts down `turnAbort` itself (its own
+  transition, or a mounted child's out-port bound to it) or declares a port
+  on it, a mount's `turnAbort` left unbound or bound to it, port or not, is
+  the net's `turnAbort`, and so is every abort place nested in a mount
+  (1.0's wiring). Binding a `turnFailed` port is a load error: the runner
+  signals `inst/turnFailed` for the instance's own failures. A mounted
+  `llm_agent` is fingerprint-equal to `llm_agent.DEF` under its prefix.
+  Session runners are keyed by node name and net digest; a node's own
+  registry closes a session idle for 15 minutes once its net rests as it
+  started, and its runners when the node is collected.
 - **NET-010** An unknown port, an unbound in-port, a type conflict across a
   binding and a ref cycle are load errors; a cycle error names its chain.
 - **NET-011** `prove:` runs one `verify()` per claim (`deadlock_free`,
@@ -76,11 +84,16 @@ config; ADK's loader builds it and the node serves it under the stock
   and the turn's node runs): the first turn for a safety claim, the first two
   for `deadlock_free` and `joined_or_dead_lettered`, and each verdict's scope
   says so ("the first turn only"). Every `env:` place, and for a safety claim
-  `turnAbort`, arrives; the claims about the net at rest leave `turnAbort` out.
-  Load errors keep a proof from holding vacuously: an explicit `environment`
-  that leaves out an `env:` place, an `arrivals` maximum of 0, an
-  `initial_marking` that closes an `env:` place with 0 tokens, and
-  `assume_atomic_firing` on a net with nodes without `assume_atomic_nodes`.
+  every `turnAbort` and `turnFailed` (the net's own and each mount's
+  `inst/turnAbort` and `inst/turnFailed`), arrives; the claims about the net
+  at rest leave them out.
+  Load errors refuse the setups that would make a claim hold by
+  construction (an explicit `environment` that leaves out an `env:` place,
+  an `arrivals` or `bounded` maximum of 0, an `initial_marking` that closes
+  an `env:` place with 0 tokens) and one that would not hold at run time
+  (`assume_atomic_firing` on a net with nodes without `assume_atomic_nodes`).
+  A net whose turn can never start is not refused: its safety claims hold,
+  and `deadlock_free` catches it.
   A `node:` that takes a name and relays it (NU-051) is checked at run time
   when the net's names are declared:
   an output that does not hold the name its input held, in the same field,

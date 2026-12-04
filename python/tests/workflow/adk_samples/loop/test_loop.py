@@ -271,7 +271,10 @@ def test_proofs(budget: int | None) -> None:
     assert by_kind["route coverage"] == {
         "route coverage: unreachable(['wf/route_headline/unmatched'])": "violated"
     }
-    assert by_kind["deadlock"] == {"deadlock_free": "proven"}
+    assert by_kind["deadlock"] == {
+        "deadlock_free": "proven",
+        "recovers from an abort: deadlock_free": "proven",
+    }
     # No terminal node, so no terminal-output claim.
     assert set(by_kind["safety"]) == {
         "one turn at a time: place_bound(turnActive, 1)",

@@ -2,6 +2,10 @@
   "name": "LlmAgent",
   "places": [
     {
+      "name": "LlmAgent_aborted",
+      "type": "Void"
+    },
+    {
       "name": "LlmAgent_answer",
       "type": "Event"
     },
@@ -15,6 +19,10 @@
     },
     {
       "name": "LlmAgent_reaskBudget",
+      "type": "Void"
+    },
+    {
+      "name": "LlmAgent_stepBusy",
       "type": "Void"
     },
     {
@@ -66,6 +74,10 @@
       "type": "Void"
     },
     {
+      "name": "turnFailed",
+      "type": "Void"
+    },
+    {
       "name": "turnPermit",
       "type": "Void"
     },
@@ -92,6 +104,11 @@
     },
     {
       "direction": "in",
+      "name": "turnFailed",
+      "place": "turnFailed"
+    },
+    {
+      "direction": "in",
       "name": "userIn",
       "place": "userIn"
     }
@@ -113,23 +130,10 @@
       ],
       "match": null,
       "name": "LlmAgent_AbortTurn",
-      "output": "turnPermit",
+      "output": "LlmAgent_aborted",
       "priority": 30,
       "reads": [],
-      "resets": [
-        "LlmAgent_answer",
-        "LlmAgent_conversation",
-        "LlmAgent_handoff",
-        "LlmAgent_reaskBudget",
-        "LlmAgent_turnInput",
-        "LlmStep_llmError",
-        "LlmStep_rawResponse",
-        "LlmStep_readyToCall",
-        "llmRequest",
-        "llmResponse",
-        "toolCalls",
-        "toolResults"
-      ],
+      "resets": [],
       "timing": null
     },
     {
@@ -180,12 +184,295 @@
         {
           "count": 1,
           "kind": "one",
+          "place": "turnAbort"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropAbortWhileAborting",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "turnFailed"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropFailed",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "turnPermit"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_answer"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_LlmAgent_answer",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_handoff"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_LlmAgent_handoff",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_turnInput"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_LlmAgent_turnInput",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmStep_llmError"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_LlmStep_llmError",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmStep_rawResponse"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_LlmStep_rawResponse",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmStep_readyToCall"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_LlmStep_readyToCall",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "llmRequest"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_llmRequest",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "llmResponse"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_llmResponse",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "toolCalls"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_toolCalls",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "toolResults"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_DropLate_toolResults",
+      "output": null,
+      "priority": 30,
+      "reads": [
+        "LlmAgent_aborted"
+      ],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
           "place": "LlmAgent_answer"
         },
         {
           "count": 1,
           "kind": "one",
           "place": "LlmAgent_conversation"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_stepBusy"
         },
         {
           "count": 1,
@@ -224,6 +511,11 @@
         {
           "count": 1,
           "kind": "one",
+          "place": "LlmAgent_stepBusy"
+        },
+        {
+          "count": 1,
+          "kind": "one",
           "place": "LlmAgent_turnActive"
         }
       ],
@@ -239,6 +531,78 @@
       "reads": [],
       "resets": [
         "LlmAgent_reaskBudget"
+      ],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_aborted"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "turnFailed"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_FailAborted",
+      "output": "turnPermit",
+      "priority": 30,
+      "reads": [],
+      "resets": [
+        "LlmAgent_answer",
+        "LlmAgent_conversation",
+        "LlmAgent_handoff",
+        "LlmAgent_reaskBudget",
+        "LlmAgent_stepBusy",
+        "LlmAgent_turnInput",
+        "LlmStep_llmError",
+        "LlmStep_rawResponse",
+        "LlmStep_readyToCall",
+        "llmRequest",
+        "llmResponse",
+        "toolCalls",
+        "toolResults"
+      ],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_turnActive"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "turnFailed"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_FailTurn",
+      "output": "turnPermit",
+      "priority": 30,
+      "reads": [],
+      "resets": [
+        "LlmAgent_answer",
+        "LlmAgent_conversation",
+        "LlmAgent_handoff",
+        "LlmAgent_reaskBudget",
+        "LlmAgent_stepBusy",
+        "LlmAgent_turnInput",
+        "LlmStep_llmError",
+        "LlmStep_rawResponse",
+        "LlmStep_readyToCall",
+        "llmRequest",
+        "llmResponse",
+        "toolCalls",
+        "toolResults"
       ],
       "timing": null
     },
@@ -294,6 +658,28 @@
       "timing": null
     },
     {
+      "inhibitors": [
+        "LlmAgent_stepBusy"
+      ],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "LlmAgent_aborted"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_ReleaseAborted",
+      "output": "turnPermit",
+      "priority": 30,
+      "reads": [],
+      "resets": [
+        "LlmAgent_conversation",
+        "LlmAgent_reaskBudget"
+      ],
+      "timing": null
+    },
+    {
       "inhibitors": [],
       "inputs": [
         {
@@ -312,10 +698,35 @@
       "output": {
         "and": [
           "LlmAgent_turnActive",
-          "LlmAgent_turnInput"
+          "LlmAgent_turnInput",
+          "LlmAgent_stepBusy"
         ]
       },
       "priority": 0,
+      "reads": [],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [
+        "LlmAgent_turnActive"
+      ],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "turnAbort"
+        },
+        {
+          "count": 1,
+          "kind": "one",
+          "place": "userIn"
+        }
+      ],
+      "match": null,
+      "name": "LlmAgent_WithdrawQueued",
+      "output": null,
+      "priority": 31,
       "reads": [],
       "resets": [],
       "timing": null

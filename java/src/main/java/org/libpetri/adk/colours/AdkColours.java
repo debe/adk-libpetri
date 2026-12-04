@@ -118,19 +118,55 @@ public final class AdkColours {
             Place.of("turnPermit", Void.class);
 
     /**
-     * Abandon the turn in flight. A transition that fails consumes its input
-     * tokens and produces nothing (libpetri EXEC-031), so a failure in the
-     * middle of a turn would otherwise keep that turn's permit forever and
-     * every later {@link #USER_IN} would queue behind it.
+     * Abandon the turn in flight: its caller is gone (the invocation's
+     * {@code Flowable} was disposed: a client gone, a timeout) and nobody
+     * waits for its answer.
      *
-     * <p>{@code PetriAgent} signals this place on every transition failure of
-     * a runner it created, when the runner declares it; {@code PetriRunner}
-     * declares it on its own for a net that has the place. A net that holds a
-     * turn clears it and returns the permit, and drops the signal when no
-     * turn is in flight.
+     * <p>Work of the turn may still be running, so a net must not hand the
+     * next turn anything that work deposits later (the stock
+     * {@code LlmAgentSubnet} drops it). {@code PetriAgent} signals this place
+     * when a turn it injected ends unanswered, and {@code PetriRunner}
+     * declares it on its own for a net that has the place. On a net without
+     * {@link #TURN_FAILED} it also stands in for a failure: a transition that
+     * fails consumes its input tokens and produces nothing (libpetri
+     * EXEC-031), so a failure in the middle of a turn would otherwise keep
+     * that turn's permit forever and every later {@link #USER_IN} would queue
+     * behind it. {@code PetriAgent} signals it on every failure, ahead of
+     * {@link #TURN_FAILED}.
+     *
+     * <p>An agent composed through {@code DEF.instantiate(prefix)} leaves its
+     * {@code turnAbort} port unbound and hears the abort on its own
+     * {@code prefix/turnAbort}, which {@code PetriRunner} declares and
+     * {@code PetriAgent} signals along with this one: two agents on one
+     * shared place would race for each abort.
      */
     public static final Place<Void> TURN_ABORT =
             Place.of("turnAbort", Void.class);
+
+    /**
+     * The turn in flight failed: a transition of it threw, and its tokens are
+     * gone.
+     *
+     * <p>Unlike {@link #TURN_ABORT} nothing of the turn is still running, so a
+     * net that tracks its in-flight work (the stock {@code LlmAgentSubnet})
+     * can end the turn at once. {@code PetriAgent} signals it on every
+     * transition failure of a runner it created, when the runner declares it,
+     * right after {@code TURN_ABORT}; {@code PetriRunner} declares it on its
+     * own for a net that has the place.
+     *
+     * <p>It asserts that the turn's work is gone, so it must only reach an
+     * agent whose own transition failed. An agent composed through
+     * {@code DEF.instantiate(prefix)} leaves its {@code turnFailed} port
+     * unbound: {@code PetriRunner} declares the instance's own
+     * {@code prefix/turnFailed}, and {@code PetriAgent} signals a failure on
+     * the failure place with the longest prefix of the failed transition's
+     * name, so an instance hears only its own failures and this net-wide
+     * place the rest. Bound to this one, a failure elsewhere would end the
+     * instance's turn while its LLM call is still in flight. The abort the
+     * same failure signals ends that turn safely.
+     */
+    public static final Place<Void> TURN_FAILED =
+            Place.of("turnFailed", Void.class);
 
     private AdkColours() {
         // colour catalog — no instances

@@ -105,7 +105,7 @@ Section names are the root README's headings.
 | `hero-race`, `hero-race-naive` | Python, `python/tests/readme_diagrams/hero/race.yaml` and `race_naive.yaml`, whole nets, inhibitor and read arcs left out of the ranking | inside `hero` (the fix, and the obvious guard) |
 | `workflow-router` | Python, `compile_workflow(samples.router())`, view: `Wf_Start`, `Wf_classify_Run`, `Wf_handle_bug_Run`, `Wf_handle_other_Run`, `Wf_EndTurnOutput` | Quick start (Python) › Compile a Workflow (collapsed) |
 | `workflow-back-edge-budget` | Python, `compile_workflow(samples.looping(), back_edge_budget={('counter', 'counter'): 3})`, view: `Wf_Start`, `Wf_counter_Run`, `Wf_Edge_counter_counter`, `Wf_Edge_counter_counter_Exhausted`, `Wf_finish_Run` | Quick start (Python) › Compile a Workflow |
-| `llm-agent-turn-shell` | Java view of `LlmAgentSubnet.DEF`: StartTurn, BuildPrompt, EmitAnswer, EmitTransfer, AbortTurn, DropAbort | G1 One turn at a time, and no stranded turn |
+| `llm-agent-turn-shell` | Java view of `LlmAgentSubnet.DEF`: StartTurn, BuildPrompt, EmitAnswer, EmitTransfer, AbortTurn, ReleaseAborted, DropAbort, FailTurn | G1 One turn at a time, and no stranded turn |
 | `reask-budget` | Java view of `LlmAgentSubnet.DEF`: BuildPrompt, ReAsk, ReAskExhaustedFallback, EmitAnswer | G2 Bounded autonomous loops (reask budget) |
 | `transfer-router` | Java, `TransferRouterSubnet.def` with `billing` and `tech_support` | G3 Typed fallbacks: no dead letters |
 | `speculative-race` | Java, `PatternA_SpeculativeRaceDemoTest.buildNet()` | G4 At most one commit per turn: race, optimistic commit, quorum |

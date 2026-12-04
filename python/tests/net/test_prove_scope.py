@@ -250,6 +250,12 @@ def test_a_mounted_llm_agents_resting_places_are_default_sinks() -> None:
     assert claim_options(bp2, bp2.proof.claims[0])["sink_places"][:3] == list(bp.rest)
 
 
+def test_a_mounted_llm_agents_own_abort_arrives_in_its_safety_claims() -> None:
+    # The runner signals each mount's own turnAbort, so the proofs let it arrive.
+    bp = load(BLUEPRINTS / "bp_llm" / "root.yaml").blueprint
+    assert "assistant/turnAbort" in claim_options(bp, bp.proof.claims[0])["environment_places"]
+
+
 @requires_z3
 def test_a_mounted_llm_agent_is_deadlock_free_for_a_turn_with_the_default_sinks() -> None:
     from adk_libpetri.net import verify_blueprint
@@ -336,3 +342,72 @@ def test_the_petri_net_docstring_example_parses_and_proves() -> None:
     body = {k: data[k] for k in ("places", "transitions", "prove")}
     proofs = verify_blueprint(parse_blueprint(data["name"], body, nodes=nodes))
     assert [p.result.verdict for p in proofs] == ["proven", "proven"]
+
+
+@requires_z3
+def test_a_safety_claim_with_aborts_says_no_turn_follows_an_aborted_one(tmp_path: Path) -> None:
+    """An aborted turn has no answer for turn:next to take, so the model puts
+    no input after it: the scope says so."""
+    (tmp_path / "abortable.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: abortable
+places:
+  permit: {seed: 1}
+  busy: {type: Event}
+transitions:
+  A_Start: {in: [userIn, permit], out: busy, action: emit}
+  A_Answer: {in: [busy], out: {and: [eventOut, permit]}, action: emit}
+  A_Abort: {in: [turnAbort, busy], out: permit, priority: 30}
+prove:
+  claims: [{place_bound: {place: permit, bound: 1}}]
+"""
+    )
+    [proof] = load(tmp_path / "abortable.yaml").verify(2)
+    assert proof.proven
+    assert "the first 2 turns only" in proof.scope
+    assert "(no turn after an aborted one)" in proof.scope
+
+
+def test_a_turn_failed_place_the_runner_signals_arrives_in_the_proof(tmp_path: Path) -> None:
+    """The runner signals turnFailed on a failure, as it signals turnAbort: a
+    claim that a transition taking it never fires is not proven."""
+    (tmp_path / "failing.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: failing
+places:
+  failed: {}
+  turnFailed: {}
+transitions:
+  F_Answer: {in: [userIn], out: eventOut, action: emit}
+  F_Failed: {in: [turnFailed], out: failed}
+prove:
+  claims: [{unreachable: [failed]}]
+"""
+    )
+    [proof] = load(tmp_path / "failing.yaml").verify()
+    assert not proof.proven
+    assert "turnFailed" in proof.scope
+
+
+def test_a_release_scope_does_not_say_no_turn_follows_an_aborted_one(tmp_path: Path) -> None:
+    """With a release, turn:next takes the release, which an aborted turn may
+    have put down: a turn after it is modelled, and the scope says nothing else."""
+    (tmp_path / "released.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: released
+turn: {release: rel}
+places:
+  work: {type: Event}
+  rel: {}
+transitions:
+  R_Start: {in: [userIn], out: {and: [work, rel]}, action: emit}
+  R_Answer: {in: [work], out: eventOut, action: emit}
+  R_Abort: {in: [turnAbort, work]}
+  R_DropAbort: {in: [turnAbort], inhibit: [work]}
+prove:
+  claims: [{place_bound: {place: work, bound: 1}}]
+"""
+    )
+    [proof] = load(tmp_path / "released.yaml").verify(2)
+    assert "the first 2 turns only" in proof.scope
+    assert "no turn after an aborted one" not in proof.scope

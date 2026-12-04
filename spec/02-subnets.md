@@ -16,8 +16,16 @@ Each stock subnet's structure is fixed by `fixtures/nets/<name>.json`.
   each `append_event` is bounded by an action timeout (default 5 s), and
   appends are serialised.
 - **SUB-006** `LlmAgent`: one turn at a time under `turnPermit`; every turn
-  ends through EmitAnswer, EmitTransfer or AbortTurn, each returning the
-  permit; DropAbort (priority 30) drops an abort with no turn in flight.
+  ends through EmitAnswer, EmitTransfer, ReleaseAborted, FailTurn or
+  FailAborted, each returning the permit. AbortTurn (priority 30) marks
+  `LlmAgent_aborted`, and the permit stays with the aborted turn until its
+  in-flight result lands and DropLate_<q> drops it; then ReleaseAborted
+  returns it. FailTurn and FailAborted take `turnFailed` and return the
+  permit at once. An abort that finds an input queued and no turn in flight
+  is that input's own: WithdrawQueued (priority 31, inhibited by
+  `LlmAgent_turnActive`) drops both. DropAbort drops an abort that finds
+  neither, DropAbortWhileAborting one that arrives while a turn is aborting,
+  DropFailed a failure signal with no turn to end.
 - **SUB-007** `LlmAgent` reask budget: BuildPrompt seeds N; ReAsk (priority
   10) consumes one; the inhibitor-guarded fallback (priority -10) answers when
   none is left; the turn's end resets the budget.
@@ -25,5 +33,9 @@ Each stock subnet's structure is fixed by `fixtures/nets/<name>.json`.
   invocation, the model's call turn verbatim before its response turn.
 - **SUB-009** `LlmStreamingStep`: each chunk is injected as it arrives, then
   one merged terminal response; EmitChunk (priority 20) emits partials in
-  arrival order.
-- **SUB-010** `StreamingLlmAgent`: the `LlmAgent` shell over `LlmStreamingStep`.
+  arrival order. A partial whose event cannot be built goes to
+  `LlmStreamingStep_unsentPartial`, which DropUnsent drops, and the stream
+  goes on.
+- **SUB-010** `StreamingLlmAgent`: the `LlmAgent` shell over
+  `LlmStreamingStep`. EmitChunk reads `LlmAgent_turnActive`, so a chunk
+  queued in the abort's firing pass does not stream; DropLateChunk takes it.

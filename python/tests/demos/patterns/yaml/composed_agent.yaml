@@ -24,7 +24,7 @@ subnets:
   assistant:
     stock: llm_agent
     from: summarizer
-    bind: {userIn: question, eventOut: eventOut, transfer: transfer, turnAbort: turnAbort}
+    bind: {userIn: question, eventOut: eventOut, transfer: transfer}
 transitions:
   # The user's message goes to both races.
   Composed_Fork: {in: [userIn], out: {and: [q1, q2]}}

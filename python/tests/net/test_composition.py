@@ -283,3 +283,186 @@ def test_a_subnet_instance_may_not_share_a_places_name() -> None:
         mount({"q": "question", "r": "answer"}, answer={"type": "str"}, c={})
     assert info.value.path == "subnets.c"
     assert "has the name of a place" in str(info.value)
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "unbound"])
+@pytest.mark.parametrize("own_abort", [True, False], ids=["net-aborts", "runner-aborts"])
+def test_a_net_that_puts_down_turn_abort_reaches_its_mounts_through_it(
+    bound: bool, own_abort: bool
+) -> None:
+    """1.0 wiring: a blueprint whose own transition outputs ``turnAbort`` aborts
+    its mounted agent through that place. Otherwise each mount keeps its own
+    ``inst/turnAbort``, which the runner signals."""
+    from google.adk.agents.llm_agent import LlmAgent
+
+    nodes = {"helper": LlmAgent(name="helper", model=ScriptedLlm.of(text("x")), instruction="x")}
+    bind = {"userIn": "userIn", "eventOut": "eventOut"}
+    if bound:
+        bind["turnAbort"] = "turnAbort"
+    data: dict[str, Any] = {
+        "places": {"stop": {}},
+        "env": ["stop"],
+        "transitions": {"Stop": {"in": ["stop"], "out": "turnAbort" if own_abort else "stopped"}},
+        "subnets": {"assistant": {"stock": "llm_agent", "from": "helper", "bind": bind}},
+    }
+    if not own_abort:
+        data["places"]["stopped"] = {}
+    spec = parse_blueprint("stop_net", data, nodes=nodes).spec
+    abort = spec.transition("assistant/LlmAgent_AbortTurn")
+    heard = {i.place.name for i in abort.inputs} - {"assistant/LlmAgent_turnActive"}
+    assert heard == ({"turnAbort"} if own_abort else {"assistant/turnAbort"})
+
+
+_STOPPER = """agent_class: adk_libpetri.net.PetriNet
+name: stopper
+places: {{go: {{}}, {own}: {{}}}}
+ports:
+  go: {{place: go, direction: in}}
+  stop: {{place: {own}, direction: out}}
+transitions:
+  Stop_Fire: {{in: [go], out: {own}}}
+"""
+_WORKER = """agent_class: adk_libpetri.net.PetriNet
+name: worker
+places: {job: {}, busy: {}}
+ports:
+  job: {place: job, direction: in}
+transitions:
+  W_Start: {in: [job], out: busy}
+  W_Abort: {in: [turnAbort, busy]}
+"""
+_HELPER = """agent_class: LlmAgent
+name: helper
+model: gemini-2.5-flash
+instruction: x
+"""
+
+
+@pytest.mark.parametrize("own", ["stopP", "turnAbort"], ids=["own-place", "turn-abort-place"])
+def test_a_child_that_feeds_turn_abort_reaches_the_agent_beside_it(tmp_path: Any, own: str) -> None:
+    """1.0 wiring: a mounted child whose out-port is bound to ``turnAbort``
+    aborts the agent mounted beside it."""
+    (tmp_path / "helper.yaml").write_text(_HELPER)
+    (tmp_path / "stopper.yaml").write_text(_STOPPER.format(own=own))
+    (tmp_path / "root.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: root_net
+nodes: [[helper.yaml], [stopper.yaml]]
+env: [cancel]
+places: {cancel: {}}
+subnets:
+  assistant: {stock: llm_agent, from: helper, bind: {userIn: userIn, eventOut: eventOut}}
+  stopper: {net: stopper, bind: {go: cancel, stop: turnAbort}}
+"""
+    )
+    spec = from_config(str(tmp_path / "root.yaml")).blueprint.spec  # pyright: ignore
+    [fire] = [t for t in spec.transitions if t.name == "stopper/Stop_Fire"]
+    assert fire.output is not None and "Place('turnAbort'" in repr(fire.output)
+    abort = spec.transition("assistant/LlmAgent_AbortTurn")
+    assert "turnAbort" in {i.place.name for i in abort.inputs}
+
+
+def test_a_child_that_takes_turn_abort_without_a_port_hears_the_nets_abort(tmp_path: Any) -> None:
+    """1.0 wiring: with a net that puts down its own ``turnAbort``, a mounted
+    child that consumes ``turnAbort`` but declares no port for it hears it."""
+    (tmp_path / "worker.yaml").write_text(_WORKER)
+    (tmp_path / "root.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: root_net
+nodes: [[worker.yaml]]
+env: [cancel]
+places: {cancel: {}, j: {}}
+transitions:
+  R_Go: {in: [userIn], out: {and: [j, eventOut]}, action: emit}
+  R_Cancel: {in: [cancel], out: turnAbort}
+subnets:
+  w: {net: worker, bind: {job: j}}
+"""
+    )
+    spec = from_config(str(tmp_path / "root.yaml")).blueprint.spec  # pyright: ignore
+    w_abort = spec.transition("w/W_Abort")
+    assert "turnAbort" in {i.place.name for i in w_abort.inputs}
+
+
+_LISTENER = """agent_class: adk_libpetri.net.PetriNet
+name: listener
+places: {heard: {}}
+ports:
+  stop: {place: heard, direction: in}
+transitions:
+  L_Hear: {in: [heard]}
+"""
+
+
+def test_a_child_that_only_hears_turn_abort_leaves_the_agent_its_own(tmp_path: Any) -> None:
+    """An in-port bound to ``turnAbort`` does not put the abort down: the agent
+    mounted beside it keeps its own ``inst/turnAbort``."""
+    (tmp_path / "helper.yaml").write_text(_HELPER)
+    (tmp_path / "listener.yaml").write_text(_LISTENER)
+    (tmp_path / "root.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: root_net
+nodes: [[helper.yaml], [listener.yaml]]
+subnets:
+  assistant: {stock: llm_agent, from: helper, bind: {userIn: userIn, eventOut: eventOut}}
+  listener: {net: listener, bind: {stop: turnAbort}}
+"""
+    )
+    spec = from_config(str(tmp_path / "root.yaml")).blueprint.spec  # pyright: ignore
+    abort = spec.transition("assistant/LlmAgent_AbortTurn")
+    assert "assistant/turnAbort" in {i.place.name for i in abort.inputs}
+
+
+_MID = """agent_class: adk_libpetri.net.PetriNet
+name: mid
+nodes: [[helper.yaml]]
+subnets:
+  assistant: {stock: llm_agent, from: helper, bind: {userIn: userIn, eventOut: eventOut}}
+"""
+
+
+def test_a_nets_own_abort_reaches_an_agent_nested_in_a_mounted_child(tmp_path: Any) -> None:
+    """1.0 wiring, two levels deep: the net puts down its own ``turnAbort``,
+    and the agent its mounted child mounts hears it."""
+    (tmp_path / "helper.yaml").write_text(_HELPER)
+    (tmp_path / "mid.yaml").write_text(_MID)
+    (tmp_path / "root.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: root_net
+nodes: [[mid.yaml]]
+env: [cancel]
+places: {cancel: {}}
+transitions:
+  R_Cancel: {in: [cancel], out: turnAbort}
+subnets:
+  mid: {net: mid, bind: {userIn: userIn, eventOut: eventOut}}
+"""
+    )
+    spec = from_config(str(tmp_path / "root.yaml")).blueprint.spec  # pyright: ignore
+    abort = spec.transition("mid/assistant/LlmAgent_AbortTurn")
+    assert "turnAbort" in {i.place.name for i in abort.inputs}
+
+
+def test_a_child_with_a_turn_abort_port_binds_its_agent_to_it(tmp_path: Any) -> None:
+    """1.0 wiring: a blueprint that hands its ``turnAbort`` to a parent through
+    a port, and binds its agent's ``turnAbort`` to it, loads, and the agent
+    hears that place."""
+    (tmp_path / "helper.yaml").write_text(_HELPER)
+    (tmp_path / "mid_port.yaml").write_text(
+        """agent_class: adk_libpetri.net.PetriNet
+name: mid_port
+nodes: [[helper.yaml]]
+ports:
+  userIn: {place: userIn, direction: in}
+  eventOut: {place: eventOut, direction: out}
+  turnAbort: {place: turnAbort, direction: in}
+subnets:
+  assistant:
+    stock: llm_agent
+    from: helper
+    bind: {userIn: userIn, eventOut: eventOut, turnAbort: turnAbort}
+"""
+    )
+    spec = from_config(str(tmp_path / "mid_port.yaml")).blueprint.spec  # pyright: ignore
+    abort = spec.transition("assistant/LlmAgent_AbortTurn")
+    assert "turnAbort" in {i.place.name for i in abort.inputs}

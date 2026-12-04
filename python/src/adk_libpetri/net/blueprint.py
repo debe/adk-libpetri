@@ -32,6 +32,7 @@ import asyncio
 import concurrent.futures as cf
 import difflib
 import inspect
+import logging
 import os
 import re
 import threading
@@ -65,7 +66,7 @@ from google.adk.models.llm_response import LlmResponse
 from google.genai import types
 
 from .. import colours as C
-from .._aio import HotStream, on_future, on_loop
+from .._aio import HotStream, on_future
 from .._spec import (
     VOID,
     Action,
@@ -97,6 +98,7 @@ from .._spec import (
 from .._spec import (
     all_tokens as _all_tokens,
 )
+from ..runner.turn import is_abort_place
 from ..workflow.compiler import TurnResult, TurnScope
 
 T = TypeVar("T")
@@ -160,6 +162,11 @@ class NodeError:
 
 TurnPhase = Literal["closed", "waiting", "draining"]
 
+
+_ABORT_DRAIN_S = 5.0
+"""How long an aborted turn waits for its cancelled node runs to end."""
+
+_log = logging.getLogger(__name__)
 
 _START_GRACE_S = 1.0
 """How long a draining turn waits for a node transition the marking enables to
@@ -249,6 +256,9 @@ class NetScope(TurnScope):
     """Per node transition, the turn each firing the tap saw start counts against,
     in start order (None: no turn was open)."""
     _started: int = field(default=0, repr=False)
+    _cancelled: dict[str, int] = field(default_factory=dict, repr=False)
+    """Per transition, failures of node runs cancelled by their turn's abort
+    that the runner's failure pump has not heard yet."""
 
     # -- admission (on the invocation's loop) ----------------------------------
 
@@ -492,10 +502,20 @@ class NetScope(TurnScope):
             except TimeoutError:
                 return
 
-    async def end(self, turn: OpenTurn, *, admit: bool) -> None:
-        """Close ``turn`` once its node runs finish; ``admit`` lets the next turn start."""
-        async for _ in self.drain(turn):
-            pass
+    async def end(self, turn: OpenTurn, *, admit: bool, aborted: bool = False) -> None:
+        """Close ``turn`` once its node runs finish; ``admit`` lets the next turn start.
+
+        An ``aborted`` turn (failed, aborted or cancelled before its answer)
+        cancels its node runs first: they run inside its invocation, which ADK
+        has stopped serving, so they could wait on it forever. A run that does
+        not end within :data:`_ABORT_DRAIN_S` of the cancel is left behind,
+        with a warning, rather than holding the session.
+        """
+        if not aborted:
+            async for _ in self.drain(turn):
+                pass
+        else:
+            await self.abort_turn(turn)
         with self._lock:
             turn.phase = "closed"
             # The invocation is over: do not keep it (or its agent tree) alive.
@@ -503,6 +523,54 @@ class NetScope(TurnScope):
             turn.forced = turn.forced or admit
             self._retire()
         self._wake_admission()
+
+    def cancelled_run_fails(self, transition: str) -> None:
+        """A node run of an aborted turn fails ``transition`` (any thread): the
+        abort that cancelled it is that turn's end, so the failure ends none."""
+        with self._lock:
+            self._cancelled[transition] = self._cancelled.get(transition, 0) + 1
+
+    def failure_heard(self, transition: str) -> bool:
+        """The runner's failure hook (``runner.turn.FAILURE_HOOK``), before the
+        failure's turn ends are signalled: ``False`` for a cancelled run's
+        failure. Otherwise every open turn is marked aborted first, so a node
+        run of it that ends after the aborts go out puts down no output (it
+        would start a mounted agent's turn that nobody aborts)."""
+        with self._lock:
+            n = self._cancelled.get(transition, 0)
+            if n:
+                if n == 1:
+                    del self._cancelled[transition]
+                else:
+                    self._cancelled[transition] = n - 1
+                return False
+            # Turns whose input went in (under the runner's _ORDER, as this
+            # hook): one opened but not yet injected settles the failure first.
+            turns = [t for t in self._turns if t.phase != "closed" and t.injected]
+        for t in turns:
+            t.abort()
+        return True
+
+    async def abort_turn(self, turn: OpenTurn) -> None:
+        """Cancel ``turn``'s node runs and wait, bounded, until each has ended and
+        its deposit (an error branch, or none) is in the marking. Done before the
+        turn's aborts go out, so nothing of the turn lands after them."""
+        turn.abort()
+
+        async def drained() -> None:
+            async for _ in self.drain(turn):
+                pass
+
+        try:
+            await asyncio.wait_for(drained(), _ABORT_DRAIN_S)
+        except TimeoutError:
+            _log.warning(
+                "turn %d: %d node run(s) did not end within %.0f s of the turn's "
+                "abort; the session goes on without them",
+                turn.number,
+                turn.running,
+                _ABORT_DRAIN_S,
+            )
 
     def _retire(self) -> None:
         """Forget closed turns that admit (lock held): no answer, release or run is theirs."""
@@ -968,10 +1036,20 @@ def _parse(
     mounted_specs: list[NetSpec] = []
     env: list[str] = []
     raw_subnets = _keys("subnets", data.get("subnets"), _AnyKeys(), "subnets")
+    # A net that puts down its own turnAbort (a transition of its own, or a
+    # mount's out-port bound to it), or hands it to a parent through a port,
+    # aborts its mounts through it, as in 1.0: their turnAbort fuses with it.
+    own_abort = (
+        _outputs_to(data.get("transitions"), C.TURN_ABORT.name)
+        or _binds_to(raw_subnets, nodes, C.TURN_ABORT.name)
+        or _port_on(data.get("ports"), C.TURN_ABORT.name)
+    )
     for inst, decl in raw_subnets.items():
         path = f"subnets.{inst}"
         _name(path, inst, "subnet instance")
-        mount, spec, child_seeds, child_env = _mount(path, inst, decl, nodes, places)
+        mount, spec, child_seeds, child_env = _mount(
+            path, inst, decl, nodes, places, own_abort=own_abort
+        )
         mounts.append(mount)
         env.extend(child_env)
         mounted_specs.append(spec)
@@ -2021,12 +2099,80 @@ def rename_spec(spec: NetSpec, name: str, places: Mapping[str, str], prefix: str
     return NetSpec(name, ts, tuple(rp(p) for p in spec.extra_places))
 
 
+def _port_on(raw_ports: Any, place: str) -> bool:
+    """Whether a port names ``place`` (before parsing)."""
+    if not isinstance(raw_ports, Mapping):
+        return False
+    return any(
+        isinstance(d, Mapping) and cast(Mapping[str, Any], d).get("place") == place
+        for d in cast(Mapping[Any, Any], raw_ports).values()
+    )
+
+
+def _outputs_to(raw_transitions: Any, place: str) -> bool:
+    """Whether any transition's ``out:`` names ``place`` (before parsing)."""
+
+    def names(value: Any) -> bool:
+        if isinstance(value, str):
+            return value == place
+        if isinstance(value, Mapping):
+            return any(names(v) for v in cast(Mapping[Any, Any], value).values())
+        if isinstance(value, list):
+            return any(names(v) for v in cast(list[Any], value))
+        return False
+
+    if not isinstance(raw_transitions, Mapping):
+        return False
+    return any(
+        isinstance(d, Mapping) and names(cast(Mapping[str, Any], d).get("out"))
+        for d in cast(Mapping[Any, Any], raw_transitions).values()
+    )
+
+
+def _binds_to(raw_subnets: Mapping[str, Any], nodes: Mapping[str, Any], place: str) -> bool:
+    """Whether a mount binds a port that puts tokens down (``out``/``inout``)
+    to ``place`` (before mounting): a child that feeds the net's ``place``. A
+    declaration this cannot read is left to ``_mount`` to report."""
+    from ..subnet import llm_agent, llm_step, router, tool_dispatch
+
+    stock = {
+        "llm_agent": llm_agent.DEF,
+        "llm_step": llm_step.DEF,
+        "router": router.DEF,
+        "tool_dispatch": tool_dispatch.DEF,
+    }
+    for decl in raw_subnets.values():
+        if not isinstance(decl, Mapping):
+            continue
+        d = cast(Mapping[str, Any], decl)
+        bind = d.get("bind")
+        if not isinstance(bind, Mapping):
+            continue
+        if "net" in d:
+            bp = getattr(
+                nodes.get(d["net"]) if isinstance(d["net"], str) else None, "blueprint", None
+            )
+            ports = bp.spec.ports if isinstance(bp, Blueprint) else ()
+        else:
+            kind = d.get("stock")
+            spec = stock.get(kind) if isinstance(kind, str) else None
+            ports = spec.ports if spec is not None else ()
+        by_name = {p.name: p for p in ports}
+        for port_name, parent in cast(Mapping[Any, Any], bind).items():
+            port = by_name.get(port_name)
+            if parent == place and port is not None and port.direction != "in":
+                return True
+    return False
+
+
 def _mount(
     path: str,
     inst: str,
     decl: Any,
     nodes: Mapping[str, Any],
     places: _Places,
+    *,
+    own_abort: bool = False,
 ) -> tuple[Mount, NetSpec, dict[str, tuple[Any, ...]], tuple[str, ...]]:
     d = _keys(path, decl, ("net", "stock", "from", "bind"), f"subnet {inst!r}")
     if ("net" in d) == ("stock" in d):
@@ -2084,6 +2230,20 @@ def _mount(
         if not isinstance(parent_name, str):
             raise BlueprintError(bpath, f"bind a port to a place name, got {parent_name!r}")
         _name(bpath, parent_name, "place")
+        if port.place.name == C.TURN_FAILED.name:
+            raise BlueprintError(
+                bpath,
+                f"port {port_name!r} is signalled by the runner, for this instance's own "
+                "failures only",
+                f"leave {port_name!r} unbound",
+            )
+        if (
+            port.place.name == C.TURN_ABORT.name
+            and parent_name == C.TURN_ABORT.name
+            and port.direction == "in"
+            and not own_abort
+        ):
+            continue  # the instance's own turnAbort, as unbound: see below
         if parent_name in places.by_name or parent_name in CATALOG:
             parent = places.get(bpath, parent_name)
             want = port.place.token_type
@@ -2099,16 +2259,29 @@ def _mount(
         if port.place.name in mapping and mapping[port.place.name] != parent_name:
             raise BlueprintError(bpath, f"place {port.place.name!r} is bound twice")
         mapping[port.place.name] = parent_name
-    # The runner signals the top-level turnAbort only: a child's is that one,
-    # unless the child's port is bound to another place.
-    abort = C.TURN_ABORT.name
-    if spec.has_place(C.TURN_ABORT) and abort not in mapping:
-        places.get(path, abort)
-        mapping[abort] = abort
+    # The runner signals every turnAbort, the net's and each instance's own
+    # inst/turnAbort (runner.turn.abort_places): one shared place would go to
+    # whichever instance takes it first, an idle one included, and the busy
+    # one would never hear the abort. A failure of the instance's own
+    # transitions is signalled on its own inst/turnFailed: never a parent's,
+    # which would end the turn while the instance still has work running.
+    # Bound to another place, turnAbort is the blueprint's own abort signal.
+    # A net that puts down its own turnAbort keeps 1.0's wiring: an instance's
+    # turnAbort left unbound (or bound to it) is the net's turnAbort, and so is
+    # every abort place nested in it (a child blueprint's own mounts).
+    if own_abort:
+        for p in spec.places:
+            if is_abort_place(p.name) and p.name not in mapping:
+                mapping[p.name] = C.TURN_ABORT.name
+    signalled = (C.TURN_ABORT.name, C.TURN_FAILED.name)
+    bound = set(mapping)  # the child places bound to the parent's
     unbound_in = sorted(
         p.name
         for p in ports
-        if p.direction == "in" and p.name not in bind and p.place.name not in mapping
+        if p.direction == "in"
+        and p.name not in bind
+        and p.place.name not in mapping
+        and p.place.name not in signalled
     )
     if unbound_in:
         raise BlueprintError(
@@ -2119,9 +2292,6 @@ def _mount(
     for p in spec.places:
         mapping.setdefault(p.name, f"{inst}/{p.name}")
     renamed = rename_spec(spec, inst, mapping, inst)
-    bound = {port.place.name for port in ports if port.name in bind} | (
-        {abort} if spec.has_place(C.TURN_ABORT) else set()
-    )
     # A bound place is the parent's: its seeds are the parent's to declare.
     child_seeds = {mapping[p]: ts for p, ts in seeds.items() if p not in bound}
     # An unbound environment place stays one (under its prefix); a bound one
@@ -2598,14 +2768,14 @@ def _renamed(action: Action, places: Mapping[str, str]) -> Action:
         inner_async = cast(Callable[[Ctx], Any], action)
 
         async def run_async(ctx: Ctx) -> None:
-            await inner_async(Ctx(cast(Any, _RenamedContext(ctx.raw, places))))
+            await inner_async(Ctx(cast(Any, _RenamedContext(ctx.raw, places)), ctx.net))
 
         return run_async
 
     inner = cast(Callable[[Ctx], Any], action)
 
     def run(ctx: Ctx) -> None:
-        inner(Ctx(cast(Any, _RenamedContext(ctx.raw, places))))
+        inner(Ctx(cast(Any, _RenamedContext(ctx.raw, places)), ctx.net))
 
     return run
 
@@ -2792,14 +2962,29 @@ def _node_action(plan: ActionPlan, scope: NetScope, prefix: str = "") -> Action:
         begun = scope.begin_node(plan.transition)
         # No turn open: the tokens stay in flight until the next turn runs the node.
         turn = begun if isinstance(begun, OpenTurn) else await on_future(begun)
-        loop = turn.loop
-        assert loop is not None
-        outcome = await on_loop(
-            scope.tracked(
-                turn, _run_node(turn, node, WfToken(value), turn.next_run_id(run_as), False)
-            ),
-            loop=loop,
-        )
+        assert turn.loop is not None
+        run_id = turn.next_run_id(run_as)
+        outcome: Any = None
+        try:
+            outcome = await on_future(
+                turn.run(scope.tracked(turn, _run_node(turn, node, WfToken(value), run_id, False)))
+            )
+            cancelled = turn.aborted  # it ended as the turn's aborts were going out
+        except (asyncio.CancelledError, cf.CancelledError):
+            cancelled = True
+        if cancelled:
+            # Its turn was aborted or failed (ADK's stop, a client gone, a timeout):
+            # the run takes its error branch if it has one, else fails. Its output
+            # would land after the turn's aborts, where a mounted agent would
+            # start a turn nobody aborts and answer the next turn with it.
+            why = "its turn was aborted before the node finished"
+            if plan.error is None:
+                scope.cancelled_run_fails(ctx.transition_name)
+                # The turn is closing: it counts this firing out before the next
+                # turn opens, so the failure reaches no other turn.
+                raise NetRunError(f"transition {plan.transition!r}: {why}") from None
+            _mark(ctx, plan.branches[plan.error], NodeError(name, "Cancelled", why))
+            return
         err: BaseException | None = outcome.error
         if err is None and outcome.interrupts:
             err = NetRunError(

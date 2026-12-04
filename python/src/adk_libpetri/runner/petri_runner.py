@@ -29,7 +29,9 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures as cf
 import contextlib
+import copy
 import logging
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from datetime import timedelta
@@ -41,13 +43,54 @@ from google.adk.events.event import Event
 from .. import colours as C
 from .._aio import HotStream, OrchestratorLoop, await_on
 from .._experimental import experimental
-from .._spec import NetSpec, Place
+from .._spec import NetSpec, Place, TransitionSpec, one
 from ..bridge import EventStoreToStreamBridge, TransitionFailure
 from ..bridge.event_store_bridge import tokens_for
 from .checkpoint_store import Checkpoint, SessionCheckpointStore
 from .session_key import SessionKey
+from .turn import failure_scope, is_abort_place
 
 log = logging.getLogger("adk_libpetri.runner")
+
+DEFAULT_CLOSE_TIMEOUT = timedelta(seconds=30)
+"""How long :meth:`PetriRunner.close` waits for a drain before it kills the run."""
+
+TURN_END_REFUSED = "adk_libpetri.runner.turn_end_refused"
+"""Attachment set to a turn-end place (an abort, a ``turnFailed``) whose signal
+the runner refused (it was closing): its marking holds a turn that never ended,
+so it is not checkpointed."""
+
+DRAIN_EVENT_OUT = "PetriRunner_DrainEventOut"
+"""The transition a runner adds to take each ``EVENT_OUT`` token it has sent."""
+
+
+def _with_egress_drain(
+    spec: NetSpec, actions: Mapping[str, Any]
+) -> tuple[NetSpec, Mapping[str, Any]]:
+    """``spec`` plus a transition that consumes each ``EVENT_OUT`` token.
+
+    The egress bridge sends an event when its token is added, so the token
+    itself is spent: without a consumer, a session's marking would grow by one
+    event per turn. Nets that read ``EVENT_OUT`` themselves (an input, read,
+    inhibitor or reset arc) are left as they are. Proofs check the spec
+    without the drain, where tokens only pile up, so a bound they prove on
+    ``EVENT_OUT`` also holds for the running net.
+    """
+    # A blueprint may type its own ``eventOut``: drain the place it declares.
+    place = spec.place_named(C.EVENT_OUT.name)
+    if place is None or DRAIN_EVENT_OUT in spec.transition_names:
+        return spec, actions
+    for t in spec.transitions:
+        arcs = [i.place for i in t.inputs] + [*t.reads, *t.inhibitors, *t.resets]
+        if any(p.name == C.EVENT_OUT.name for p in arcs):
+            return spec, actions
+
+    def take(ctx: Any) -> None:
+        ctx.input(place)
+
+    drain = TransitionSpec(DRAIN_EVENT_OUT, (one(place),))
+    return spec.with_transitions(drain), {**actions, DRAIN_EVENT_OUT: take}
+
 
 QUIESCENT = "quiescent"
 
@@ -134,6 +177,7 @@ class PetriRunner:
         bridge: EventStoreToStreamBridge,
         checkpoint_excludes: frozenset[str],
         spec: NetSpec | None,
+        start: Mapping[str, list[Any]] | None = None,
     ) -> None:
         self._net = net
         self._handle = handle
@@ -143,6 +187,10 @@ class PetriRunner:
         self._bridge = bridge
         self._excludes = checkpoint_excludes
         self._spec = spec
+        self._ingress_lock = threading.Lock()
+        self._ingress_closed = False
+        # None for a run resumed from a checkpoint: its factory would not rebuild it.
+        self._start = None if start is None else {p: list(ts) for p, ts in start.items() if ts}
         self.attachments: dict[str, Any] = {}
         """Per-session objects that live as long as this runner (e.g. a turn scope)."""
         self._drain_hooks: list[Callable[[], None]] = []
@@ -152,12 +200,17 @@ class PetriRunner:
         """Start building a runner for ``net``.
 
         Pass a built ``libpetri.Net``, or a :class:`NetSpec` plus its
-        ``actions`` (checked, then built).
+        ``actions`` (checked, then built). A spec's net also gets
+        ``PetriRunner_DrainEventOut``, which takes each ``EVENT_OUT`` token once
+        its event is sent, so a long session's marking does not grow; a built
+        net runs as given.
         """
         if isinstance(net, NetSpec):
             if actions is None:
                 raise TypeError("a NetSpec needs its actions: builder(spec, actions)")
-            return Builder(net.build(actions), net, dict(actions))
+            net.check_bindings(actions)
+            drained, bound = _with_egress_drain(net, actions)
+            return Builder(drained.build(bound), net, dict(actions))
         if actions is not None:
             raise TypeError("actions are only taken with a NetSpec")
         return Builder(net, None, None)
@@ -180,20 +233,27 @@ class PetriRunner:
             )
         if isinstance(place, Place) and token is None and not place.is_unit:
             raise TypeError(f"inject(None) onto non-unit place {name!r}; use signal() for units")
-        return self._handle.inject(name, token)
+        with self._ingress_lock:
+            return not self._ingress_closed and self._handle.inject(name, token)
 
     def inject_many(self, place: Place[Any] | str, tokens: Iterable[Any]) -> bool:
         name = _name(place)
         if name not in self._env:
             raise ValueError(f"Place {name!r} was not declared as an env place")
-        return self._handle.inject_many(name, list(tokens))
+        with self._ingress_lock:
+            return not self._ingress_closed and self._handle.inject_many(name, list(tokens))
 
     def signal(self, place: Place[None] | str) -> bool:
         """Inject the unit token onto a unit (``Void``) signal place."""
         name = _name(place)
         if name not in self._env:
             raise ValueError(f"Place {name!r} was not declared as an env place")
-        return self._handle.inject(name, None)
+        with self._ingress_lock:
+            sent = not self._ingress_closed and self._handle.inject(name, None)
+            if not sent and (is_abort_place(name) or failure_scope(name) is not None):
+                # A turn's end the net never hears: its marking holds that turn.
+                self.attachments[TURN_END_REFUSED] = name
+            return sent
 
     # -- egress ------------------------------------------------------------
 
@@ -253,6 +313,12 @@ class PetriRunner:
             except Exception:
                 log.exception("A drain hook of a PetriRunner failed")
 
+    def _close_ingress(self) -> None:
+        """Refuse every inject from now on, as a drain does, while the run still
+        answers snapshots: a marking taken next stays the run's last input."""
+        with self._ingress_lock:
+            self._ingress_closed = True
+
     def drain(self) -> bool:
         """Stop accepting injects; in-flight work finishes. Returns at once."""
         accepted = self._handle.drain()
@@ -264,6 +330,53 @@ class PetriRunner:
         self._run_drain_hooks()
         return self._handle.close()
 
+    def rests_as_started(self, timeout: float = 5.0) -> bool:
+        """``True`` when no action is in flight and the marking is the one the
+        run started from (its egress aside): a runner started afresh from the
+        same factory would serve the session the same. Never for a run resumed
+        from a checkpoint.
+
+        Blocks the calling thread up to ``timeout`` for the snapshot, so call it
+        off the orchestrator loop. ``False`` when it cannot tell.
+        """
+        if self._start is None or self.closed or self._loop.on_thread:
+            return False
+
+        async def take() -> lp.SnapshotResult:
+            return await self._handle.snapshot()
+
+        try:
+            snap = self._loop.call(take(), timeout)
+            if not snap.is_restore_point:
+                return False
+            marking = snap.marking
+            start = self._start
+            names = (set(start) | set(marking.keys())) - self._excludes
+            return all(list(marking.tokens(p)) == start.get(p, []) for p in names)
+        except Exception:
+            log.debug("could not compare the marking of a runner", exc_info=True)
+            return False
+
+    def rest_marking(self, timeout: float = 5.0) -> Checkpoint | None:
+        """The marking as a checkpoint saves it, taken now, or ``None`` when an
+        action is in flight (or it cannot tell). Unlike :meth:`checkpoint_marking`
+        it needs no drain: a run with a pending timer rests, but never drains.
+        Blocks the calling thread, so call it off the orchestrator loop."""
+        if self.closed or self._loop.on_thread:
+            return None
+
+        async def take() -> lp.SnapshotResult:
+            return await self._handle.snapshot()
+
+        try:
+            snap = self._loop.call(take(), timeout)
+        except Exception:
+            log.debug("could not take the resting marking of a runner", exc_info=True)
+            return None
+        if not snap.is_restore_point:
+            return None
+        return {p: ts for p, ts in snap.marking.snapshot().items() if p not in self._excludes}
+
     def await_termination(self, timeout: timedelta | float | None = None) -> bool:
         """Block up to ``timeout`` for the run to end; ``True`` if it did."""
         secs = timeout.total_seconds() if isinstance(timeout, timedelta) else timeout
@@ -274,15 +387,33 @@ class PetriRunner:
             return False
         except Exception:
             return True
+        except BaseException:
+            # A run whose watch task was cancelled (its orchestrator closed)
+            # stored a CancelledError: it has ended all the same.
+            if self._done.done():
+                return True
+            raise
 
     async def wait_closed(self) -> lp.MarkingView:
         """Await the end of the run from any loop; returns the final marking."""
         return await asyncio.wrap_future(self._done)
 
-    def close(self) -> None:
-        """Drain, then block until the run ends."""
+    def close(self, timeout: timedelta | float | None = DEFAULT_CLOSE_TIMEOUT) -> bool:
+        """Drain, then block until the run ends; ``True`` if it did.
+
+        Past ``timeout`` (``None``: no bound) an action that never ends would
+        keep the run, and its caller, waiting for good: the run is killed, its
+        in-flight work abandoned, with a warning.
+        """
         self.drain()
-        self.await_termination(None)
+        if self.await_termination(timeout):
+            return True
+        log.warning(
+            "A PetriRunner did not drain within %s; killing it, its in-flight work is abandoned.",
+            timeout,
+        )
+        self.kill()
+        return self.await_termination(1.0)
 
     async def aclose(self) -> None:
         self.drain()
@@ -395,10 +526,14 @@ class Builder:
     def resume_from(self, store: SessionCheckpointStore, key: SessionKey) -> Builder:
         """Resume from ``key``'s latest checkpoint, if any (it beats the initial marking)."""
         m = store.load(key)
-        if m is not None:
-            self.restore(m)
-            self._restore_is_checkpoint = True
-            self.execution_scope(f"resume-{uuid.uuid4()}")
+        return self.restore_checkpoint(m) if m is not None else self
+
+    @experimental
+    def restore_checkpoint(self, marking: Checkpoint) -> Builder:
+        """Resume from a checkpoint already loaded (it beats the initial marking)."""
+        self.restore(marking)
+        self._restore_is_checkpoint = True
+        self.execution_scope(f"resume-{uuid.uuid4()}")
         return self
 
     @experimental
@@ -461,8 +596,10 @@ class Builder:
             raise ValueError("orchestrator(...) must be set")
         seed = self._seed()
         env = list(self._env)
-        if C.TURN_ABORT.name in self._places and C.TURN_ABORT.name not in self._env:
-            env.append(C.TURN_ABORT.name)
+        for name in sorted(self._places):
+            turn_end = is_abort_place(name) or failure_scope(name) is not None
+            if turn_end and name not in env:
+                env.append(name)
         primary = self._event_store if self._event_store is not None else _NoopStore()
         bridge = EventStoreToStreamBridge(C.EVENT_OUT, _LoudFailures(primary))
         return seed, self._options(env), bridge, env
@@ -482,6 +619,9 @@ class Builder:
         if self._handle_ref is not None:
             self._handle_ref.set(handle)
         done: cf.Future[lp.MarkingView] = cf.Future()
+        # Running from the start: a cancelled wait_closed() (wrap_future passes
+        # the cancel on) must not cancel the run's own end.
+        done.set_running_or_notify_cancel()
         loop = asyncio.get_running_loop()
 
         async def watch() -> None:
@@ -496,12 +636,24 @@ class Builder:
         self._watch = loop.create_task(watch())
         return handle, done
 
+    def _start_marking(self, seed: Any) -> dict[str, list[Any]] | None:
+        """The marking :meth:`PetriRunner.rests_as_started` compares with:
+        ``None`` (never as started) for a run resumed from a checkpoint, or one
+        seeded with a token whose changes could not be seen."""
+        if self._restore_is_checkpoint:
+            return None
+        start = {p: [_detached(t) for t in ts] for p, ts in seed.items()}
+        if any(t is _UNCHECKABLE for ts in start.values() for t in ts):
+            return None
+        return start
+
     def _finish(
         self,
         handle: lp.ExecutorHandle,
         done: cf.Future[lp.MarkingView],
         bridge: EventStoreToStreamBridge,
         env: list[str],
+        start: dict[str, list[Any]] | None,
     ) -> PetriRunner:
         assert self._loop is not None
         return PetriRunner(
@@ -513,6 +665,7 @@ class Builder:
             bridge=bridge,
             checkpoint_excludes=frozenset(self._excludes),
             spec=self._spec,
+            start=start,
         )
 
     def start(self) -> PetriRunner:
@@ -521,17 +674,47 @@ class Builder:
         From async code prefer ``await astart()``.
         """
         seed, options, bridge, env = self._prepare()
+        start = self._start_marking(seed)  # before the run, so no action changes it meanwhile
         assert self._loop is not None
         if self._loop.on_thread:
             raise RuntimeError("Builder.start() on the orchestrator thread; use await astart()")
         handle, done = self._loop.call(self._start_on_loop(seed, options, bridge))
-        return self._finish(handle, done, bridge, env)
+        return self._finish(handle, done, bridge, env, start)
 
     async def astart(self) -> PetriRunner:
         seed, options, bridge, env = self._prepare()
+        start = self._start_marking(seed)  # before the run, so no action changes it meanwhile
         assert self._loop is not None
-        handle, done = await self._loop.run(self._start_on_loop(seed, options, bridge))
-        return self._finish(handle, done, bridge, env)
+        if self._loop.on_thread:
+            handle, done = await self._start_on_loop(seed, options, bridge)
+            return self._finish(handle, done, bridge, env, start)
+        started = self._loop.submit(self._start_on_loop(seed, options, bridge))
+        try:
+            handle, done = await asyncio.shield(asyncio.wrap_future(started))
+        except asyncio.CancelledError:
+            # Cancelled while the run starts: nobody will hold it, so it ends.
+            def end(f: cf.Future[tuple[lp.ExecutorHandle, Any]]) -> None:
+                if not f.cancelled() and f.exception() is None:
+                    f.result()[0].close()
+
+            started.add_done_callback(end)
+            raise
+        return self._finish(handle, done, bridge, env, start)
+
+
+_UNCHECKABLE: Any = object()
+
+
+def _detached(token: Any) -> Any:
+    """A copy of a seed token that an action mutating the token in place does
+    not change, so :meth:`PetriRunner.rests_as_started` sees the mutation;
+    ``_UNCHECKABLE`` for a token that cannot be copied, or whose copy is not
+    equal to it (no ``__eq__``): a change to it could not be seen."""
+    try:
+        copied = copy.deepcopy(token)
+        return copied if bool(copied == token) else _UNCHECKABLE
+    except Exception:
+        return _UNCHECKABLE
 
 
 PetriRunnerBuilder = Builder

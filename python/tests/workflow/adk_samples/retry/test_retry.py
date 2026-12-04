@@ -157,7 +157,8 @@ def test_report() -> None:
     assert cw.spec.transition("Wf_get_weather_Backoff3").timing.earliest_ms == 4000
     # The proofs see the loop folded into the run.
     assert {n for n in cw.verification_spec.transition_names if "get_weather" in n} == {
-        "Wf_get_weather_Run"
+        "Wf_get_weather_Run",
+        "Wf_DropStale_wf_get_weather_trigger",
     }
 
 
@@ -172,5 +173,5 @@ def test_every_safety_claim_and_deadlock_freedom_is_proven() -> None:
     assert (
         "report_weather keeps one output: place_bound(report_weather/terminalOutput, 1)" in verdicts
     )
-    assert len(verdicts) == 3 + 2 + 1
+    assert len(verdicts) == 3 + 2 + 2
     assert all(v == "proven" for v in verdicts.values()), verdicts

@@ -157,5 +157,5 @@ def test_every_safety_claim_and_deadlock_freedom_is_proven() -> None:
         "read_state_via_param keeps one output: "
         "place_bound(read_state_via_param/terminalOutput, 1)" in verdicts
     )
-    assert len(verdicts) == 3 + 4 + 1  # turn, permit, terminal; 4 idles; deadlock
+    assert len(verdicts) == 3 + 4 + 2  # turn, permit, terminal; 4 idles; 2 deadlock claims
     assert all(v == "proven" for v in verdicts.values()), verdicts

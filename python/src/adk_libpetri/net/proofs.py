@@ -76,6 +76,7 @@ from .._spec import (
     _out_places,
     one,
 )
+from ..runner.turn import failure_scope, is_abort_place
 from .blueprint import (
     Blueprint,
     BlueprintError,
@@ -99,6 +100,11 @@ TURNS_BUSY = "turn:busy"
 # is still enabled, which the eager executor never does, and reports violations
 # no run has. Until then claims keep the bounded turns their scope names.
 SESSION_PROOFS = False
+
+
+def _turn_end(place: str) -> bool:
+    """A place the runner signals when a turn ends early: an abort, a ``turnFailed``."""
+    return is_abort_place(place) or failure_scope(place) is not None
 
 
 def _drained(spec: NetSpec) -> set[str]:
@@ -184,7 +190,14 @@ def _describe(
     if turns == 1:
         parts.append("the first turn only")
     elif turns is not None:
-        parts.append(f"the first {turns} turns only, each input after the previous {after}")
+        text = f"the first {turns} turns only, each input after the previous {after}"
+        if after == "answer" and any(_turn_end(p) for p in places):
+            # turn:next takes an answer: an aborted turn has none, so the model
+            # puts no input after it (the runtime does, once the abort is taken).
+            # With a release it takes the release, which an aborted turn may
+            # have put down.
+            text += " (no turn after an aborted one)"
+        parts.append(text)
     elif seeded:
         parts.append(f"userIn: the {seeded} token(s) initial_marking seeds, no further turn")
     if places and mode is not None:
@@ -1092,9 +1105,11 @@ def _session_run(bp: Blueprint, claim: Claim, o: ProofOptions) -> _Run:
     kwargs: dict[str, Any] = {"initial_marking": {p: n for p, n in marking.items() if n}}
     seeded = set(o.initial_marking or ())
     places = [p for p in bp.env if p != C.USER_IN.name and p not in seeded]
-    abort = C.TURN_ABORT.name
-    if not deadlock and bp.spec.has_place(C.TURN_ABORT) and abort not in places + list(seeded):
-        places.append(abort)
+    # The net's turnAbort and each instance's own (runner.turn.abort_places), and
+    # the turnFailed places the runner signals on a failure.
+    aborts = [p.name for p in bp.spec.places if _turn_end(p.name)]
+    if not deadlock:
+        places += [a for a in aborts if a not in places and a not in seeded]
     mode: EnvMode | None = ("bounded", 1, 1) if places else None
     if mode is not None:
         kwargs["environment_places"] = places
@@ -1118,8 +1133,11 @@ def _session_run(bp: Blueprint, claim: Claim, o: ProofOptions) -> _Run:
     scope = "every turn, each input after the previous " + after
     if places and mode is not None:
         scope += "; " + _describe(places, mode, None, 0, after)
-    if deadlock and bp.spec.has_place(C.TURN_ABORT):
-        scope += "; no turnAbort"
+    if deadlock and aborts:
+        ended = sorted({"turnAbort" if is_abort_place(a) else "turnFailed" for a in aborts})
+        scope += "; no " + " or ".join(ended)
+    elif aborts and bp.release is None:
+        scope += " (no turn after an aborted one)"
     return _Run(kwargs, scope, tuple(notes), None, session=True)
 
 
@@ -1173,9 +1191,13 @@ def _run(bp: Blueprint, claim: Claim, k: int | None, *, session: bool = True) ->
                 m[TURNS_LEFT] = n - 1
                 if bp.release is None:
                     m.update((quiet_place(t), 1) for t in split_nodes(bp))
-    abort = C.TURN_ABORT.name
-    if not quiescent and bp.spec.has_place(C.TURN_ABORT) and abort not in places + list(seeded):
-        places.append(abort)
+    if not quiescent:
+        # The net's turnAbort and each mounted instance's own (runner.turn.abort_places):
+        # the runner signals every one of them on an abort or a failure.
+        # A failure also signals the turnFailed places (runner.turn.failure_scope).
+        for p in bp.spec.places:
+            if _turn_end(p.name) and p.name not in places and p.name not in seeded:
+                places.append(p.name)
     if not places:
         mode = None
     if k is not None:

@@ -9,12 +9,16 @@ No ADK source changes (commitment 4). On each invocation it:
    under the builder's :meth:`~PetriAgentBuilder.session_scope`);
 2. gets the session's :class:`PetriRunner` from the registry, creating it on
    first call (one net per user, alive across invocations);
-3. subscribes to the runner's egress, stamping every event with the ADK
+3. waits for the session's earlier invocations to end: ADK lets two run on
+   one session at once, and each would take the other's answer;
+4. subscribes to the runner's egress, stamping every event with the ADK
    invocation id, and to its failure signal, so a transition that fails
-   mid-turn fails the turn instead of stalling it. For a runner that declares
-   ``TURN_ABORT`` every failure is also signalled there, so the net lets go
-   of the failed turn and serves the next one;
-4. injects the user's message onto ``USER_IN``;
+   mid-turn fails the turn instead of stalling it. Every failure is also
+   signalled on ``TURN_ABORT``, then on the failed part's ``TURN_FAILED``
+   (:func:`~adk_libpetri.runner.turn.abort_turns_on_failure`), so the net
+   lets go of the failed turn and serves the next one. It then injects the
+   user's message onto ``USER_IN``; a turn that ends unanswered (aborted or
+   cancelled) signals ``TURN_ABORT``;
 5. returns the turn: the first non-partial event, or, under
    ``StreamingMode.SSE``, every partial through the first non-partial one.
 
@@ -41,6 +45,7 @@ into env-place injections.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
@@ -63,9 +68,12 @@ from .petri_runner import PetriRunner
 from .session_key import SessionKey
 from .session_registry import NO_OWNER, SessionExecutorRegistry
 from .turn import abort_turns_on_failure, run_turn
+from .turn_gate import TurnGate
 
 RunnerFactory = Callable[[SessionKey], "PetriRunner | Awaitable[PetriRunner]"]
 OwnerExtractor = Callable[[InvocationContext], Any]
+
+_GATE_ATTACHMENT = "petri-agent-turn-gate"
 
 _node_content: contextvars.ContextVar[types.Content | None] = contextvars.ContextVar(
     "adk_libpetri_node_content", default=None
@@ -152,17 +160,23 @@ class PetriAgent(BaseAgent):
     def _key(self, ctx: InvocationContext) -> SessionKey:
         return self.session_key(ctx.session)
 
-    async def _runner_for(self, ctx: InvocationContext, key: SessionKey) -> PetriRunner:
-        owner = NO_OWNER
-        if self._owner_extractor is not None:
-            owner = self._owner_extractor(ctx)
-            if owner is None:
-                raise ValueError(
-                    "owner_extractor returned None; every invocation must yield an owner"
-                )
-        runner = await self._registry.aget_or_create(key, self._factory, owner)
-        abort_turns_on_failure(runner)
-        return runner
+    def _owner(self, ctx: InvocationContext) -> Any:
+        if self._owner_extractor is None:
+            return NO_OWNER
+        owner = self._owner_extractor(ctx)
+        if owner is None:
+            raise ValueError("owner_extractor returned None; every invocation must yield an owner")
+        return owner
+
+    @contextlib.asynccontextmanager
+    async def _runner_for(
+        self, ctx: InvocationContext, key: SessionKey
+    ) -> AsyncGenerator[PetriRunner]:
+        """The session's runner, held for the body: an idle sweep never closes it
+        while an invocation uses it."""
+        async with self._registry.using(key, self._factory, self._owner(ctx)) as runner:
+            abort_turns_on_failure(runner)
+            yield runner
 
     # -- tracing -----------------------------------------------------------
 
@@ -196,21 +210,32 @@ class PetriAgent(BaseAgent):
 
     async def _run_async_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         key = self._key(ctx)
-        runner = await self._runner_for(ctx, key)
         content = _node_content.get() or ctx.user_content
         if content is None:
             return
-        self._open_invocation_span(ctx, key)
         sse = ctx.run_config is not None and ctx.run_config.streaming_mode == StreamingMode.SSE
-        async for event in run_turn(
-            ctx.invocation_id,
-            runner,
-            lambda: runner.inject(C.USER_IN, content),
-            sse=sse,
-            abort_signal=ctx._abort_signal,  # private; pinned by tests/test_adk_seams.py
-            finish=self._as_node_output,
-        ):
-            yield event
+        async with self._runner_for(ctx, key) as runner:
+            # The session's earlier invocations first: a turn listens on the
+            # session's one egress, so two open at once would take each other's
+            # answers.
+            gate: TurnGate = runner.attachments.setdefault(_GATE_ATTACHMENT, TurnGate())
+            async with gate.turn():
+                self._open_invocation_span(ctx, key)
+                # Closed inside the gate: a consumer gone at an SSE partial
+                # closes this generator, and the turn's abort must be taken
+                # before the next invocation is admitted.
+                async with contextlib.aclosing(
+                    run_turn(
+                        ctx.invocation_id,
+                        runner,
+                        lambda: runner.inject(C.USER_IN, content),
+                        sse=sse,
+                        abort_signal=ctx._abort_signal,  # private; pinned by test_adk_seams.py
+                        finish=self._as_node_output,
+                    )
+                ) as turn:
+                    async for event in turn:
+                        yield event
 
     def _as_node_output(self, event: Event) -> Event:
         """Mark the turn's terminal event as the node's output (ADK 2 node contract)."""
@@ -241,19 +266,19 @@ class PetriAgent(BaseAgent):
 
     async def _run_live_impl(self, ctx: InvocationContext) -> AsyncGenerator[Event, None]:
         key = self._key(ctx)
-        runner = await self._runner_for(ctx, key)
-        if self._live is None:
-            async for event in runner.adk_events().subscribe():
-                yield event
-            return
-        from .bidi_petri_agent import bridge
+        async with self._runner_for(ctx, key) as runner:
+            if self._live is None:
+                async for event in runner.adk_events().subscribe():
+                    yield event
+                return
+            from .bidi_petri_agent import bridge
 
-        queue = ctx.live_request_queue
-        if queue is None:
-            raise RuntimeError("run_live requires a LiveRequestQueue")
-        connection = self._live.connection_factory(ctx)
-        async for event in bridge(queue, connection, runner, self._live.on_server_message):
-            yield event
+            queue = ctx.live_request_queue
+            if queue is None:
+                raise RuntimeError("run_live requires a LiveRequestQueue")
+            connection = self._live.connection_factory(ctx)
+            async for event in bridge(queue, connection, runner, self._live.on_server_message):
+                yield event
 
 
 class PetriAgentBuilder:

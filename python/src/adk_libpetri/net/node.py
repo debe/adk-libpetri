@@ -61,6 +61,7 @@ built in Python has none, and needs fully qualified type names.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import sys
 from collections.abc import AsyncGenerator, Mapping
@@ -81,6 +82,7 @@ from ..bridge import NodeEventStore, TransitionFailure
 from ..bridge.event_store_bridge import tokens_for
 from ..runner.petri_runner import Builder, PetriRunner
 from ..runner.session_registry import SessionExecutorRegistry
+from ..runner.turn import FAILURE_HOOK
 from ..workflow.compiler import TurnScope
 from .blueprint import (
     TOP_KEYS,
@@ -566,7 +568,8 @@ class PetriNet(NetNodeBase):
         For a signal from outside the turn's input: an approval, a webhook, a
         sensor. ``session`` is the ADK ``Session`` (``ctx.session``, or the one a
         ``Runner``'s session service returns). The net starts with the
-        session's first turn: before it, this raises. A turn blocks until
+        session's first turn: before it, and after an idle session's net is
+        closed, this raises. A turn blocks until
         ``eventOut``, so a value it waits for comes from another task, during
         the turn. ``adk web`` and ``adk run`` have no way to call this.
         Returns ``False`` once the session's net is closing.
@@ -581,8 +584,9 @@ class PetriNet(NetNodeBase):
         runner = self._registry.get(self.session_key(session))
         if runner is None:
             raise RuntimeError(
-                f"session {getattr(session, 'id', session)!r} has no net for PetriNet "
-                f"{self.name!r} yet: it starts with the session's first turn"
+                f"session {getattr(session, 'id', session)!r} has no net running for "
+                f"PetriNet {self.name!r}: it starts with the session's next turn (an idle "
+                "session's net is closed)"
             )
         p = bp.spec.place_named(place)
         if p is not None and p.is_unit:
@@ -615,6 +619,7 @@ class PetriNet(NetNodeBase):
         # A node run waiting for a turn would hold the drain for ever.
         runner.on_drain(scope.close)
         scope.settle = runner.snapshot
+        runner.attachments[FAILURE_HOOK] = scope.failure_heard
         return runner
 
     def _runner_builder(self, scope: TurnScope, event_store: EventStoreProtocol | None) -> Builder:
@@ -641,7 +646,18 @@ class PetriNet(NetNodeBase):
         if start is None:
             return
         start = self._user_input(start)
-        runner = await self._session_runner(ctx)
+        # Closed inside the session's lease and turn: a consumer gone mid-turn
+        # closes this generator, and the turn must still end (and abort) first.
+        async with (
+            self._session_runner(ctx) as runner,
+            contextlib.aclosing(self._serve(ctx, ic, runner, start)) as turn,
+        ):
+            async for item in turn:
+                yield item
+
+    async def _serve(
+        self, ctx: Any, ic: Any, runner: PetriRunner, start: Any
+    ) -> AsyncGenerator[Any, None]:
         scope = runner.attachments[SCOPE_ATTACHMENT]
         assert isinstance(scope, NetScope)
 
@@ -664,14 +680,23 @@ class PetriNet(NetNodeBase):
         served = False
         try:
             try:
-                async for x in self._turn(
-                    ctx, runner, inject, egress=turn.egress, relay=_is_release
-                ):
-                    if x is _RELEASE:
-                        scope.report_release(turn)
-                        yield released()
-                        continue
-                    item = x
+                async with contextlib.aclosing(
+                    self._turn(
+                        ctx,
+                        runner,
+                        inject,
+                        egress=turn.egress,
+                        relay=_is_release,
+                        # Its node runs end, without output, before its aborts go out.
+                        before_abort=lambda: scope.abort_turn(turn),
+                    )
+                ) as xs:
+                    async for x in xs:
+                        if x is _RELEASE:
+                            scope.report_release(turn)
+                            yield released()
+                            continue
+                        item = x
             finally:
                 scope.answered(turn)
             if item is not _NOTHING:
@@ -702,7 +727,14 @@ class PetriNet(NetNodeBase):
         finally:
             # An answered turn with a release place admits the next at its
             # release; one that failed or was aborted admits it now.
-            await scope.end(turn, admit=not served or self._blueprint.release is None)
+            # ADK cancels an aborted invocation's task, maybe right here: the
+            # turn still closes, or no later turn of the session would open.
+            closing = asyncio.ensure_future(
+                scope.end(
+                    turn, admit=not served or self._blueprint.release is None, aborted=not served
+                )
+            )
+            await asyncio.shield(closing)
 
     def _user_input(self, value: Any) -> Any:
         """The token the turn puts on ``userIn``: ``value``, of userIn's type."""

@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.adk.subnet.StreamingLlmAgentSubnet;
 import org.libpetri.core.Token;
@@ -162,6 +163,53 @@ class PetriAgentSseTest {
                     userMessage("first"), sse).test();
             failed.awaitDone(3, TimeUnit.SECONDS);
             failed.assertError(Throwable.class);
+
+            var events = runTurn(runner, session, "second", sse);
+            assertThat(finalText(events)).isEqualTo("echo: second");
+            assertThat(events.stream().map(e -> e.content().get().text()).toList())
+                    .doesNotContain("half ");
+        } finally {
+            registry.closeAll();
+        }
+    }
+
+    /**
+     * A stream that sends one chunk and then never ends, under a turn that is
+     * disposed (a client gone). {@code AbortTurn} cancels the stream, which
+     * ends with an empty terminal chunk the aborted turn drops, so the next
+     * turn streams its own answer. The stream used to hold the session for
+     * good.
+     */
+    @Test
+    @Timeout(20)   // a stream that never ends would otherwise keep the close waiting
+    void an_abort_cancels_a_stream_that_never_ends_and_the_next_turn_streams() throws Exception {
+        var sse = RunConfig.builder().streamingMode(RunConfig.StreamingMode.SSE).build();
+        var calls = new AtomicInteger();
+        var llm = new BaseLlm("never-ends") {
+            @Override
+            public Flowable<LlmResponse> generateContent(LlmRequest request, boolean stream) {
+                if (calls.getAndIncrement() == 0) {
+                    return Flowable.concat(Flowable.just(chunkResponse("half ")), Flowable.never());
+                }
+                return Flowable.just(chunkResponse("echo: "),
+                        chunkResponse(request.contents().getLast().text()));
+            }
+
+            @Override
+            public BaseLlmConnection connect(LlmRequest request) {
+                throw new UnsupportedOperationException("connect()");
+            }
+        };
+        var registry = SessionExecutorRegistry.strongOwned();
+        try {
+            var runner = new InMemoryRunner(agentFor(llm, registry));
+            var session = newSession(runner, "user-1");
+
+            var gone = runner.runAsync(session.userId(), session.id(),
+                    userMessage("first"), sse).test();
+            gone.awaitCount(1);
+            assertThat(gone.values()).isNotEmpty();
+            gone.cancel();
 
             var events = runTurn(runner, session, "second", sse);
             assertThat(finalText(events)).isEqualTo("echo: second");

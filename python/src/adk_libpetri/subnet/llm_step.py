@@ -28,7 +28,8 @@ from google.adk.models.llm_response import LlmResponse
 from .. import colours as C
 from .._aio import on_loop
 from .._spec import Action, Ctx, NetSpec, Place, Port, TransitionSpec, one, out, xor
-from ._common import call_user, exception_type
+from ._common import CANCELLED, InFlight, call_user, exception_type
+from ._common import flight_of as _flight
 from .actions import bind
 
 NAME = "LlmStep"
@@ -140,12 +141,23 @@ async def first_response(llm: BaseLlm, request: LlmRequest) -> LlmResponse:
     raise RuntimeError(f"{type(llm).__name__}.generate_content_async yielded no response")
 
 
-def action_bindings(llm: BaseLlm, callbacks: Callbacks | None = None) -> dict[str, Action]:
+def action_bindings(
+    llm: BaseLlm, callbacks: Callbacks | None = None, *, inflight: InFlight | None = None
+) -> dict[str, Action]:
+    """The step's actions. With ``inflight`` (the stock agent's), an abort cancels
+    the model call and async callbacks; the cancelled step lands its token on
+    its usual way out, for the agent to drop."""
     cb = callbacks or Callbacks.none()
 
     async def before_model(ctx: Ctx) -> None:
         request = ctx.input(C.LLM_REQUEST)
-        short = await call_user(cb.before_model, request) if cb.before_model else None
+        short = (
+            await call_user(cb.before_model, request, flight=_flight(inflight, ctx))
+            if cb.before_model
+            else None
+        )
+        if short is CANCELLED:
+            short = None
         if short is not None:
             ctx.output(C.LLM_RESPONSE, short)
         else:
@@ -153,16 +165,26 @@ def action_bindings(llm: BaseLlm, callbacks: Callbacks | None = None) -> dict[st
 
     async def llm_call(ctx: Ctx) -> None:
         request = ctx.input(Places.READY_TO_CALL)
+        call = first_response(llm, request)
         try:
-            response = await on_loop(first_response(llm, request))
+            flight = _flight(inflight, ctx)
+            response = await on_loop(flight.run(call) if flight is not None else call)
         except Exception as err:  # a model failure is a value on the error branch
             ctx.output(Places.LLM_ERROR, LlmError(str(err), exception_type(err)))
+            return
+        if response is CANCELLED:
+            ctx.output(Places.LLM_ERROR, LlmError("the turn was aborted", "CancelledError"))
             return
         ctx.output(Places.RAW_RESPONSE, response)
 
     async def after_model(ctx: Ctx) -> None:
         raw = ctx.input(Places.RAW_RESPONSE)
-        ctx.output(C.LLM_RESPONSE, await call_user(cb.after_model, raw) if cb.after_model else raw)
+        after = (
+            await call_user(cb.after_model, raw, flight=_flight(inflight, ctx))
+            if cb.after_model
+            else raw
+        )
+        ctx.output(C.LLM_RESPONSE, raw if after is CANCELLED else after)
 
     async def on_model_error(ctx: Ctx) -> None:
         error = ctx.input(Places.LLM_ERROR)
@@ -175,7 +197,8 @@ def action_bindings(llm: BaseLlm, callbacks: Callbacks | None = None) -> dict[st
                 f"{Transitions.ON_MODEL_ERROR} fired with no recovery callback bound: "
                 f"{error.message} ({error.exception_type})"
             )
-        ctx.output(C.LLM_RESPONSE, await call_user(cb.on_model_error, error))
+        recovered = await call_user(cb.on_model_error, error, flight=_flight(inflight, ctx))
+        ctx.output(C.LLM_RESPONSE, LlmResponse() if recovered is CANCELLED else recovered)
 
     return bind(
         DEF,

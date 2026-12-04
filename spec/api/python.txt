@@ -5,11 +5,12 @@
 alias Action = collections.abc.Callable[[adk_libpetri._spec.Ctx], None] | collections.abc.Callable[[adk_libpetri._spec.Ctx], collections.abc.Awaitable[None]]
 class And(children: tuple[Out, ...]) -> None
 alias AsyncAction = collections.abc.Callable[[adk_libpetri._spec.Ctx], collections.abc.Awaitable[None]]
-class Ctx(c: lp.TransitionContext) -> None
+class Ctx(c: lp.TransitionContext, net: NetKey = <NetKey>) -> None
     def flush(self) -> None
     def fresh_name(self) -> str
     def input(self, p: Place[T]) -> T
     def inputs(self, p: Place[T]) -> list[T]
+    property net: NetKey
     def output(self, p: Place[T], value: T) -> None
     def output_many(self, p: Place[T], values: Iterable[T]) -> None
     property raw: lp.TransitionContext
@@ -29,13 +30,15 @@ class In(kind: InKind, place: Place[Any], count: int = 1) -> None
     def lp(self) -> lp.InputSpec
 class Match(keys: tuple[tuple[Place[Any], Callable[[Any], str]], ...], relay_to: tuple[tuple[Place[Any], Callable[[Any], str]], ...] = ()) -> None
     def lp(self) -> lp.MatchSpec
-class NetSpec(name: str, transitions: tuple[TransitionSpec, ...], extra_places: tuple[Place[Any], ...] = (), ports: tuple[Port, ...] = (), membership: tuple[tuple[str, str], ...] = ()) -> None
+class NetKey()
+class NetSpec(name: str, transitions: tuple[TransitionSpec, ...], extra_places: tuple[Place[Any], ...] = (), ports: tuple[Port, ...] = (), membership: tuple[tuple[str, str], ...] = (), lineage: tuple[tuple[str, tuple[str, ...]], ...] = ()) -> None
     def build(self, actions: Mapping[str, Action] | None = None) -> lp.BuiltNet
     def check_bindings(self, actions: Mapping[str, Any]) -> None
     staticmethod compose(name: str, *parts: NetSpec | TransitionSpec, extra_places: Iterable[Place[Any]] = (), ports: Iterable[Port] = ()) -> NetSpec
     def fingerprint(self) -> dict[str, Any]
     def fingerprint_json(self) -> str
     def has_place(self, p: Place[Any] | str) -> bool
+    def path_of(self, transition: str) -> tuple[str, ...]
     def place_named(self, name: str) -> Place[Any] | None
     property places: tuple[Place[Any], ...]
     def subnet_def(self, actions: Mapping[str, Action] | None = None) -> lp.BuiltSubnetDef
@@ -66,7 +69,7 @@ class Timing(kind: Literal['immediate', 'deadline', 'delayed', 'window', 'exact'
     def fp(self) -> Any
     def lp(self) -> lp.Timing
 class TransitionSpec(name: str, inputs: tuple[In, ...] = (), output: Out | None = None, reads: tuple[Place[Any], ...] = (), inhibitors: tuple[Place[Any], ...] = (), resets: tuple[Place[Any], ...] = (), priority: int = 0, timing: Timing = <Timing>, match: Match | None = None) -> None
-    def build(self, action: Action | None) -> lp.BuiltTransition
+    def build(self, action: Action | None, net: NetKey | None = None) -> lp.BuiltTransition
     def fingerprint(self) -> dict[str, Any]
     def places(self) -> list[Place[Any]]
 VOID: <_Unit>
@@ -136,6 +139,7 @@ TOOL_CALLS: <Place toolCalls: ToolCalls>
 TOOL_RESULTS: <Place toolResults: ToolResults>
 TRANSFER: <Place transfer: TransferTarget>
 TURN_ABORT: <Place turnAbort: Void>
+TURN_FAILED: <Place turnFailed: Void>
 TURN_PERMIT: <Place turnPermit: Void>
 class ToolCalls(calls: tuple[types.FunctionCall, ...], model_turn: types.Content | None = None) -> None
 class ToolResults(results: tuple[types.FunctionResponse, ...], model_turn: types.Content) -> None
@@ -202,6 +206,7 @@ class Builder(net: lp.BuiltNet, spec: NetSpec | None, actions: dict[str, Any] | 
     def initial_marking(self, marking: Mapping[Any, Iterable[Any]]) -> Builder
     def orchestrator(self, loop: OrchestratorLoop) -> Builder
     def restore(self, marking: Checkpoint) -> Builder  @experimental
+    def restore_checkpoint(self, marking: Checkpoint) -> Builder  @experimental
     def resume_from(self, store: SessionCheckpointStore, key: SessionKey) -> Builder  @experimental
     def start(self) -> PetriRunner
 alias Checkpoint = dict[str, list[dict[str, Any]]]
@@ -236,13 +241,13 @@ class PetriAgentBuilder(name: str, registry: SessionExecutorRegistry, factory: R
     def route_mapper(self, fn: Callable[[Event], Any]) -> PetriAgentBuilder
     def session_scope(self, scope: str) -> PetriAgentBuilder
     def tracing(self, tracer: Tracer | None, otel_event_store: OtelEventStore | None) -> PetriAgentBuilder
-class PetriRunner(*, net: lp.BuiltNet, handle: lp.ExecutorHandle, done: cf.Future[lp.MarkingView], loop: OrchestratorLoop, env_places: frozenset[str], bridge: EventStoreToStreamBridge, checkpoint_excludes: frozenset[str], spec: NetSpec | None) -> None
+class PetriRunner(*, net: lp.BuiltNet, handle: lp.ExecutorHandle, done: cf.Future[lp.MarkingView], loop: OrchestratorLoop, env_places: frozenset[str], bridge: EventStoreToStreamBridge, checkpoint_excludes: frozenset[str], spec: NetSpec | None, start: Mapping[str, list[Any]] | None = None) -> None
     def aclose(self) -> None
     def adk_events(self) -> HotStream[Event]
     def await_termination(self, timeout: timedelta | float | None = None) -> bool
     staticmethod builder(net: lp.BuiltNet | NetSpec, actions: Mapping[str, Any] | None = None) -> Builder
     def checkpoint_marking(self) -> Checkpoint | None
-    def close(self) -> None
+    def close(self, timeout: timedelta | float | None = <timedelta>) -> bool
     property closed: bool
     def declares_environment_place(self, place: Place[Any] | str) -> bool
     def drain(self) -> bool
@@ -254,6 +259,8 @@ class PetriRunner(*, net: lp.BuiltNet, handle: lp.ExecutorHandle, done: cf.Futur
     property loop: OrchestratorLoop
     property net: lp.BuiltNet
     def on_drain(self, hook: Callable[[], None]) -> None
+    def rest_marking(self, timeout: float = 5.0) -> Checkpoint | None
+    def rests_as_started(self, timeout: float = 5.0) -> bool
     def signal(self, place: Place[None] | str) -> bool
     def snapshot(self) -> lp.SnapshotResult  @experimental
     property spec: NetSpec | None
@@ -264,24 +271,34 @@ class SessionCheckpointStore (Protocol)
     def load(self, key: SessionKey) -> Checkpoint | None
     def remove(self, key: SessionKey) -> None
     def save(self, key: SessionKey, marking: Checkpoint) -> None
-class SessionExecutorRegistry(mode: Literal['strong', 'finalizer'], checkpoints: SessionCheckpointStore | None = None, checkpoint_timeout: timedelta = <timedelta>) -> None
+class SessionExecutorRegistry(mode: Literal['strong', 'finalizer'], checkpoints: SessionCheckpointStore | None = None, checkpoint_timeout: timedelta = <timedelta>, idle_timeout: timedelta | None = None, *, clock: Callable[[], float] = <builtin_function_or_method>) -> None
     def aclose(self, key: SessionKey) -> bool
     def aclose_all(self) -> None
+    def aevict_idle(self) -> int
     def aget_or_create(self, key: SessionKey, factory: Factory, owner: Any = <_NoOwner>) -> PetriRunner
+    property checkpoints: SessionCheckpointStore | None
     def close(self, key: SessionKey) -> bool
     def close_all(self) -> None
     def discard(self, key: SessionKey) -> bool  @experimental
-    classmethod finalizer_owned(checkpoints: SessionCheckpointStore | None = None, checkpoint_timeout: timedelta = <timedelta>) -> SessionExecutorRegistry
+    def evict_idle(self) -> int
+    classmethod finalizer_owned(checkpoints: SessionCheckpointStore | None = None, checkpoint_timeout: timedelta = <timedelta>, idle_timeout: timedelta | None = None) -> SessionExecutorRegistry
     def get(self, key: SessionKey) -> PetriRunner | None
     def get_or_create(self, key: SessionKey, factory: Factory, owner: Any = <_NoOwner>) -> PetriRunner
     property is_finalizer_owned: bool
     def size(self) -> int
-    classmethod strong_owned(checkpoints: SessionCheckpointStore | None = None, checkpoint_timeout: timedelta = <timedelta>) -> SessionExecutorRegistry
+    classmethod strong_owned(checkpoints: SessionCheckpointStore | None = None, checkpoint_timeout: timedelta = <timedelta>, idle_timeout: timedelta | None = None) -> SessionExecutorRegistry
+    def using(self, key: SessionKey, factory: Factory, owner: Any = <_NoOwner>) -> AsyncGenerator[PetriRunner]
 class SessionKey(app_name: str, user_id: str, session_id: str, scope: str = '') -> None
     staticmethod of(session: Session, scope: str = '') -> SessionKey
 def bridge(inbound: LiveRequestQueue, connection: LiveConnection, runner: PetriRunner, on_server_message: Callable[[Any, PetriRunner], None]) -> AsyncGenerator[Event, None]  @experimental
 
 [adk_libpetri.subnet]
+class Flight() -> None
+    def cancel(self) -> None
+    def reset(self) -> None
+    def run(self, coro: Coroutine[Any, Any, T]) -> T
+class InFlight() -> None
+    def of(self, ctx: Ctx) -> Flight
 module actions
 def bind(spec: NetSpec, *maps: ActionMap) -> dict[str, Action]
 def bind_composed(spec: NetSpec, *maps: ActionMap) -> lp.BuiltNet
@@ -374,6 +391,7 @@ bind_composed = adk_libpetri.subnet.bind_composed
 merge = adk_libpetri.subnet.merge
 
 [adk_libpetri.subnet.llm_agent]
+ABORTED: <Place LlmAgent_aborted: Void>
 ANSWER: <Place LlmAgent_answer: Event>
 CONVERSATION: <Place LlmAgent_conversation: Conversation>
 class Config(name: str, model: str, system_instruction: str | None = None, tools: Mapping[str, BaseTool] = <factory>, reask_budget: int = 3, fallback_content: types.Content = <factory>, invocation_id_supplier: IdSupplier = adk_libpetri.subnet._common.random_id, callbacks: llm_step.Callbacks = <factory>, tool_context_supplier: tool_dispatch.ToolContextSupplier = adk_libpetri.subnet.llm_agent.Config.<lambda>) -> None
@@ -384,6 +402,7 @@ DEFAULT_FALLBACK: <Content>
 HANDOFF: <Place LlmAgent_handoff: TransferTarget>
 NAME: 'LlmAgent'
 REASK_BUDGET: <Place LlmAgent_reaskBudget: Void>
+STEP_BUSY: <Place LlmAgent_stepBusy: Void>
 TURN_ACTIVE: <Place LlmAgent_turnActive: Void>
 TURN_INPUT: <Place LlmAgent_turnInput: Content>
 class Transitions()
@@ -394,10 +413,19 @@ class Transitions()
     EMIT_ANSWER = 'LlmAgent_EmitAnswer'
     EMIT_TRANSFER = 'LlmAgent_EmitTransfer'
     ABORT_TURN = 'LlmAgent_AbortTurn'
+    RELEASE_ABORTED = 'LlmAgent_ReleaseAborted'
     DROP_ABORT = 'LlmAgent_DropAbort'
+    WITHDRAW_QUEUED = 'LlmAgent_WithdrawQueued'
+    DROP_ABORT_WHILE_ABORTING = 'LlmAgent_DropAbortWhileAborting'
+    FAIL_TURN = 'LlmAgent_FailTurn'
+    FAIL_ABORTED = 'LlmAgent_FailAborted'
+    DROP_FAILED = 'LlmAgent_DropFailed'
+    DROP_LATE_CHUNK = 'LlmAgent_DropLateChunk'
+    DROP_LATE_PARTIAL = 'LlmAgent_DropLatePartial'
+    staticmethod drop_late(place: Place[Any]) -> str
 def action_bindings(llm: BaseLlm, config: Config) -> dict[str, Action]
 def build_composed_def(net_name: str, step_def: NetSpec) -> NetSpec
-def own_actions(config: Config) -> dict[str, Action]
+def own_actions(config: Config, step_def: NetSpec | None = None, *, inflight: InFlight | None = None) -> dict[str, Action]
 
 [adk_libpetri.subnet.llm_step]
 alias AfterModelCallback = collections.abc.Callable[[google.adk.models.llm_response.LlmResponse], google.adk.models.llm_response.LlmResponse | collections.abc.Awaitable[google.adk.models.llm_response.LlmResponse]]
@@ -418,7 +446,7 @@ class Transitions()
     LLM_CALL = 'LlmStep_LlmCall'
     AFTER_MODEL = 'LlmStep_AfterModel'
     ON_MODEL_ERROR = 'LlmStep_OnModelError'
-def action_bindings(llm: BaseLlm, callbacks: Callbacks | None = None) -> dict[str, Action]
+def action_bindings(llm: BaseLlm, callbacks: Callbacks | None = None, *, inflight: InFlight | None = None) -> dict[str, Action]
 
 [adk_libpetri.subnet.llm_streaming_step]
 class Config(author: str, handle_ref: HandleRef, invocation_id_supplier: IdSupplier = adk_libpetri.subnet._common.random_id) -> None  @experimental
@@ -427,10 +455,12 @@ class LlmResponseChunk(partial: LlmResponse, terminal: bool = False) -> None
 NAME: 'LlmStreamingStep'
 class Places()
     CHUNK = <Place LlmStreamingStep_chunk: LlmResponseChunk>
+    UNSENT_PARTIAL = <Place LlmStreamingStep_unsentPartial: LlmResponseChunk>
 class Transitions()
     LLM_CALL_STREAM = 'LlmStreamingStep_LlmCallStream'
     EMIT_CHUNK = 'LlmStreamingStep_EmitChunk'
-def action_bindings(llm: BaseLlm, config: Config) -> dict[str, Action]
+    DROP_UNSENT = 'LlmStreamingStep_DropUnsent'
+def action_bindings(llm: BaseLlm, config: Config, *, inflight: InFlight | None = None) -> dict[str, Action]
 def merge_chunks(chunks: list[LlmResponse]) -> LlmResponse
 
 [adk_libpetri.subnet.persist_state]
@@ -479,7 +509,7 @@ NAME: 'ToolDispatch'
 alias ToolContextSupplier = collections.abc.Callable[[], ToolContext | None]
 class Transitions()
     DISPATCH = 'ToolDispatch_Dispatch'
-def action_bindings(tools: Mapping[str, BaseTool], tool_context_supplier: ToolContextSupplier = adk_libpetri.subnet.tool_dispatch.<lambda>) -> dict[str, Action]
+def action_bindings(tools: Mapping[str, BaseTool], tool_context_supplier: ToolContextSupplier = adk_libpetri.subnet.tool_dispatch.<lambda>, *, inflight: InFlight | None = None) -> dict[str, Action]
 def model_turn_of(calls: tuple[types.FunctionCall, ...]) -> types.Content
 
 [adk_libpetri.subnet.transfer_router]

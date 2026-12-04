@@ -346,3 +346,25 @@ def user_message(t: str) -> types.Content:
 def text_of(e: Event) -> str | None:
     assert e.content is not None and e.content.parts
     return e.content.parts[0].text
+
+
+def _names(builder: Any) -> set[str]:
+    return {t.name for t in builder._net.transitions}
+
+
+def test_a_specs_net_drains_event_out_unless_it_reads_it() -> None:
+    from adk_libpetri.runner.petri_runner import DRAIN_EVENT_OUT
+
+    def emit(ctx: Ctx) -> None:
+        ctx.output(C.EVENT_OUT, ctx.input(C.USER_IN))
+
+    def keep(ctx: Ctx) -> None:
+        ctx.input(C.EVENT_OUT)
+
+    emits = NetSpec("emits", (TransitionSpec("Emit", (one(C.USER_IN),), out(C.EVENT_OUT)),))
+    reads = emits.with_transitions(TransitionSpec("Keep", (one(C.EVENT_OUT),)))
+
+    assert DRAIN_EVENT_OUT in _names(PetriRunner.builder(emits, {"Emit": emit}))
+    assert DRAIN_EVENT_OUT not in _names(PetriRunner.builder(reads, {"Emit": emit, "Keep": keep}))
+    with pytest.raises(ValueError, match="extra keys"):
+        PetriRunner.builder(emits, {"Emit": emit, DRAIN_EVENT_OUT: keep})

@@ -149,7 +149,11 @@ def test_every_workflow_claim_is_proven() -> None:
         "generate_fruit_agent runs serially: place_bound(generate_fruit_agent/idle, 1)",
         "generate_benefit_agent runs serially: place_bound(generate_benefit_agent/idle, 1)",
         "deadlock_free",
+        "recovers from an abort: deadlock_free",
     }
     assert {label for label, p in proofs.items() if not p.proven} == set()
-    assert {label for label, p in proofs.items() if p.kind != "safety"} == {"deadlock_free"}
+    assert {label for label, p in proofs.items() if p.kind != "safety"} == {
+        "deadlock_free",
+        "recovers from an abort: deadlock_free",
+    }
     assert proofs["deadlock_free"].kind == "deadlock"

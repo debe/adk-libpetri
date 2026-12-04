@@ -54,10 +54,12 @@ from pydantic import Field, PrivateAttr
 from .._aio import OrchestratorLoop
 from .._net_node import NetNodeBase
 from ..bridge import NodeEventStore
+from ..runner.checkpoint_store import Checkpoint
 from ..runner.petri_runner import Builder, PetriRunner
 from ..runner.session_registry import SessionExecutorRegistry
 from .compiler import (
     INPUT,
+    PARKED,
     RESUME_IN,
     CompiledWorkflow,
     MultiRoute,
@@ -146,6 +148,15 @@ class PetriWorkflow(NetNodeBase):
         if graph is not None:
             yield from (n for n in graph.nodes if n.name != START.name)
 
+    def _unrestorable(self, marking: Checkpoint) -> str | None:
+        # ADK's per-node run counters of a parked run live in the turn scope,
+        # not the marking: a resume from a checkpoint would replay diverging ids.
+        if marking.get(PARKED.name):
+            return (
+                "its workflow run is parked on RequestInput, whose ADK run ids are not in the net"
+            )
+        return None
+
     def _initial_counts(self) -> dict[str, int]:
         return {p: n for p, n in self._compiled.initial_counts().items() if n}
 
@@ -214,7 +225,7 @@ class PetriWorkflow(NetNodeBase):
     def verify(self, k: int | None = None, **verify_options: Any) -> list[WorkflowProof]:
         """:func:`~adk_libpetri.workflow.verify_workflow` on the compiled net.
 
-        ``k`` is the number of user inputs the proofs assume; ``None`` is one.
+        ``k`` is the number of user inputs the proofs assume; ``None`` is two.
         """
         return verify_workflow(self._compiled, k, **verify_options)
 
@@ -232,7 +243,15 @@ class PetriWorkflow(NetNodeBase):
         return builder
 
     async def _run_impl(self, *, ctx: Any, node_input: Any) -> AsyncGenerator[Any, None]:
-        runner, scope = await self._open_turn(ctx)
+        async with self._open_turn(ctx) as (runner, scope):
+            await self._serve(ctx, node_input, runner, scope)
+        return
+        yield  # an async generator, as BaseNode._run_impl must be
+
+    async def _serve(
+        self, ctx: Any, node_input: Any, runner: PetriRunner, scope: TurnScope
+    ) -> None:
+        """One turn of the session's net, inside this invocation."""
         ic = ctx.get_invocation_context()
 
         resume_inputs = ctx.resume_inputs
@@ -264,8 +283,6 @@ class PetriWorkflow(NetNodeBase):
         if result is None:
             return  # aborted
         self._settle(ctx, result)
-        return
-        yield  # an async generator, as BaseNode._run_impl must be
 
 
 def compiled_resumes(compiled: CompiledWorkflow) -> bool:

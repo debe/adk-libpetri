@@ -13,6 +13,12 @@ Proofs use one `verify()` per property and accept only `proven`.
 - **VER-005** LlmAgent never mints a second permit, however aborts arrive.
 - **VER-006** StreamingLlmAgent: one turn in flight, one permit, one
   conversation.
+- **VER-008** LlmAgent with two inputs and two aborts arriving at any point,
+  and under the failure model: deadlock-free (recovers from an abort), one
+  step chain (`placeBound(STEP_BUSY, 1)`), and the permit in one place
+  (`mutualExclusion(ABORTED, TURN_ACTIVE)`). Python also proves one
+  step-chain token over the chain places (an aborted turn's late result
+  never reaches the next turn), for the streaming agent too.
 - **VER-007** Structural invariants: a single legacy session writer, an
   unknown-target consumer for every transfer demux, `endInvocation`
   inhibitors on declared advancing transitions.

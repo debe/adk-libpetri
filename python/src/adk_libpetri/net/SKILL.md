@@ -45,9 +45,12 @@ unknown.
    path names and run it again until it prints `OK`.
 3. Put the properties the net must have under `prove:`: at least
    `deadlock_free`, and `place_bound: {place: eventOut, bound: 1}` for one
-   answer per turn. Run `adk-libpetri verify FILE`. It prints one `PROVEN`,
-   `VIOLATED` or `UNKNOWN` line per claim. Exit code 0 means every claim is
-   proven. Add `--recursive` for a net with mounted child blueprints.
+   answer per turn (in the turns the proof covers: the first only, unless
+   `--k N`). Run `adk-libpetri verify FILE`. It prints one `PROVEN`,
+   `VIOLATED` or `UNKNOWN` line per claim, with an `under:` line naming its
+   scope. Exit code 0 means every claim is proven. Keep `deadlock_free`: a
+   net whose turn can never start passes every safety claim, and only
+   `deadlock_free` fails it. Add `--recursive` for a net with mounted child blueprints.
 4. A violated claim prints its counterexample: the transitions that fire
    (`fires:`) and the marking after each step (`markings:`). Find the step
    where the bad marking first appears; that transition's arcs are the bug.

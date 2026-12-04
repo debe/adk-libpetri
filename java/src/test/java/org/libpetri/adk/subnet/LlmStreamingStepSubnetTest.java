@@ -198,6 +198,7 @@ class LlmStreamingStepSubnetTest {
         var names = LlmStreamingStepSubnet.DEF.body().transitions().stream()
                 .map(t -> t.name()).sorted().toList();
         assertThat(names).containsExactly(
+                LlmStreamingStepSubnet.Transitions.DROP_UNSENT,
                 LlmStreamingStepSubnet.Transitions.EMIT_CHUNK,
                 LlmStreamingStepSubnet.Transitions.LLM_CALL_STREAM).inOrder();
     }

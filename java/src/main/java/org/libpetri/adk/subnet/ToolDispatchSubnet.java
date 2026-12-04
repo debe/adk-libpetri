@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.libpetri.core.Arc;
@@ -105,12 +106,26 @@ public final class ToolDispatchSubnet {
             Map<String, BaseTool> toolsByName,
             Function<FunctionCall, ToolContext> contextFor,
             ExecutorService dispatchExecutor) {
+        return actionBindings(toolsByName, contextFor, dispatchExecutor, null);
+    }
+
+    /**
+     * {@link #actionBindings(Map, Function, ExecutorService)} for a stock
+     * agent: with {@code inflight}, an abort of the turn cancels the tool
+     * round (each running tool's thread is interrupted), which then lands as
+     * one error result per call.
+     */
+    static Map<String, TransitionAction> actionBindings(
+            Map<String, BaseTool> toolsByName,
+            Function<FunctionCall, ToolContext> contextFor,
+            ExecutorService dispatchExecutor,
+            InFlight inflight) {
         Objects.requireNonNull(toolsByName, "toolsByName");
         Objects.requireNonNull(contextFor, "contextFor");
         Objects.requireNonNull(dispatchExecutor, "dispatchExecutor");
         var session = new LinkedHashMap<String, TransitionAction>();
         session.put(Transitions.DISPATCH,
-                dispatchAction(toolsByName, contextFor, dispatchExecutor));
+                dispatchAction(toolsByName, contextFor, dispatchExecutor, inflight));
         return SubnetActions.bind(DEF, session);
     }
 
@@ -129,7 +144,8 @@ public final class ToolDispatchSubnet {
     private static TransitionAction dispatchAction(
             Map<String, BaseTool> tools,
             Function<FunctionCall, ToolContext> contextFor,
-            ExecutorService dispatchExecutor) {
+            ExecutorService dispatchExecutor,
+            InFlight inflight) {
         return ctx -> {
             var batch = ctx.input(AdkColours.TOOL_CALLS);
             var calls = batch.calls();
@@ -146,27 +162,100 @@ public final class ToolDispatchSubnet {
                     ? batch.modelTurn()
                     : modelTurnOf(calls);
 
+            var contexts = new ArrayList<ToolContext>(calls.size());
+            for (var call : calls) contexts.add(contextFor.apply(call));
+
+            // Exactly one of the round's results and the abort's lands.
+            CompletableFuture<Void> done = new CompletableFuture<>();
+            var landed = new AtomicBoolean();
+            var workers = new ArrayList<ToolWorker>(calls.size());
+            Runnable abort = () -> {
+                if (!landed.compareAndSet(false, true)) return;
+                var aborted = new ArrayList<FunctionResponse>(calls.size());
+                for (var call : calls) {
+                    aborted.add(errorResponse(call, InFlight.ABORTED, InFlight.ABORTED_TYPE));
+                }
+                ctx.output(AdkColours.TOOL_RESULTS, new AdkColours.ToolResults(aborted, modelTurn));
+                done.complete(null);
+                synchronized (workers) {
+                    workers.forEach(ToolWorker::cancel);
+                }
+            };
+            Runnable untrack = inflight == null ? () -> { } : inflight.track(ctx, abort);
+            if (untrack == null) {
+                abort.run();
+                return done;
+            }
+            done.whenComplete((v, e) -> untrack.run());
+
             // Each call runs as its own task on the dispatch executor so
             // libpetri's single action thread doesn't serialize them. With
             // the default virtual-thread-per-task executor, blocking tools
             // don't pin platform threads.
             List<CompletableFuture<FunctionResponse>> futures = new ArrayList<>(calls.size());
-            for (var call : calls) {
-                var toolCtx = contextFor.apply(call);
-                futures.add(CompletableFuture.supplyAsync(
-                        () -> dispatchOneSync(tools, call, toolCtx),
-                        dispatchExecutor));
+            synchronized (workers) {
+                for (int i = 0; i < calls.size(); i++) {
+                    var call = calls.get(i);
+                    var toolCtx = contexts.get(i);
+                    var worker = new ToolWorker();
+                    workers.add(worker);
+                    futures.add(CompletableFuture.supplyAsync(
+                            () -> worker.run(call, () -> dispatchOneSync(tools, call, toolCtx)),
+                            dispatchExecutor));
+                }
+                // Aborted while the round was starting: stop what started.
+                if (landed.get()) workers.forEach(ToolWorker::cancel);
             }
 
-            return CompletableFuture
+            CompletableFuture
                     .allOf(futures.toArray(new CompletableFuture<?>[0]))
-                    .thenAccept(v -> {
+                    .whenComplete((v, error) -> {
+                        if (!landed.compareAndSet(false, true)) return;
+                        if (error != null) {
+                            done.completeExceptionally(error);
+                            return;
+                        }
                         List<FunctionResponse> responses = new ArrayList<>(futures.size());
                         for (var f : futures) responses.add(f.join());
                         ctx.output(AdkColours.TOOL_RESULTS,
                                 new AdkColours.ToolResults(responses, modelTurn));
+                        done.complete(null);
                     });
+            return done;
         };
+    }
+
+    /**
+     * One call's task, so an abort can interrupt the thread running it. A
+     * call the abort reaches before it starts never runs: its turn has ended,
+     * and the abort's error result stands for it. The interrupt is cleared
+     * before the thread goes back to its executor.
+     */
+    private static final class ToolWorker {
+        private Thread thread;
+        private boolean cancelled;
+
+        FunctionResponse run(FunctionCall call, Supplier<FunctionResponse> body) {
+            synchronized (this) {
+                if (cancelled) {
+                    return errorResponse(call, InFlight.ABORTED, InFlight.ABORTED_TYPE);
+                }
+                thread = Thread.currentThread();
+            }
+            try {
+                return body.get();
+            } finally {
+                synchronized (this) {
+                    thread = null;
+                    if (cancelled) Thread.interrupted();
+                }
+            }
+        }
+
+        synchronized void cancel() {
+            cancelled = true;
+            if (thread != null) thread.interrupt();
+        }
     }
 
     /**

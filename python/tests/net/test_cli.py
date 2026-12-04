@@ -66,6 +66,24 @@ def test_check_rejects_a_file_that_is_not_a_petri_net() -> None:
     assert "defines a LlmAgent, not a PetriNet" in out
 
 
+def test_check_refuses_a_bound_turn_failed_in_yaml(tmp_path: Path) -> None:
+    """The refusal reaches a YAML author through ``check``, with its path."""
+    import shutil
+
+    shutil.copy(BLUEPRINTS / "bp_llm" / "helper.yaml", tmp_path / "helper.yaml")
+    (tmp_path / "root.yaml").write_text(
+        "agent_class: adk_libpetri.net.PetriNet\n"
+        "name: failbind\n"
+        "nodes:\n  - [helper.yaml]\n"
+        "places:\n  agentFailed: {}\n"
+        "subnets:\n  assistant:\n    stock: llm_agent\n    from: helper\n"
+        "    bind: {userIn: userIn, eventOut: eventOut, turnFailed: agentFailed}\n"
+    )
+    code, out = run("check", str(tmp_path / "root.yaml"))
+    assert code == 1
+    assert "subnets.assistant.bind" in out and "signalled by the runner" in out, out
+
+
 def test_check_reports_a_missing_file(tmp_path: Path) -> None:
     code, out = run("check", str(tmp_path / "nope.yaml"))
     assert code == 1
@@ -367,7 +385,7 @@ def test_check_compiles_a_petri_workflow_yaml() -> None:
     assert out.startswith(f"OK {path}: PetriWorkflow 'root_agent': ")
     report = json.loads(run("check", "--json", str(path))[1])
     assert report["net"]["kind"] == "PetriWorkflow"
-    assert report["net"]["claims"] == 8
+    assert report["net"]["claims"] == 9
 
 
 @requires_z3
@@ -378,11 +396,14 @@ def test_verify_runs_a_petri_workflows_claims() -> None:
     code, text = run("verify", path)
     # The loop sample exits through a route with no edge: the route-coverage lint.
     assert code == 1
-    assert "7 proven, 1 violated, 0 unknown" in text
+    assert "8 proven, 1 violated, 0 unknown" in text
     assert "VIOLATED route coverage: " in text
     report = json.loads(run("verify", "--json", "--k", "2", path)[1])
     assert report["nets"] == ["root_agent"]
     assert [c["label"] for c in report["claims"]] == [
         p.label for p in load_net_node(path).verify(2)
     ]
-    assert {c["scope"] for c in report["claims"]} >= {"userIn: at most 2 arrival(s)"}
+    assert {c["scope"] for c in report["claims"]} >= {
+        "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment",
+        "userIn: exactly 2 arrival(s)",
+    }

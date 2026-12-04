@@ -213,10 +213,14 @@ def test_lookup_workflow_proofs() -> None:
         ),
         "lookup_customer_data runs serially: place_bound(lookup_customer_data/idle, 1)",
         "deadlock_free",
+        "recovers from an abort: deadlock_free",
     }
     assert all(p.proven for p in proofs.values()), {k: p.result.verdict for k, p in proofs.items()}
     assert proofs["deadlock_free"].kind == "deadlock"
-    assert {p.kind for label, p in proofs.items() if label != "deadlock_free"} == {"safety"}
+    assert proofs["recovers from an abort: deadlock_free"].kind == "deadlock"
+    assert {p.kind for label, p in proofs.items() if not label.endswith("deadlock_free")} == {
+        "safety"
+    }
 
 
 async def test_compiled_lookup_workflow_is_a_drop_in_tool(orchestrator) -> None:  # type: ignore[no-untyped-def]

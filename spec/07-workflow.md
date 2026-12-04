@@ -27,8 +27,21 @@ transitions run the ADK nodes through ADK's own node runner.
   the run with `LoopBudgetExhausted` when none is left (ADR 0007).
 - **WF-008** Proved for every compiled workflow: one turn at a time, the
   permit never doubles, one output per terminal node, at most one terminal
-  node with output, every node serial; deadlock freedom for workflows without
+  node with output, every node serial; deadlock freedom, and recovery from
+  an abort (deadlock freedom with aborts arriving), for workflows without
   interrupts. Route coverage (unmatched routes unreachable) is a lint.
+  `verify_workflow` takes `k` user inputs (default 2) and, for an
+  interruptible workflow, `k` resumes on `wf/resumeIn`; safety claims and
+  the recovery claim let up to `k` aborts arrive at any moment, plain
+  deadlock freedom exactly `k` inputs and none. Each proof's scope names
+  the inputs and aborts it assumed.
+- **WF-011** A session's turns wait for each other, and an aborted or
+  cancelled invocation aborts its turn. A node run left over from an aborted
+  turn is dropped where it lands (`Wf_DropStale_<place>`, `/` written `_`,
+  numbered `_2`, `_3` when two places map to one name), and no turn
+  starts or resumes until it has. An abort that finds an input or a resume
+  queued and no turn in flight drops both (`Wf_AbortQueued`,
+  `Wf_AbortQueuedResume`, priority 31, inhibited by `wf/turnActive`).
 - **WF-010** A `PetriWorkflow` loads from ADK's YAML agent config
   (`agent_class: adk_libpetri.workflow.PetriWorkflow`, a `Workflow`'s edges
   plus compile options) through ADK's own loader, and serves the same run as

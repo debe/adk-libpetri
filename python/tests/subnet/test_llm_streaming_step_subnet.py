@@ -275,4 +275,6 @@ def test_interface_exposes_one_input_and_two_outputs() -> None:
 
 
 def test_def_declares_call_and_emit_transitions() -> None:
-    assert sorted(LS.DEF.transition_names) == sorted([T.EMIT_CHUNK, T.LLM_CALL_STREAM])
+    assert sorted(LS.DEF.transition_names) == sorted(
+        [T.EMIT_CHUNK, T.DROP_UNSENT, T.LLM_CALL_STREAM]
+    )

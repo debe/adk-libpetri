@@ -9,13 +9,14 @@ import libpetri as lp
 
 from .. import colours as C
 from .._spec import NetSpec
-from .compiler import CONFLICT, TURN_ACTIVE, CompiledWorkflow, TurnScope
+from .compiler import CONFLICT, RESUME_IN, TURN_ACTIVE, CompiledWorkflow, TurnScope
 
 Kind = Literal["safety", "deadlock", "route coverage"]
 
 
-DEFAULT_K = 1
-"""User inputs the proofs assume when ``k`` is ``None``."""
+DEFAULT_K = 2
+"""User inputs the proofs assume when ``k`` is ``None``: two, so that "one turn at
+a time" is tested by a second input arriving while the first turn runs."""
 
 
 @dataclass(frozen=True)
@@ -82,13 +83,19 @@ def _interrupt_matches(spec: NetSpec) -> bool:
 def claim_count(cw: CompiledWorkflow) -> int:
     """How many proofs :func:`verify_workflow` returns for ``cw`` (with ``deadlock``)."""
     deadlock = not _interrupt_matches(cw.verification_spec)
-    return len(workflow_properties(cw)) + len(route_coverage(cw)) + int(deadlock)
+    return len(workflow_properties(cw)) + len(route_coverage(cw)) + 2 * int(deadlock)
 
 
-def _options(cw: CompiledWorkflow, k: int, exact: bool) -> dict[str, Any]:
+def _options(cw: CompiledWorkflow, k: int, exact: bool, aborts: bool) -> dict[str, Any]:
+    """``k`` user inputs and, for a net that can be interrupted, ``k`` resumes
+    (exactly, or at most), and with ``aborts`` up to ``k`` aborts as well
+    (ADK's stop, a client gone, a timeout), at any moment."""
+    places = [C.USER_IN.name] + ([C.TURN_ABORT.name] if aborts else [])
+    if cw.verification_spec.has_place(RESUME_IN):
+        places.append(RESUME_IN.name)  # a resume is an invocation too: it can be aborted
     return {
         "initial_marking": cw.initial_counts(),
-        "environment_places": [C.USER_IN.name],
+        "environment_places": places,
         "environment_mode": lp.arrivals(k, k) if exact else lp.arrivals(k),
     }
 
@@ -98,9 +105,11 @@ def verify_workflow(
 ) -> list[WorkflowProof]:
     """One ``verify()`` per property; read ``proven`` (``unknown`` is not a proof).
 
-    Under ``arrivals(k)`` user inputs (``None``: :data:`DEFAULT_K`, one). Deadlock
+    Under ``arrivals(k)`` user inputs (``None``: :data:`DEFAULT_K`, two), with up
+    to ``k`` aborts arriving at any moment for the safety claims. Deadlock
     freedom (with the permit and the egress as the only sinks) is checked under
-    exactly ``k`` arrivals. The proofs run on
+    exactly ``k`` arrivals and no abort, and again under at most ``k`` arrivals
+    with up to ``k`` aborts ("recovers from an abort"). The proofs run on
     :attr:`CompiledWorkflow.verification_spec`, where each retry loop is folded
     into its run; they hold on the executed net.
     """
@@ -137,8 +146,10 @@ def verify_workflow(
     )
     for kind, props in claims:
         for label, prop in props.items():
-            result = lp.verify(net, prop, **_options(cw, k, False), **verify_options)
-            proofs.append(WorkflowProof(label + suffix, result, kind, _scope(k, False), notes))
+            result = lp.verify(net, prop, **_options(cw, k, False, True), **verify_options)
+            proofs.append(
+                WorkflowProof(label + suffix, result, kind, _scope(cw, k, False, True), notes)
+            )
     if deadlock:
         sinks = [
             C.EVENT_OUT.name,
@@ -150,26 +161,38 @@ def verify_workflow(
             sinks.append("wf/concurrency")
         if len(cw.terminal_nodes) > 1:
             sinks.append(CONFLICT.name)
-        proofs.append(
-            WorkflowProof(
-                "deadlock_free",
-                lp.verify(
-                    net,
-                    lp.deadlock_free(),
-                    **_options(cw, k, True),
-                    sink_places=sinks,
-                    **verify_options,
-                ),
-                "deadlock",
-                _scope(k, True),
+        # Without aborts every turn must end by itself; with them, an aborted
+        # turn must leave the net able to serve the next one.
+        for label, exact, aborts in (
+            ("deadlock_free", True, False),
+            ("recovers from an abort: deadlock_free", False, True),
+        ):
+            proofs.append(
+                WorkflowProof(
+                    label,
+                    lp.verify(
+                        net,
+                        lp.deadlock_free(),
+                        **_options(cw, k, exact, aborts),
+                        sink_places=sinks,
+                        **verify_options,
+                    ),
+                    "deadlock",
+                    _scope(cw, k, exact, aborts),
+                )
             )
-        )
     return proofs
 
 
-def _scope(k: int, exact: bool) -> str:
+def _scope(cw: CompiledWorkflow, k: int, exact: bool, aborts: bool) -> str:
+    """What :func:`_options` lets arrive, in words."""
     how = "exactly" if exact else "at most"
-    return f"{C.USER_IN.name}: {how} {k} arrival(s)"
+    scope = f"{C.USER_IN.name}: {how} {k} arrival(s)"
+    if aborts:
+        scope += f"; {C.TURN_ABORT.name}: at most {k} arrival(s), at any moment"
+    if cw.verification_spec.has_place(RESUME_IN):
+        scope += f"; {RESUME_IN.name}: {how} {k} arrival(s)"
+    return scope
 
 
 class _StructuralScope(TurnScope):

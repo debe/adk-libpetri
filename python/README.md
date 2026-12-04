@@ -98,6 +98,7 @@ moves into the net is the scheduling, and with it the claims Z3 can prove:
 | at most one terminal node outputs (ADK raises at runtime) | `unreachable(wf/terminalConflict)` |
 | every node runs serially | `place_bound(wf/<node>/idle, 1)` |
 | no turn gets stuck | `deadlock_free` (not claimed when the workflow has `interruptible` nodes) |
+| recovers from an abort | `deadlock_free` with aborts arriving (not claimed with `interruptible` nodes) |
 | route coverage, a lint (ADK logs a warning and ends the branch) | `unreachable(wf/<node>/unmatched)` |
 
 Each proof has a `kind`: `"safety"`, `"deadlock"` or `"route coverage"`.
@@ -106,8 +107,13 @@ through a route with no edge, so a violation there is expected. A
 `WorkflowProof` reads as a blueprint's `NetProof` does (`proven`,
 `violated`, `scope`, `notes`), and `PetriWorkflow.verify(k=...)` runs
 `verify_workflow` on a loaded node. `k=None`, the default in both, is each
-one's own default: one user input for a workflow, the claims' turns for a
-blueprint.
+one's own default: two user inputs for a workflow (so "one turn at a time"
+can fail), the claims' turns for a blueprint. A workflow's safety claims let
+up to `k` aborts (`turnAbort`) arrive at any moment; `deadlock_free` takes
+exactly `k` inputs and no abort, and "recovers from an abort" at most `k`
+inputs and up to `k` aborts. Each proof's `scope` names what it assumed
+(`userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any
+moment`).
 
 Translation, in short:
 
@@ -148,7 +154,9 @@ Translation, in short:
   ([ADR 0007](https://github.com/debe/adk-libpetri/blob/main/docs/adr/0007-compiled-workflow-back-edge-budgets.md)).
 
 `deadlock_free` means no reachable marking is stuck short of the turn's end;
-it is not a termination proof for unbudgeted cycles. With `interruptible`
+it is not a termination proof for unbudgeted cycles. "Recovers from an
+abort" is the same claim with aborts arriving: an aborted turn leaves the net
+able to serve the next one. With `interruptible`
 nodes the resume transition carries a ν-match guard on the interrupt id, and
 interrupt ids arrive from the environment as unbounded ν-names. `verify_workflow` then proves the safety claims on
 the net with the match guards dropped, an over-approximation whose bounds hold
@@ -292,8 +300,12 @@ The format, in short:
   question, eventOut: answer}}`: bound ports fuse with the parent's places,
   everything else is prefixed `first/`. `stock: llm_agent`, `llm_step`,
   `tool_dispatch` or `router` mounts a stock subnet configured from an ADK
-  `LlmAgent` named in `from:`. A mounted child's `turnAbort` fuses with the
-  net's own, which the runner signals on a failure.
+  `LlmAgent` named in `from:`. Each mount keeps its own `first/turnAbort`
+  (`bind: {turnAbort: turnAbort}` means the same, unless the net puts
+  down `turnAbort` itself: then it is that place, as in 1.0); the runner signals every
+  abort place when a turn is aborted or fails, and on a failure also the
+  `turnFailed` of the part that failed (a stock agent's
+  `first/turnFailed`, which cannot be bound).
 - **`prove:`** `{options, claims, on_load}`: `deadlock_free`, `place_bound`,
   `unreachable`, `mutual_exclusion` and `joined_or_dead_lettered` (no token
   left on a place at rest), one `verify()` each, on the composed net. On a
@@ -332,9 +344,18 @@ branch), and a mounted child's relay that the child's own names do not cover
 is assumed, with a note. By default the user's inputs come turn by turn, the
 next after the previous answer: a safety claim covers one turn, `deadlock_free`
 and `joined_or_dead_lettered` two, and `--k` sets the number for all of them.
-Safety claims also let `turnAbort` and every `env:` place arrive;
+So `place_bound: {place: eventOut, bound: 1}` proves one answer in each turn
+covered, the first only by default; each verdict prints its scope
+(`under: the first turn only`). Safety claims also let every `env:` place and
+every `turnAbort` and `turnFailed` arrive (the net's own and each mount's
+`inst/turnAbort` and `inst/turnFailed`);
 `deadlock_free` and `joined_or_dead_lettered` cover runs where nothing
-fails.
+fails. The loader refuses the setups that would make a claim hold by
+construction: an `arrivals` or `bounded` maximum of 0, an `initial_marking`
+that closes an `env:` place with 0 tokens, an `environment` that leaves out
+an `env:` place, and `k` below 1. A net whose turn can never start still
+proves every safety claim; `deadlock_free` catches it, since the input stays
+on `userIn`.
 
 ### In ADK's web UI
 
@@ -375,6 +396,66 @@ example
 `mkdir -p .claude/skills/adk-libpetri-blueprint && adk-libpetri skill > .claude/skills/adk-libpetri-blueprint/SKILL.md`.
 See
 [ADR 0009](https://github.com/debe/adk-libpetri/blob/main/docs/adr/0009-web-ui-and-builder-assistant.md).
+
+## Sessions at run time
+
+What the three adapters (`PetriAgent`, `PetriWorkflow`, `PetriNet`) do with a
+session's net while a server runs:
+
+- **A session's turns wait for each other.** One invocation per session at
+  a time, in arrival order. ADK lets two run on one session at once; they
+  used to take each other's answers.
+- **An aborted or cancelled invocation aborts its turn** (ADK's server sets
+  `abort_signal` and cancels the task when the client presses stop or goes
+  away), and the session keeps serving. The next turn is admitted only once
+  the net has taken the aborted turn's `turnAbort` (and, after a failure,
+  `turnFailed`), so one turn's abort never meets the next caller's input.
+  An abort that finds an input queued and no turn in flight withdraws that
+  input (`LlmAgent_WithdrawQueued`, `Wf_AbortQueued`,
+  `Wf_AbortQueuedResume`). The stock `LlmAgent` cancels the aborted turn's
+  in-flight model call or tool round, as ADK does, keeps the permit until
+  it lands, drops that late result, then hands the permit on
+  ([G1](https://github.com/debe/adk-libpetri/blob/main/docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn)).
+  A `PetriNet` cancels the aborted turn's node runs, bounds the wait for
+  them, and fails the turn rather than hang.
+- **Failures.** A transition failure fails the turn, and the runner signals
+  every abort place, then `turnFailed` (`TURN_FAILED`) for the part of the
+  net that failed: a mounted instance's own `inst/turnFailed` for its
+  transitions, the net's `turnFailed` for the rest (in a flat
+  `NetSpec.compose` whose `turnFailed` a composed part consumes, only when
+  that part failed: another part's failure only aborts; two parts that
+  consume it are refused, so mount or instantiate them). The
+  stock agents end a failed turn at once (`FailTurn`, `FailAborted`).
+- **A stream partial that cannot be sent is dropped** (logged, via
+  `LlmStreamingStep_unsentPartial`), and the stream goes on.
+- **Idle sessions are closed.** ADK has no session-end hook.
+  `SessionExecutorRegistry.strong_owned(idle_timeout=...)` (or
+  `finalizer_owned`) runs a sweeper that closes a runner no turn has used
+  for that long, once it rests at the marking it started from
+  (`PetriRunner.rests_as_started()`); the session's next turn starts a fresh
+  one. A runner whose marking holds state (one resumed from a checkpoint
+  always does) is checkpointed if the registry has a checkpoint store, and
+  otherwise kept, with one warning. A runner with an action in flight is not
+  idle. An idle run is saved as it rests and then ended, not drained, since
+  a pending timer never lets it drain; a timer that comes due in between
+  fires again after the session resumes (at least once, as for any
+  checkpoint). The registry a `PetriWorkflow` or `PetriNet` node makes for
+  itself uses 15 minutes; pass your own registry to choose.
+  `registry.using(...)` holds a runner for a turn, so a runner in use is
+  never idle, and `registry.get(key)` counts as a use.
+- **Closing is bounded.** `PetriRunner.close(timeout=30 s)` drains and kills
+  a run that does not end in time, with a warning. It returns whether the
+  run ended: `False` only if even the kill does not end it within a second
+  (a blocked synchronous action). The registry's close uses it.
+- **`eventOut` does not grow.** A runner built from a `NetSpec` adds
+  `PetriRunner_DrainEventOut`, which consumes each `eventOut` token once its
+  event is sent, unless the net itself reads `eventOut`. The proofs check
+  the net without the drain, where answers only pile up, so a bound proved
+  on `eventOut` holds for the running net.
+
+Known limit: answers are matched to turns by order, not by identity. If an
+aborted turn's in-flight work later fails, that failure is reported to the
+session's next turn.
 
 ## What is different from Java
 

@@ -19,7 +19,10 @@ release.
 3. `adk-libpetri verify FILE`. It proves each `prove:` claim and prints one
    `PROVEN`, `VIOLATED` or `UNKNOWN` line per claim, then an `under:` line
    naming the run the claim covers (`the first turn only`, `the first 2
-   turns only, ...`). A violated claim also prints its counterexample: the
+   turns only, ...`). With aborts arriving, a turn after an aborted (or
+   failed) one is not modelled (`no turn after an aborted one`): the model's
+   next input follows an answer. With a release place the next input follows
+   the release, also of a turn aborted after it. A violated claim also prints its counterexample: the
    transitions that fire, in order, and the marking after each step.
 4. Fix from the counterexample: find the step where the bad marking appears.
    That transition's arcs are the bug. Re-run `verify`. Exit code 0 means
@@ -115,11 +118,18 @@ transition, port, subnet or route label): `adk web` refuses the file.
 - After the answer, the invocation stays open until every node run started
   this turn has finished. A race's loser still completes.
 - Without `turn:` (below), a session's net serves one turn at a time; a
-  second invocation of the session waits. A node transition that fires between turns (a seeded
-  one, a timed one after the answer) keeps its tokens and runs in the next
-  turn's invocation.
+  second invocation of the session waits.
+- An invocation that is aborted or cancelled (ADK's stop button, a client
+  gone) aborts its turn: the runner signals `turnAbort` and each mount's own
+  `inst/turnAbort`, cancels the turn's node runs, and the session keeps
+  serving. A transition failure fails the turn and signals the same, then
+  `turnFailed` for the part that failed.
+- A node transition that fires between turns (a seeded one, a timed one
+  after the answer) keeps its tokens and runs in the next turn's
+  invocation.
 - A session's net lives across turns: a token left on a place is still
-  there next turn. Reset per-turn places in the transition that starts the
+  there next turn (`eventOut` aside: the runner consumes each answer once it
+  is sent, and the proofs check the net without that drain). Reset per-turn places in the transition that starts the
   turn. No transition may consume, read or inhibit `eventOut`: mark a place
   of your own next to it.
 - `turn: {release: turnReleased}` names a unit place that marks where the
@@ -130,12 +140,16 @@ transition, port, subnet or route label): `adk web` refuses the file.
   a turn's tail can answer after the next turn's. No transition may
   consume, read, inhibit or reset that place. The proofs then let the next
   input arrive after the release.
-- Prove `place_bound: {place: eventOut, bound: 1}`: a turn answers once.
+- Prove `place_bound: {place: eventOut, bound: 1}`: a turn answers once, in
+  the turns the proof covers (the first only, by default; the verdict's
+  `under:` line names them).
 - A session's net lives until its registry closes it. A net built by ADK's
-  loader keeps its own registry, closed when the node is collected (an
-  agent reloaded by `adk web`); until then every session it served keeps
-  its runner. Pass a registry to `PetriNet.from_config` or `serve_on` and
-  close sessions from a session-end hook to end them sooner.
+  loader keeps its own registry: it closes a session no turn has used for 15
+  minutes once its net rests at the marking it started from (a net that
+  holds state is kept, with one warning), and every runner when the node is
+  collected (an agent reloaded by `adk web`). Pass a registry to
+  `PetriNet.from_config` or `serve_on` to choose (`idle_timeout`, a
+  checkpoint store), or close sessions from a session-end hook.
 
 ## Actions
 
@@ -625,16 +639,25 @@ claims, then `answer_race`'s own claims on the child alone.
 
 | stock | ports (direction) | `from:` |
 |---|---|---|
-| `llm_agent` | `userIn` (in), `turnAbort` (in), `eventOut` (out), `transfer` (out) | an `LlmAgent`, required |
+| `llm_agent` | `userIn` (in), `turnAbort` (in), `turnFailed` (in), `eventOut` (out), `transfer` (out) | an `LlmAgent`, required |
 | `llm_step` | `llmRequest` (in), `llmResponse` (out) | an `LlmAgent`, required |
 | `tool_dispatch` | `toolCalls` (in), `toolResults` (out) | an `LlmAgent` whose tools run (optional) |
 | `router` | `llmResponse` (in), `toolCalls`, `transfer`, `eventOut` (out) | optional; names the author |
 
 `llm_agent` takes the agent's `model`, its `instruction` (a string) and
 its `tools`. Toolsets and instruction providers are rejected.
-Its `turnAbort` port fuses with the net's own `turnAbort` unless you bind
-it elsewhere, as does any mounted child's: the runner signals that place
-when a transition fails, so the subnet ends the turn instead of hanging.
+Each mount keeps its own `turnAbort` (`llm/turnAbort`), as does any
+mounted child: the runner signals it when the turn is aborted or a
+transition fails, so the subnet ends the turn instead of hanging. Leave it
+unbound (`turnAbort: turnAbort` means the same); bound to another place, it
+is that place, and your net decides when to abort. If your net puts down
+`turnAbort` itself (its own transition, or a child's out-port bound to it),
+or declares a port on it, the mounts' `turnAbort` (unbound or bound to it,
+port or not, and those of agents nested in a mounted child) is that place,
+as in 1.0, so your abort reaches them; with two such
+mounts, one abort reaches only one of them, so give each its own place. Never bind `turnFailed`:
+the loader refuses it, and the runner signals `llm/turnFailed` when the
+agent's own transitions fail.
 A turn the model ends with a transfer puts nothing on `eventOut`: bind
 `transfer` and answer it, as below.
 
@@ -696,12 +719,21 @@ prove:
   `deadlock_free` and `joined_or_dead_lettered` two (a first turn can
   leave the net unable to answer the next, or leave a late reply that
   arrives in the next); `--k N` sets N turns for every claim.
-  `place_bound: {place: eventOut, bound: 1}` then means one answer a turn.
+  `place_bound: {place: eventOut, bound: 1}` then means one answer a turn,
+  in the turns covered; the `under:` line says which.
 - **Environment places.** Every `env:` place gets at most k arrivals
   (exactly k for `deadlock_free` and `joined_or_dead_lettered`). A safety
-  claim also lets `turnAbort` arrive, since the runner signals it on any
-  failure or ADK abort; `deadlock_free` and `joined_or_dead_lettered`
+  claim also lets every `turnAbort` arrive (the net's own and each mount's
+  `inst/turnAbort`), since the runner signals them on any failure or ADK
+  abort, and every `turnFailed` it signals on a failure (the net's own and
+  each mount's `inst/turnFailed`); `deadlock_free` and `joined_or_dead_lettered`
   cover runs where nothing fails.
+- **Refused setups.** The loader refuses a run that would make a claim hold
+  by construction: an `arrivals` or `bounded` maximum of 0, an
+  `initial_marking` that closes an `env:` place with 0 tokens, an
+  `environment` that leaves out an `env:` place, and `--k` below 1. A net
+  whose turn can never start (a missing seed, say) is not refused: every
+  safety claim holds there, and only `deadlock_free` catches it.
 - `initial_marking` keeps all of that. An environment place it seeds is
   closed: `initial_marking: {userIn: 1}` covers that one input and no
   further turn.

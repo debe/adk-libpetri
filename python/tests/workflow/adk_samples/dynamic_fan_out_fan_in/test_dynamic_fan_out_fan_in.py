@@ -168,10 +168,11 @@ def test_proofs() -> None:
         "orchestrator keeps one output: place_bound(orchestrator/terminalOutput, 1)",
         "orchestrator runs serially: place_bound(orchestrator/idle, 1)",
         "deadlock_free",
+        "recovers from an abort: deadlock_free",
     }
     assert all(p.proven for p in proofs.values()), {k: p.result.verdict for k, p in proofs.items()}
     assert {p.label: p.kind for p in proofs.values()} == {
-        label: ("deadlock" if label == "deadlock_free" else "safety") for label in proofs
+        label: ("deadlock" if label.endswith("deadlock_free") else "safety") for label in proofs
     }
 
 

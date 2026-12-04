@@ -128,5 +128,5 @@ def test_every_safety_claim_and_deadlock_freedom_is_proven() -> None:
         "stream_sentence keeps one output: place_bound(stream_sentence/terminalOutput, 1)"
         in verdicts
     )
-    assert len(verdicts) == 3 + len(NODES) + 1
+    assert len(verdicts) == 3 + len(NODES) + 2
     assert all(v == "proven" for v in verdicts.values()), verdicts

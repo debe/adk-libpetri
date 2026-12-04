@@ -358,6 +358,67 @@ class PetriRunnerTest {
         egress.assertComplete();
     }
 
+    /**
+     * A net that ends its run on its first event, {@code EVENT_OUT} declared
+     * terminal. The runner's egress drain would put an input arc on that
+     * place, which libpetri rejects (EXEC-042), so the net runs as given.
+     */
+    @Test
+    void a_net_with_a_terminal_event_out_starts_and_ends_on_its_first_event() throws Exception {
+        var net = PetriNet.builder("one-shot")
+                .compose(LlmAgentSubnet.DEF)
+                .terminal(AdkColours.EVENT_OUT)
+                .build()
+                .bindActions(LlmAgentSubnet.actionBindings(
+                        scriptedLlm(textResponse("only")),
+                        LlmAgentSubnet.Config.builder("agent", "fake-model")
+                                .dispatchExecutor(EXECUTOR).build()));
+        var runner = newRunner(net);
+        assertThat(runner.net().transitions().stream().map(Transition::name))
+                .doesNotContain(PetriRunner.DRAIN_EVENT_OUT);
+
+        TestSubscriber<Event> egress = runner.adkEvents().test();
+        runner.inject(AdkColours.USER_IN, userMessage("hello")).get(1, TimeUnit.SECONDS);
+
+        assertThat(runner.awaitTermination(Duration.ofSeconds(2))).isTrue();
+        assertThat(runner.terminationReason())
+                .isEqualTo(org.libpetri.runtime.TerminationReason.TERMINAL);
+        egress.awaitDone(2, TimeUnit.SECONDS);
+        egress.assertValue(e -> "only".equals(e.content().get().text()));
+    }
+
+    /**
+     * Every firing's execution context carries the run's own executor, which
+     * the stock agents keep their per-run state by (one bound net serves many
+     * sessions), and the caller's provider still contributes its entries.
+     */
+    @Test
+    void every_firing_carries_its_run_s_executor_beside_the_caller_s_context() throws Exception {
+        var seen = new java.util.concurrent.CompletableFuture<List<Object>>();
+        var net = PetriNet.builder("probe")
+                .place(AdkColours.USER_IN)
+                .transition(Transition.builder("Probe_Take")
+                        .inputs(Arc.In.one(AdkColours.USER_IN))
+                        .action(ctx -> {
+                            ctx.input(AdkColours.USER_IN);
+                            seen.complete(List.of(
+                                    ctx.executionContext(org.libpetri.runtime.PetriNetExecutor.class),
+                                    ctx.executionContext(String.class)));
+                            return java.util.concurrent.CompletableFuture.completedFuture(null);
+                        })
+                        .build())
+                .build();
+        try (var runner = PetriRunner.builder(net)
+                .environmentPlace(AdkColours.USER_IN)
+                .executionContextProvider((t, consumed) -> Map.of(String.class, "caller's"))
+                .orchestratorExecutor(EXECUTOR)
+                .start()) {
+            runner.inject(AdkColours.USER_IN, userMessage("probe")).get(2, TimeUnit.SECONDS);
+            assertThat(seen.get(2, TimeUnit.SECONDS))
+                    .containsExactly(runner.executor(), "caller's").inOrder();
+        }
+    }
+
     private static PetriRunner newRunner(PetriNet net) {
         return PetriRunner.builder(net)
                 .environmentPlace(AdkColours.USER_IN)

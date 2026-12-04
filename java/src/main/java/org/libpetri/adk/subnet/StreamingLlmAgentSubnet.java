@@ -29,8 +29,10 @@ import org.libpetri.runtime.PetriNetExecutor;
  * SSE counterpart of {@link LlmAgentSubnet}: the same stock LLM↔tool
  * feedback loop and turn permit, but composed with
  * {@link LlmStreamingStepSubnet} so LLM chunks can surface as partial ADK
- * {@link com.google.adk.events.Event}s. An abort also resets the stream's
- * queued chunks.
+ * {@link com.google.adk.events.Event}s. An aborted turn's stream may still be
+ * running: its late chunks are dropped as they land ({@code DropLateChunk}),
+ * and the permit is handed on once its terminal chunk has been dropped too
+ * (see {@link LlmAgentSubnet}'s abort section).
  *
  * <p>Wire it through {@link #runnerFactory}, which hands {@code PetriAgent}
  * one runner per session, each with its own executor reference, actions bound
@@ -179,11 +181,13 @@ public final class StreamingLlmAgentSubnet {
                         + " which does");
 
         var agentConfig = agentConfig(config);
+        // One record of the turn's work in flight, which AbortTurn cancels.
+        var inflight = new InFlight();
         return SubnetActions.bind(DEF, SubnetActions.merge(
-                LlmStreamingStepSubnet.actionBindings(baseLlm, streamingCfg(config)),
+                LlmStreamingStepSubnet.actionBindings(baseLlm, streamingCfg(config), inflight),
                 ToolDispatchSubnet.actionBindings(
-                        config.tools(), config.toolContext(), config.dispatchExecutor()),
-                LlmAgentSubnet.ownActions(agentConfig)));
+                        config.tools(), config.toolContext(), config.dispatchExecutor(), inflight),
+                LlmAgentSubnet.ownActions(agentConfig, LlmStreamingStepSubnet.DEF, inflight)));
     }
 
     /**
@@ -192,7 +196,8 @@ public final class StreamingLlmAgentSubnet {
      * it, applies {@code customize} to a new builder for that session, then
      * declares {@link AdkColours#USER_IN} and
      * {@link LlmStreamingStepSubnet.Places#CHUNK} as environment places
-     * ({@code PetriRunner} adds {@link AdkColours#TURN_ABORT} and seeds the
+     * ({@code PetriRunner} adds {@link AdkColours#TURN_ABORT} and
+     * {@link AdkColours#TURN_FAILED} and seeds the
      * {@link AdkColours#TURN_PERMIT} itself), registers the reference via
      * {@link PetriRunner.Builder#deferredExecutorRef(AtomicReference)}, and
      * starts the runner.

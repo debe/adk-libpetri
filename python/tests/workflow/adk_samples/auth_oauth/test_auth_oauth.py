@@ -155,6 +155,7 @@ def test_default_compile_makes_the_auth_gated_node_interruptible() -> None:
         "Wf_ResumeMatch",
         "Wf_DropResume",
         f"Wf_{NODE}_ResumeRun",
+        "Wf_AbortQueuedResume",
     ]
 
 

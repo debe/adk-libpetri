@@ -29,7 +29,7 @@ import contextlib
 import hashlib
 import threading
 import weakref
-from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator
 from typing import TYPE_CHECKING, Any, Self
 
 from google.adk.workflow import BaseNode
@@ -37,9 +37,10 @@ from pydantic import PrivateAttr
 
 from ._aio import HotStream, OrchestratorLoop
 from .bridge.per_session import NodeEventStore, for_session
+from .runner.checkpoint_store import Checkpoint
 from .runner.petri_runner import Builder, PetriRunner
 from .runner.session_key import SessionKey
-from .runner.session_registry import SessionExecutorRegistry
+from .runner.session_registry import NODE_IDLE_TIMEOUT, UNRESTORABLE, SessionExecutorRegistry
 from .runner.turn import abort_turns_on_failure, run_turn
 
 if TYPE_CHECKING:
@@ -63,16 +64,25 @@ def _close_all_quietly(registry: SessionExecutorRegistry) -> None:
 
     def close() -> None:
         with contextlib.suppress(Exception):
-            registry.close_all()
+            if registry.checkpoints is None:
+                # Nothing is saved and nobody serves these sessions again: end
+                # every run at once, not one drain (up to 30 s) after another.
+                registry._kill_all()  # pyright: ignore[reportPrivateUsage]
+            else:
+                registry.close_all()
 
-    threading.Thread(target=close, name="petri-net-node-collected", daemon=True).start()
+    # Not a daemon: a node collected as the process exits would otherwise have
+    # its runners torn down by interpreter shutdown, mid-close. Without a
+    # checkpoint store the runs are killed, and a run that does not end on the
+    # kill (a blocked synchronous action) is waited on for a second at most.
+    threading.Thread(target=close, name="petri-net-node-collected").start()
 
 
 class NetNodeBase(BaseNode):
     """A ``BaseNode`` served by one long-lived net per session (internal base)."""
 
     _registry: SessionExecutorRegistry = PrivateAttr(
-        default_factory=SessionExecutorRegistry.strong_owned
+        default_factory=lambda: SessionExecutorRegistry.strong_owned(idle_timeout=NODE_IDLE_TIMEOUT)
     )
     _orchestrator: OrchestratorLoop | None = PrivateAttr(default=None)
     _event_store: NodeEventStore | None = PrivateAttr(default=None)
@@ -137,7 +147,7 @@ class NetNodeBase(BaseNode):
         if registry is None:
             if self._finalizer is not None:
                 return  # the node's own registry already
-            registry = SessionExecutorRegistry.strong_owned()
+            registry = SessionExecutorRegistry.strong_owned(idle_timeout=NODE_IDLE_TIMEOUT)
             self._own_registry(registry)
         else:
             if self._finalizer is not None:
@@ -205,36 +215,63 @@ class NetNodeBase(BaseNode):
         """Seed tokens per place of a new session's net."""
         return {}
 
-    def _session_event_store(self, key: SessionKey) -> EventStoreProtocol | None:
+    def _session_event_store(
+        self, key: SessionKey, counts: dict[str, int] | None = None
+    ) -> EventStoreProtocol | None:
         """The node's event store, or its link for ``key`` if it keeps one per session
-        (:class:`~adk_libpetri.bridge.PerSessionEventStore`, as ``MarkingTraces`` is)."""
-        return for_session(self._event_store, key, self._initial_counts())
+        (:class:`~adk_libpetri.bridge.PerSessionEventStore`, as ``MarkingTraces`` is),
+        seeded with ``counts`` (the net's initial counts by default)."""
+        return for_session(
+            self._event_store, key, self._initial_counts() if counts is None else counts
+        )
 
     async def _start_runner(self, key: SessionKey) -> PetriRunner:
         scope = self._new_scope()
-        store = self._session_event_store(key)
+        # An idle sweep checkpoints a net that holds state before closing it:
+        # the session resumes from there, and its trace starts from that marking.
+        checkpoints = self._registry.checkpoints
+        saved = checkpoints.load(key) if checkpoints is not None else None
+        counts = {p: len(ts) for p, ts in saved.items() if ts} if saved is not None else None
+        store = self._session_event_store(key, counts)
         builder = self._runner_builder(scope, store).orchestrator(self.orchestrator)
+        if saved is not None:
+            builder = builder.restore_checkpoint(saved)
         runner = await builder.astart()
         runner.attachments[SCOPE_ATTACHMENT] = scope
+        runner.attachments[UNRESTORABLE] = self._unrestorable
         return runner
 
-    async def _session_runner(self, ctx: Any) -> PetriRunner:
-        """This invocation's session runner, started on first use."""
+    def _unrestorable(self, marking: Checkpoint) -> str | None:
+        """Why a run at ``marking`` could not resume from a checkpoint, or
+        ``None`` (the registry's ``UNRESTORABLE``)."""
+        return None
+
+    @contextlib.asynccontextmanager
+    async def _session_runner(self, ctx: Any) -> AsyncGenerator[PetriRunner]:
+        """This invocation's session runner, started on first use and held for
+        the body: an idle sweep never closes a runner a turn uses."""
         ic = ctx.get_invocation_context()
         key = self.session_key(ic.session)
-        runner = await self._registry.aget_or_create(key, self._start_runner)
-        abort_turns_on_failure(runner)
-        return runner
+        async with self._registry.using(key, self._start_runner) as runner:
+            abort_turns_on_failure(runner)
+            yield runner
 
-    async def _open_turn(self, ctx: Any) -> tuple[PetriRunner, TurnScope]:
-        """The session's runner, with its scope pointed at this invocation."""
-        runner = await self._session_runner(ctx)
-        scope: TurnScope = runner.attachments[SCOPE_ATTACHMENT]
-        scope.ctx = ctx
-        scope.loop = asyncio.get_running_loop()
-        # As Workflow does: child events are attributed to this node.
-        ctx.event_author = self.name
-        return runner, scope
+    @contextlib.asynccontextmanager
+    async def _open_turn(self, ctx: Any) -> AsyncGenerator[tuple[PetriRunner, TurnScope]]:
+        """The session's runner, with its scope pointed at this invocation.
+
+        Waits for the session's earlier invocations first (``TurnScope.gate``):
+        the net serves one turn at a time, and its actions run in the bound
+        invocation, so a second one must not rebind the scope under the first.
+        """
+        async with self._session_runner(ctx) as runner:
+            scope: TurnScope = runner.attachments[SCOPE_ATTACHMENT]
+            async with scope.gate.turn():
+                scope.ctx = ctx
+                scope.loop = asyncio.get_running_loop()
+                # As Workflow does: child events are attributed to this node.
+                ctx.event_author = self.name
+                yield runner, scope
 
     @staticmethod
     def _turn(
@@ -243,6 +280,7 @@ class NetNodeBase(BaseNode):
         inject: Callable[[], bool],
         egress: HotStream[Any] | None = None,
         relay: Callable[[Any], bool] | None = None,
+        before_abort: Callable[[], Awaitable[None] | None] | None = None,
     ) -> AsyncGenerator[Any, None]:
         ic = ctx.get_invocation_context()
         return run_turn(
@@ -252,6 +290,7 @@ class NetNodeBase(BaseNode):
             abort_signal=ic._abort_signal,  # private; pinned by tests/test_adk_seams.py
             egress=egress,
             relay=relay,
+            before_abort=before_abort,
         )
 
     # -- the result ------------------------------------------------------------

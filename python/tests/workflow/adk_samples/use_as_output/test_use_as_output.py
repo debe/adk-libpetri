@@ -149,7 +149,11 @@ def test_every_workflow_claim_is_proven() -> None:
         "orchestrate runs serially: place_bound(orchestrate/idle, 1)",
         "finalize runs serially: place_bound(finalize/idle, 1)",
         "deadlock_free",
+        "recovers from an abort: deadlock_free",
     }
     assert {label for label, p in proofs.items() if not p.proven} == set()
-    assert {label for label, p in proofs.items() if p.kind != "safety"} == {"deadlock_free"}
+    assert {label for label, p in proofs.items() if p.kind != "safety"} == {
+        "deadlock_free",
+        "recovers from an abort: deadlock_free",
+    }
     assert proofs["deadlock_free"].kind == "deadlock"

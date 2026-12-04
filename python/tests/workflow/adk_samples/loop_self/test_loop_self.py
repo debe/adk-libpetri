@@ -270,7 +270,10 @@ def test_proofs(monkeypatch: pytest.MonkeyPatch, budget: int | None) -> None:
     assert by_kind["route coverage"] == {
         "route coverage: unreachable(['wf/guess_number/unmatched'])": "violated"
     }
-    assert by_kind["deadlock"] == {"deadlock_free": "proven"}
+    assert by_kind["deadlock"] == {
+        "deadlock_free": "proven",
+        "recovers from an abort: deadlock_free": "proven",
+    }
     # guess_number routes back to itself: no terminal node, no terminal claim.
     assert set(by_kind["safety"]) == {
         "one turn at a time: place_bound(turnActive, 1)",

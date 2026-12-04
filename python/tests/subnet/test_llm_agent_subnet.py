@@ -10,6 +10,7 @@ cases drive ``lp.start_async`` directly with the same env places and inject
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import itertools
 from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
@@ -30,7 +31,7 @@ from adk_libpetri.subnet import llm_agent as LA
 from adk_libpetri.subnet import llm_step, router, tool_dispatch
 from support.fake_llm import ScriptedLlm, call, text, transfer
 
-ENV = lp.ExecutorOptions(environment_places=(C.USER_IN.name, C.TURN_ABORT.name))
+ENV = lp.ExecutorOptions(environment_places=(C.USER_IN.name, C.TURN_ABORT.name, C.TURN_FAILED.name))
 
 
 # ============================================================
@@ -240,7 +241,7 @@ async def test_transfer_to_agent_routes_to_transfer_output_port() -> None:
 
 def test_subnet_interface_exposes_public_agent_ports() -> None:
     port_names = sorted(p.name for p in LA.DEF.ports)
-    assert port_names == ["eventOut", "transfer", "turnAbort", "userIn"]
+    assert port_names == ["eventOut", "transfer", "turnAbort", "turnFailed", "userIn"]
 
 
 def test_subnet_def_contains_owned_and_composed_transitions() -> None:
@@ -327,6 +328,7 @@ async def test_an_input_that_arrives_mid_turn_waits_for_that_turn_to_end() -> No
         LA.REASK_BUDGET.name: [None],
         LA.CONVERSATION.name: [LA.Conversation((user1,))],
         LA.TURN_ACTIVE.name: [None],
+        LA.STEP_BUSY.name: [None],
     }
     marking = await lp.run_async(net, initial=mid_turn_one)
 
@@ -388,21 +390,22 @@ async def test_overlapping_turns_on_a_running_net_each_keep_their_own_conversati
     assert requests[2].contents == [user2]
 
 
-async def test_a_turn_abort_clears_a_failed_turn_and_the_next_input_runs() -> None:
+async def test_a_turn_failure_ends_the_turn_and_the_next_input_runs() -> None:
     """A model error with no recovery callback fails its transition, which
     consumes its inputs and produces nothing, so the turn holds the permit with
-    nothing left to end it. A TURN_ABORT clears the turn and returns the
-    permit, and the next input runs with a fresh conversation."""
+    nothing left to end it. The failure signals (TURN_ABORT, then TURN_FAILED)
+    clear the turn and return the permit, and the next input runs with a
+    fresh conversation."""
     llm = ScriptedLlm.of(RuntimeError("model exploded"), text("recovered"))
     config = LA.Config(name="agent", model="fake-model")
 
-    await assert_abort_recovers(llm, config, llm_step.Transitions.ON_MODEL_ERROR)
+    await assert_failure_recovers(llm, config, llm_step.Transitions.ON_MODEL_ERROR)
 
 
-async def test_a_turn_abort_clears_a_turn_that_failed_in_its_tool_loop() -> None:
+async def test_a_turn_failure_in_the_tool_loop_ends_the_turn() -> None:
     """The same recovery from a failure in the middle of the tool loop, where
     the turn has a conversation and budget on the places: the tool context
-    supplier throws, so dispatch fails. The abort resets both, and the next
+    supplier throws, so dispatch fails. The failure signals reset both, and the next
     turn starts with its own."""
     llm = ScriptedLlm.of(call("t", call_id="c1"), text("recovered"))
     tool = FakeTool("t", lambda args: {})
@@ -417,12 +420,12 @@ async def test_a_turn_abort_clears_a_turn_that_failed_in_its_tool_loop() -> None
         name="agent", model="fake-model", tools={"t": tool}, tool_context_supplier=tool_context
     )
 
-    await assert_abort_recovers(llm, config, tool_dispatch.Transitions.DISPATCH)
+    await assert_failure_recovers(llm, config, tool_dispatch.Transitions.DISPATCH)
 
 
 async def test_a_turn_abort_with_no_turn_in_flight_is_dropped() -> None:
-    """An abort with no turn in flight is dropped, not kept for the next turn
-    and not turned into a second permit."""
+    """An abort with no turn in flight and nothing queued is dropped, not kept
+    for the next turn and not turned into a second permit."""
     llm = ScriptedLlm.of(text("fine"))
     config = LA.Config(name="agent", model="fake-model")
     net = LA.DEF.build(LA.action_bindings(llm, config))
@@ -430,6 +433,7 @@ async def test_a_turn_abort_with_no_turn_in_flight_is_dropped() -> None:
     handle, done = lp.start_async(net, initial={C.TURN_PERMIT.name: [None]}, options=ENV)
     try:
         assert handle.inject(C.TURN_ABORT.name, None)
+        await until(lambda m: m.count(C.TURN_ABORT.name) == 0, handle)
         assert handle.inject(C.USER_IN.name, user_message("go"))
         marking = await until(lambda m: m.count(C.EVENT_OUT.name) >= 1, handle)
         assert text_of(marking.tokens(C.EVENT_OUT.name)[0]) == "fine"
@@ -439,10 +443,12 @@ async def test_a_turn_abort_with_no_turn_in_flight_is_dropped() -> None:
         await done
 
 
-async def test_a_stale_turn_abort_in_the_same_pass_as_an_input_does_not_abort_it() -> None:
-    """A stale abort that lands in the same pass as an input, with the permit at
-    rest, is dropped before the input starts its turn."""
-    llm = ScriptedLlm.of(text("fine"))
+async def test_an_abort_in_the_same_pass_as_its_input_withdraws_it() -> None:
+    """An abort that finds an input waiting and no turn in flight is that
+    input's own: the adapters signal a turn's abort only once every earlier
+    abort was taken. The input goes with it, even in the pass it landed in,
+    so no turn starts with nobody waiting for it."""
+    llm = ScriptedLlm.of(text("nobody asked"))
     config = LA.Config(name="agent", model="fake-model")
     net = LA.DEF.build(LA.action_bindings(llm, config))
     initial = {
@@ -453,10 +459,49 @@ async def test_a_stale_turn_abort_in_the_same_pass_as_an_input_does_not_abort_it
 
     marking = await lp.run_async(net, initial=initial)
 
-    answers = marking.tokens(C.EVENT_OUT.name)
-    assert len(answers) == 1
-    assert text_of(answers[0]) == "fine"
+    assert llm.requests == []
+    assert not marking.tokens(C.EVENT_OUT.name)
     assert resting_tokens(marking, C.EVENT_OUT.name) == {C.TURN_PERMIT.name: 1}
+
+
+async def test_an_abort_of_an_input_queued_behind_an_aborting_turn_withdraws_it() -> None:
+    """Turn 1 is aborted mid model call and keeps the permit until its late
+    answer lands (the call ignores the abort's cancel). Turn 2's input waits
+    for it, and turn 2 is aborted too: its input goes, so it never answers
+    turn 3 (the review's off-by-one)."""
+    import threading
+
+    release = threading.Event()  # set from the test's loop, read on the orchestrator's
+
+    async def slow(request: Any) -> Any:
+        while not release.is_set():
+            with contextlib.suppress(asyncio.CancelledError):  # finishes despite the cancel
+                await asyncio.sleep(0.01)
+        return text("turn-1 late answer")
+
+    llm = ScriptedLlm.of(slow, text("turn-3 answer"))
+    config = LA.Config(name="agent", model="fake-model")
+    net = LA.DEF.build(LA.action_bindings(llm, config))
+
+    handle, done = lp.start_async(net, initial={C.TURN_PERMIT.name: [None]}, options=ENV)
+    try:
+        assert handle.inject(C.USER_IN.name, user_message("turn 1"))
+        await until_true(lambda: len(llm.requests) == 1)
+        assert handle.inject(C.TURN_ABORT.name, None)
+        await until(lambda m: m.count(LA.ABORTED.name) == 1, handle)
+        assert handle.inject(C.USER_IN.name, user_message("turn 2"))
+        await until(lambda m: m.count(C.USER_IN.name) == 1, handle)
+        assert handle.inject(C.TURN_ABORT.name, None)
+        await until(lambda m: m.count(C.USER_IN.name) == 0, handle)
+        release.set()
+        await await_resting(handle, {C.TURN_PERMIT.name: 1})
+        assert handle.inject(C.USER_IN.name, user_message("turn 3"))
+        marking = await until(lambda m: m.count(C.EVENT_OUT.name) >= 1, handle)
+        assert [text_of(e) for e in marking.tokens(C.EVENT_OUT.name)] == ["turn-3 answer"]
+    finally:
+        handle.drain()
+        await done
+    assert [r.contents[-1].parts[0].text for r in llm.requests] == ["turn 1", "turn 3"]
 
 
 async def test_an_instantiated_agent_needs_its_prefixed_permit_seeded() -> None:
@@ -502,11 +547,12 @@ async def test_an_instantiated_agent_needs_its_prefixed_permit_seeded() -> None:
         await done
 
 
-async def assert_abort_recovers(
+async def assert_failure_recovers(
     llm: ScriptedLlm, config: LA.Config, failing_transition: str
 ) -> None:
     """Drives one failing turn and one recovering turn on a running net,
-    signalling the abort the way ``PetriAgent`` does: on the failure."""
+    signalling TURN_ABORT and TURN_FAILED the way ``PetriAgent`` does: on the
+    failure."""
     net = LA.DEF.build(LA.action_bindings(llm, config))
     user1 = user_message("fails")
     user2 = user_message("recovers")
@@ -526,6 +572,7 @@ async def assert_abort_recovers(
         assert wedged.count(C.TURN_PERMIT.name) == 0
 
         assert handle.inject(C.TURN_ABORT.name, None)
+        assert handle.inject(C.TURN_FAILED.name, None)
         marking = await until(lambda m: m.count(C.EVENT_OUT.name) >= 1, handle)
         assert text_of(marking.tokens(C.EVENT_OUT.name)[0]) == "recovered"
         await await_resting(handle, {C.TURN_PERMIT.name: 1})
@@ -666,3 +713,87 @@ async def test_the_composite_forwards_the_configured_tool_context_supplier() -> 
     )
     await run(ScriptedLlm.of(call("t"), text("done")), forwarding, user_message("go"))
     assert tool.contexts == [marker]
+
+
+async def test_one_binding_map_serves_two_sessions_and_an_abort_stays_in_its_own() -> None:
+    """A binding map may serve many sessions (the multi-agent demo shares one):
+    an abort cancels only the work of the net it lands in."""
+    release = asyncio.Event()
+    entered: dict[str, asyncio.Event] = {"A": asyncio.Event(), "B": asyncio.Event()}
+
+    async def answer(request: Any) -> Any:
+        who = request.contents[-1].parts[0].text
+        entered[who].set()
+        await release.wait()
+        return text(f"{who} answer")
+
+    shared = LA.action_bindings(
+        ScriptedLlm.of(answer, answer), LA.Config(name="agent", model="fake-model")
+    )
+    ha, da = lp.start_async(LA.DEF.build(shared), initial={C.TURN_PERMIT.name: [None]}, options=ENV)
+    hb, db = lp.start_async(LA.DEF.build(shared), initial={C.TURN_PERMIT.name: [None]}, options=ENV)
+    try:
+        assert hb.inject(C.USER_IN.name, user_message("B"))
+        await asyncio.wait_for(entered["B"].wait(), 5)
+        assert ha.inject(C.USER_IN.name, user_message("A"))
+        await asyncio.wait_for(entered["A"].wait(), 5)
+        assert ha.inject(C.TURN_ABORT.name, None)  # session A's caller left
+        await await_resting(ha, {C.TURN_PERMIT.name: 1})
+        release.set()
+        marking = await until(lambda m: m.count(C.EVENT_OUT.name) >= 1, hb)
+        assert [text_of(e) for e in marking.tokens(C.EVENT_OUT.name)] == ["B answer"]
+    finally:
+        ha.drain()
+        hb.drain()
+        await da
+        await db
+
+
+async def test_two_instances_of_one_bound_agent_abort_apart() -> None:
+    """One bound SubnetDef instantiated twice in one net: aborting one
+    instance cancels only that instance's work."""
+    release = asyncio.Event()
+    entered: dict[str, asyncio.Event] = {"to a": asyncio.Event(), "to b": asyncio.Event()}
+
+    async def answer(request: Any) -> Any:
+        who = request.contents[-1].parts[0].text
+        entered[who].set()
+        await release.wait()
+        return text(f"{who} answer")
+
+    config = LA.Config(name="agent", model="fake-model")
+    bound = LA.DEF.subnet_def(LA.action_bindings(ScriptedLlm.of(answer, answer), config))
+
+    def ports(p: str) -> dict[str, lp.Place]:
+        return {
+            "userIn": lp.Place(f"{p}In"),
+            "turnAbort": lp.Place(f"{p}Abort"),
+            "turnFailed": lp.Place(f"{p}Failed"),
+            "eventOut": lp.Place(f"{p}Out"),
+            "transfer": lp.Place(f"{p}Transfer"),
+        }
+
+    net = (
+        lp.NetBuilder("host")
+        .compose_instance(bound.instantiate("a"), ports("a"))
+        .compose_instance(bound.instantiate("b"), ports("b"))
+        .build()
+    )
+    env = lp.ExecutorOptions(
+        environment_places=("aIn", "aAbort", "aFailed", "bIn", "bAbort", "bFailed")
+    )
+    seed = {f"a/{C.TURN_PERMIT.name}": [None], f"b/{C.TURN_PERMIT.name}": [None]}
+    handle, done = lp.start_async(net, initial=seed, options=env)
+    try:
+        assert handle.inject("aIn", user_message("to a"))
+        assert handle.inject("bIn", user_message("to b"))
+        await asyncio.wait_for(entered["to a"].wait(), 5)
+        await asyncio.wait_for(entered["to b"].wait(), 5)
+        assert handle.inject("aAbort", None)  # only a's caller left
+        await until(lambda m: m.count(f"a/{C.TURN_PERMIT.name}") == 1, handle)
+        release.set()
+        marking = await until(lambda m: m.count("bOut") >= 1, handle)
+        assert [text_of(e) for e in marking.tokens("bOut")] == ["to b answer"]
+    finally:
+        handle.drain()
+        await done

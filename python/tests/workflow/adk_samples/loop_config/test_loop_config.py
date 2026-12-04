@@ -304,4 +304,5 @@ def test_proofs(opts: dict[str, Any]) -> None:
         ),
         "route_headline runs serially: place_bound(route_headline/idle, 1)": ("safety", True),
         "deadlock_free": ("deadlock", True),
+        "recovers from an abort: deadlock_free": ("deadlock", True),
     }

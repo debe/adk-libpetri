@@ -17,16 +17,21 @@ Requirement -> the tests that cover it in each port. Paths are relative to
 | all SUB structure | `spec/SpecFixturesTest` | `conformance/test_net_fixtures.py` |
 | RUN-001..008 | `runner/PetriRunnerTest`, `bridge/EventStoreToFlowableBridgeTest` | `runner/test_petri_runner.py`, `bridge/test_event_store_bridge.py`, `test_aio.py` |
 | RUN-006..007 | `runner/SessionCheckpointTest` | `runner/test_session_checkpoint.py` |
-| AGT-001..004 | `runner/PetriAgentIntegrationTest` | `runner/test_petri_agent_integration.py` |
+| RUN-009 | `runner/PetriAgentTurnsTest` (`a_long_session_keeps_no_sent_events`) | `runner/test_petri_runner.py` (`test_a_specs_net_drains_event_out_unless_it_reads_it`), `runner/test_petri_agent_turns_live.py` |
+| RUN-010 | (Python only) | `runner/test_session_idle.py` |
+| AGT-001..004 | `runner/PetriAgentIntegrationTest` | `runner/test_petri_agent_integration.py`, `runner/test_failure_scope.py` (per-instance `turnFailed`) |
 | AGT-002 (SSE) | `runner/PetriAgentSseTest` | `runner/test_petri_agent_sse.py` |
 | AGT-005 | `bridge/OtelEventStoreTest`, `demos/MultiAgentDemoTest` | `bridge/test_otel_event_store.py`, `demos/test_multi_agent_demo.py` |
 | AGT-006 | `runner/PetriAgentLiveTest`, `runner/BidiPetriAgentTest` | `runner/test_petri_agent_live.py`, `runner/test_bidi_petri_agent.py` |
 | AGT-007 | (Python only) | `runner/test_petri_agent_integration.py` (Workflow node) |
+| AGT-008 | `runner/PetriAgentTurnsTest`, `runner/TurnGateTest` | `runner/test_petri_agent_turns_live.py`, `workflow/test_turns_live.py`, `net/test_turns.py` |
 | REG-001..006 | `runner/SessionExecutorRegistryTest`, `runner/SessionExecutorRegistryStrongOwnedTest`, `runner/SessionCheckpointTest` | `runner/test_session_registry_finalizer_owned.py`, `runner/test_session_registry_strong_owned.py`, `runner/test_session_checkpoint.py` |
-| VER-001..006 | `verify/StockSubnetProofsTest` | `verify/test_stock_subnet_proofs.py` |
+| REG-007 | (Python only) | `runner/test_session_idle.py` |
+| VER-001..006, 008 | `verify/StockSubnetProofsTest` | `verify/test_stock_subnet_proofs.py` |
 | VER-007 | `verify/AdkNetInvariantsTest` | `verify/test_adk_net_invariants.py` |
 | WF-001 | (Python only) | `workflow/test_runtime_parity.py`, `workflow/adk_samples/*` (ADK's own samples) |
 | WF-002..005, 007..009 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
+| WF-011 | (Python only) | `workflow/test_turns_live.py`, `workflow/test_abort_queued_resume.py` |
 | WF-010 | (Python only) | `workflow/adk_samples/loop_config/test_petri_yaml.py` |
 | WF-006 | (Python only) | `workflow/test_runtime_parity.py::test_request_input_interrupts_and_resumes_like_adk` |
 | NET-001 | (Python only) | `net/test_yaml_nets.py` |

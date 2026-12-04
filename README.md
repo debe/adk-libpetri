@@ -55,8 +55,8 @@ runner = InMemoryRunner(node=PetriWorkflow.from_compiled(compiled, orchestrator=
 retries, concurrency, interrupts, the turn), and each ADK node still runs
 through ADK's own node runner inside the invocation. The proofs add what a
 graph leaves to the runtime: one turn at a time per session, at most one
-terminal output, every node serial, no stuck turn (not claimed when a node
-can be interrupted) and, with
+terminal output, every node serial, no stuck turn, also after an abort (not
+claimed when a node can be interrupted) and, with
 `back_edge_budget`, a bounded loop
 ([ADR 0007](docs/adr/0007-compiled-workflow-back-edge-budgets.md)).
 
@@ -129,8 +129,8 @@ runner = InMemoryRunner(agent=PetriAgent.builder("my_agent", registry, start).bu
 # session-end hook: await registry.aclose(SessionKey.of(session))
 ```
 
-CI proves this subnet serves one turn at a time and its re-ask budget never
-stacks
+CI proves this subnet serves one turn at a time, recovers from an abort at
+any point, and its re-ask budget never stacks
 ([G1](docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn),
 [G2](docs/guarantees.md#g2-bounded-autonomous-loops-reask-budget)).
 
@@ -140,7 +140,7 @@ stacks
 pip install adk-libpetri
 ```
 
-Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.3,<9`. Proofs need a `z3`
+Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.3.1,<9`. Proofs need a `z3`
 binary (4.8+) on `PATH`; the runtime does not. From a clone, verify the
 figure's naive race:
 
@@ -171,7 +171,7 @@ produced it ([ADR 0009](docs/adr/0009-web-ui-and-builder-assistant.md)).
 | Guarantee | How the net holds it | In ADK today | Status |
 |---|---|---|---|
 | [One turn in flight per session](docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn) | A seeded turn permit | Python's `Workflow` does not model it; Java's `Runner` does not serialise a session | Proven |
-| [Every input gets one outcome; a failure at any step is recovered](docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn) | `AbortTurn`, `DropAbort` | Not modelled | Proven |
+| [Every input gets one outcome; an abort or a failure at any step is recovered](docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn) | An aborted turn keeps the permit until its late work is dropped; a failed one returns it at once | Not modelled | Proven |
 | [The re-ask budget never stacks](docs/guarantees.md#g2-bounded-autonomous-loops-reask-budget) | Priority plus an inhibitor on the budget | `max_llm_calls` ends the invocation | Proven |
 | [An unknown transfer target becomes a typed error](docs/guarantees.md#g3-typed-fallbacks-no-dead-letters) | An xor with an `_unknown` branch | Python: a `ValueError`; Java: a no-op | Proven, ADK side pinned by a test |
 | [One commit per turn: race, quorum, optimistic commit](docs/guarantees.md#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) | A consumed permit, `exactly: 3`, an xor verdict | Python: a join waits for every branch, and losers are not cancelled; Java: the first escalation wins | Proven, ADK side pinned by a test |
@@ -220,6 +220,11 @@ adapters, and the dev UI.
   them into OpenTelemetry spans).
 
   <img src="docs/assets/ingress-egress.svg" alt="Ingress and egress: typed env places (userIn, turnAbort, chunk, scrollIn, voice-activity edges, your own typed place) feed one net per session; eventOut feeds the event-store bridge, which emits ADK events to the agent adapter and the ADK Runner, signals failures that abort the turn, and passes every net event down a decorator chain of event stores" width="760">
+- **A session's turns wait for each other.** The adapters admit one turn per
+  session at a time, in arrival order. An invocation that goes away before
+  its answer (ADK's stop button, a client gone, a disposed Java `Flowable`)
+  aborts its turn, and the session keeps serving
+  ([G1](docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn)).
 - **Three seams, no patches.** `PetriWorkflow` and `PetriNet` are ADK
   `BaseNode`s, so they serve as a root and nest inside another `Workflow`.
   `PetriAgent` is a `BaseAgent`. `BidiPetriAgent.bridge` *(experimental)*
@@ -233,6 +238,10 @@ adapters, and the dev UI.
   `InMemorySessionService`, `ctx.session()` returns copies and is not such an
   owner. A registry with a `SessionCheckpointStore` *(experimental)* saves
   each session's final marking at teardown, and `resume_from` starts from it.
+  ADK has no session-end hook, so in Python a registry with `idle_timeout`
+  closes a session no turn has used for that long once its net rests as it
+  started; the registry a `PetriWorkflow` or `PetriNet` node makes for itself
+  uses 15 minutes ([session lifetime](docs/guarantees.md#session-lifetime)).
 - **Executors.** Python actions run on libpetri's Tokio threads without an
   asyncio loop and await ADK coroutines through `on_loop(coro)`, with one
   `OrchestratorLoop` per process. libpetri-py may start a transition again
@@ -332,7 +341,7 @@ minor release may break its API.
 
 | Port | ADK | libpetri | Release |
 |---|---|---|---|
-| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.3,<9` (PyPI, over the Rust runtime) | 1.0.1 |
+| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 1.1.0 |
 | **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 

@@ -81,7 +81,11 @@ jobs:
           sudo apt-get install -y -q z3
           z3 --version
 
+      # libpetri from its wheels only: the runner has a Rust toolchain, so a
+      # missing wheel would otherwise pass as a silent source build.
       - run: pip install -e '.[dev]'
+        env:
+          PIP_ONLY_BINARY: libpetri
       - run: ruff check .
       - run: ruff format --check .
       - run: pyright
@@ -119,3 +123,5 @@ jobs:
       - run: python -m build python
       - run: python -m twine check python/dist/*
       - run: scripts/test-python-wheel.sh python/dist/adk_libpetri-*-py3-none-any.whl
+        env:
+          PIP_ONLY_BINARY: libpetri

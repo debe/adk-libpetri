@@ -312,7 +312,7 @@ class TransitionSpec:
         ps += list(self.reads) + list(self.inhibitors) + list(self.resets)
         return ps
 
-    def build(self, action: Action | None) -> lp.BuiltTransition:
+    def build(self, action: Action | None, net: NetKey | None = None) -> lp.BuiltTransition:
         b = lp.Transition(self.name)
         for i in self.inputs:
             b = b.input(i.lp())
@@ -331,7 +331,7 @@ class TransitionSpec:
         if self.timing.kind != "immediate":
             b = b.timing(self.timing.lp())
         if action is not None:
-            b = b.action(_wrap(action))
+            b = b.action(_wrap(action, _UNKEYED if net is None else net))
         return b.build()
 
     def fingerprint(self) -> dict[str, Any]:
@@ -371,6 +371,9 @@ class NetSpec:
     ports: tuple[Port, ...] = ()
     membership: tuple[tuple[str, str], ...] = field(default=(), repr=False, compare=False)
     """``(transition, subnet)`` pairs: the subnet each composed transition came from."""
+    lineage: tuple[tuple[str, tuple[str, ...]], ...] = field(default=(), repr=False, compare=False)
+    """``(transition, path)`` pairs: every composed spec a transition sits in,
+    outermost first (``membership`` keeps only the outermost)."""
     _places: dict[str, Place[Any]] = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -425,14 +428,21 @@ class NetSpec:
         ts: list[TransitionSpec] = []
         extra: list[Place[Any]] = list(extra_places)
         membership: list[tuple[str, str]] = []
+        lineage: list[tuple[str, tuple[str, ...]]] = []
         for part in parts:
             if isinstance(part, NetSpec):
                 ts.extend(part.transitions)
                 extra.extend(part.extra_places)
                 membership.extend((t.name, part.name) for t in part.transitions)
+                inner = dict(part.lineage)
+                lineage.extend(
+                    (t.name, (part.name, *inner.get(t.name, ()))) for t in part.transitions
+                )
             else:
                 ts.append(part)
-        return NetSpec(name, tuple(ts), tuple(extra), tuple(ports), tuple(membership))
+        return NetSpec(
+            name, tuple(ts), tuple(extra), tuple(ports), tuple(membership), tuple(lineage)
+        )
 
     def with_transitions(self, *more: TransitionSpec, name: str | None = None) -> NetSpec:
         return NetSpec(
@@ -441,11 +451,17 @@ class NetSpec:
             self.extra_places,
             self.ports,
             self.membership,
+            self.lineage,
         )
 
     def subnet_of(self, transition: str) -> str | None:
         """The composed subnet ``transition`` came from, or ``None``."""
         return dict(self.membership).get(transition)
+
+    def path_of(self, transition: str) -> tuple[str, ...]:
+        """Every composed spec ``transition`` sits in, outermost first; ``()``
+        for a bare transition."""
+        return dict(self.lineage).get(transition, ())
 
     # -- building ----------------------------------------------------------
 
@@ -471,17 +487,23 @@ class NetSpec:
         b = lp.Net(self.name)
         for p in self.places:
             b = b.place(p.lp())
+        net = NetKey()
         for t in self.transitions:
-            b = b.transition(t.build(None if actions is None else actions[t.name]))
+            b = b.transition(t.build(None if actions is None else actions[t.name], net))
         return b.build()
 
     def subnet_def(self, actions: Mapping[str, Action] | None = None) -> lp.BuiltSubnetDef:
-        """A libpetri ``SubnetDef`` with this spec's ports (MOD-051)."""
+        """A libpetri ``SubnetDef`` with this spec's ports (MOD-051).
+
+        Its actions share one :class:`NetKey`, so its instances all belong to
+        one net: build one per session (``action_bindings`` maps may be shared),
+        or the stock agents' cancel-on-abort reaches across sessions."""
         b = lp.SubnetDef(self.name)
         for p in self.places:
             b = b.place(p.lp())
+        net = NetKey()
         for t in self.transitions:
-            b = b.transition(t.build(None if actions is None else actions[t.name]))
+            b = b.transition(t.build(None if actions is None else actions[t.name], net))
         for port in self.ports:
             match port.direction:
                 case "in":
@@ -531,13 +553,31 @@ def _fuse(net: str, places: dict[str, Place[Any]], p: Place[Any]) -> None:
 # --------------------------------------------------------------------------
 
 
+class NetKey:
+    """Who an action runs for: one per built net (:meth:`NetSpec.build`,
+    :meth:`NetSpec.subnet_def`, :func:`lp_actions`), so state an action keeps
+    per running net (a stock agent's work in flight) is kept apart even when
+    one binding map serves many nets."""
+
+    __slots__ = ("__weakref__",)
+
+
+_UNKEYED = NetKey()
+
+
 class Ctx:
     """Typed view of ``libpetri.TransitionContext`` keyed by :class:`Place`."""
 
-    __slots__ = ("_c",)
+    __slots__ = ("_c", "_net")
 
-    def __init__(self, c: lp.TransitionContext) -> None:
+    def __init__(self, c: lp.TransitionContext, net: NetKey = _UNKEYED) -> None:
         self._c = c
+        self._net = net
+
+    @property
+    def net(self) -> NetKey:
+        """The built net this firing belongs to."""
+        return self._net
 
     @property
     def transition_name(self) -> str:
@@ -587,19 +627,19 @@ AsyncAction = Callable[[Ctx], Awaitable[None]]
 Action = Union[SyncAction, AsyncAction]  # noqa: UP007
 
 
-def _wrap(action: Action) -> Callable[[lp.TransitionContext], Any]:
+def _wrap(action: Action, net: NetKey) -> Callable[[lp.TransitionContext], Any]:
     if inspect.iscoroutinefunction(action):
         async_action = cast(AsyncAction, action)
 
         async def run_async(c: lp.TransitionContext) -> None:
-            await async_action(Ctx(c))
+            await async_action(Ctx(c, net))
 
         return run_async
 
     sync_action = cast(SyncAction, action)
 
     def run(c: lp.TransitionContext) -> Any:
-        result = sync_action(Ctx(c))
+        result = sync_action(Ctx(c, net))
         if inspect.isawaitable(result):
             raise TypeError(
                 f"transition '{c.transition_name}': a sync action returned an awaitable; "
@@ -617,4 +657,5 @@ def lp_actions(actions: Mapping[str, Action]) -> dict[str, Callable[[lp.Transiti
     through libpetri directly (``Instance.bind_actions``, ``SubnetDef.bind_actions``),
     which hands actions the raw ``TransitionContext``.
     """
-    return {name: _wrap(a) for name, a in actions.items()}
+    net = NetKey()
+    return {name: _wrap(a, net) for name, a in actions.items()}

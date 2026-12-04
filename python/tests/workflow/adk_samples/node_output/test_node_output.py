@@ -177,7 +177,11 @@ def test_every_workflow_claim_is_proven() -> None:
         "place_bound(consume_pydantic_output/terminalOutput, 1)",
         *(f"{n} runs serially: place_bound({n}/idle, 1)" for n in nodes),
         "deadlock_free",
+        "recovers from an abort: deadlock_free",
     }
     assert {label for label, p in proofs.items() if not p.proven} == set()
-    assert {label for label, p in proofs.items() if p.kind != "safety"} == {"deadlock_free"}
+    assert {label for label, p in proofs.items() if p.kind != "safety"} == {
+        "deadlock_free",
+        "recovers from an abort: deadlock_free",
+    }
     assert proofs["deadlock_free"].kind == "deadlock"

@@ -18,6 +18,7 @@ from ._spec import (
     Ctx,
     In,
     Match,
+    NetKey,
     NetSpec,
     OutPlace,
     Place,
@@ -45,7 +46,7 @@ from ._spec import (
     xor,
 )
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 __all__ = [
     "IMMEDIATE",
@@ -57,6 +58,7 @@ __all__ = [
     "HotStream",
     "In",
     "Match",
+    "NetKey",
     "NetSpec",
     "OrchestratorLoop",
     "OutPlace",

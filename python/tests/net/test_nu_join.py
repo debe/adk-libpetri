@@ -280,7 +280,7 @@ async def test_an_answer_in_time_joins_its_own_turns_name(serve: Serve) -> None:
     assert agent.SEEN[0]  # a minted name, not the open_work default ""
     snap = await settled(runner_of(node, s), lambda m: not m.action_in_flight)
     left = {p.name: snap.marking.count(p.name) for p in node.spec.places}
-    assert {p: n for p, n in left.items() if n} == {"eventOut": 1}
+    assert {p: n for p, n in left.items() if n} == {}  # the sent answer is drained too
 
 
 async def test_a_relay_that_renames_the_name_fails_its_turn(

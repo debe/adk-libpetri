@@ -4,12 +4,15 @@ import com.google.adk.models.BaseLlm;
 import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.disposables.Disposable;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import org.libpetri.core.Arc;
 import org.libpetri.core.Place;
 import org.libpetri.core.SubnetDef;
@@ -202,11 +205,21 @@ public final class LlmStepSubnet {
      * Validated via {@link SubnetActions#bind}.
      */
     public static Map<String, TransitionAction> actionBindings(BaseLlm baseLlm, Callbacks callbacks) {
+        return actionBindings(baseLlm, callbacks, null);
+    }
+
+    /**
+     * {@link #actionBindings(BaseLlm, Callbacks)} for a stock agent: with
+     * {@code inflight}, an abort of the turn cancels the model call, which
+     * then lands on {@link Places#LLM_ERROR}.
+     */
+    static Map<String, TransitionAction> actionBindings(BaseLlm baseLlm, Callbacks callbacks,
+                                                        InFlight inflight) {
         Objects.requireNonNull(baseLlm, "baseLlm");
         Objects.requireNonNull(callbacks, "callbacks");
         var session = new LinkedHashMap<String, TransitionAction>();
         session.put(Transitions.BEFORE_MODEL,   beforeModelAction(callbacks.beforeModel()));
-        session.put(Transitions.LLM_CALL,       llmCallAction(baseLlm));
+        session.put(Transitions.LLM_CALL,       llmCallAction(baseLlm, inflight));
         session.put(Transitions.AFTER_MODEL,    afterModelAction(callbacks.afterModel()));
         session.put(Transitions.ON_MODEL_ERROR, onModelErrorAction(callbacks.onModelError()));
         return SubnetActions.bind(DEF, session);
@@ -227,26 +240,52 @@ public final class LlmStepSubnet {
         };
     }
 
-    private static TransitionAction llmCallAction(BaseLlm baseLlm) {
+    /**
+     * The model call. With {@code inflight} an abort cancels it: the call's
+     * subscription is disposed and the step lands on {@link Places#LLM_ERROR}
+     * at once ({@link InFlight#ABORTED}); whatever the call still returns is
+     * dropped. Exactly one of the response, the error and the abort lands.
+     */
+    private static TransitionAction llmCallAction(BaseLlm baseLlm, InFlight inflight) {
         return ctx -> {
             var request = ctx.input(Places.READY_TO_CALL);
             CompletableFuture<Void> done = new CompletableFuture<>();
+            var landed = new AtomicBoolean();
+            var subscription = new AtomicReference<Disposable>();
+            Runnable abort = () -> {
+                if (!landed.compareAndSet(false, true)) return;
+                ctx.output(Places.LLM_ERROR, new LlmError(InFlight.ABORTED, InFlight.ABORTED_TYPE));
+                done.complete(null);
+                var call = subscription.get();
+                if (call != null) call.dispose();
+            };
+            Runnable untrack = inflight == null ? () -> { } : inflight.track(ctx, abort);
+            if (untrack == null) {
+                abort.run();
+                return done;
+            }
+            done.whenComplete((v, e) -> untrack.run());
             // Deferred so a BaseLlm that throws from generateContent itself
             // reaches LLM_ERROR like one that returns Flowable.error.
-            Flowable.defer(() -> baseLlm.generateContent(request, /* stream */ false))
+            var call = Flowable.defer(() -> baseLlm.generateContent(request, /* stream */ false))
                     .firstOrError()
                     .subscribe(
                             response -> {
+                                if (!landed.compareAndSet(false, true)) return;
                                 ctx.output(Places.RAW_RESPONSE, response);
                                 done.complete(null);
                             },
                             err -> {
+                                if (!landed.compareAndSet(false, true)) return;
                                 ctx.output(Places.LLM_ERROR,
                                         new LlmError(
                                                 err.getMessage(),
                                                 err.getClass().getName()));
                                 done.complete(null);
                             });
+            subscription.set(call);
+            // Aborted before the subscription was set: dispose it here.
+            if (landed.get()) call.dispose();
             return done;
         };
     }

@@ -211,7 +211,10 @@ def test_proofs() -> None:
     assert by_kind["route coverage"] == {
         "route coverage: unreachable(['wf/route_on_category/unmatched'])": "violated"
     }
-    assert by_kind["deadlock"] == {"deadlock_free": "proven"}
+    assert by_kind["deadlock"] == {
+        "deadlock_free": "proven",
+        "recovers from an abort: deadlock_free": "proven",
+    }
     assert set(by_kind["safety"]) == {
         "one turn at a time: place_bound(turnActive, 1)",
         "permit never doubles: place_bound(turnPermit, 1)",

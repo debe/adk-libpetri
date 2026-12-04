@@ -324,3 +324,45 @@ async def test_customize_that_declares_a_factory_owned_env_place_fails_the_start
 
     with pytest.raises(ValueError, match="already declared"):
         await factory(SessionKey("app", "user", "session"))
+
+
+class StallingLlm(EchoingLlm):
+    """The first call streams ``"half "`` and then never ends (a stalled stream)."""
+
+    async def generate_content_async(
+        self, llm_request: LlmRequest, stream: bool = False
+    ) -> AsyncGenerator[LlmResponse, None]:
+        self._calls += 1
+        if self._calls == 1:
+            yield text("half ")
+            await asyncio.sleep(3600)
+        yield text("echo: ")
+        yield text(last_user_text(llm_request))
+
+
+async def test_a_turn_aborted_in_a_stalled_stream_lets_the_next_turn_answer(
+    orch: OrchestratorLoop,
+) -> None:
+    """The abort cancels the stream, which ends with a terminal chunk the agent
+    drops, so the next turn answers although the stream would never have ended."""
+    registry = SessionExecutorRegistry.strong_owned()
+    try:
+        runner = InMemoryRunner(agent=agent_for(orch, StallingLlm(), registry), app_name="app")
+        session = await new_session(runner, "u")
+        abort = asyncio.Event()
+
+        async def stopped() -> None:
+            async for _ in runner.run_async(
+                user_id=session.user_id,
+                session_id=session.id,
+                new_message=user_message("one"),
+                run_config=SSE,
+                abort_signal=abort,
+            ):
+                abort.set()  # stop once the first partial arrived
+
+        await asyncio.wait_for(stopped(), 5)
+        events = await run_turn(runner, session, "two", SSE)
+        assert final_text(events) == "echo: two"
+    finally:
+        await registry.aclose_all()

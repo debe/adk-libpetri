@@ -20,7 +20,8 @@ what the README calls "ADK side pinned by a test". Read
 | Guarantee | Mechanism | In ADK today | Status | Scope |
 |---|---|---|---|---|
 | [One turn in flight](#g1-one-turn-at-a-time-and-no-stranded-turn) | Seeded `TURN_PERMIT` | Java's `Runner` does not serialise a session; Python's `Workflow` does not model it | Proven, no foil | Two arrivals, no atomic-firing assumption |
-| [Every input gets one outcome; failures recovered](#g1-one-turn-at-a-time-and-no-stranded-turn) | `AbortTurn`, `DropAbort` | Not modelled | Proven, no foil | `arrivals(k, k)`, a failure at every step |
+| [Every input gets one outcome; aborts and failures recovered](#g1-one-turn-at-a-time-and-no-stranded-turn) | `AbortTurn`, `ReleaseAborted`, `WithdrawQueued`, `FailTurn` | Not modelled | Proven, no foil | `arrivals(k, k)` with aborts at any point, a failure at every step |
+| [An aborted turn never answers the next one](#g1-one-turn-at-a-time-and-no-stranded-turn) | `STEP_BUSY`, `ABORTED`, `DropLate_<q>` | Not modelled | Proven, no foil | Two inputs, two aborts at any point; matched by order, not identity |
 | [Reask budget never stacks](#g2-bounded-autonomous-loops-reask-budget) | Priority plus `inhibitor(REASK_BUDGET)` | `maxLlmCalls`, which ends the invocation | Proven, no foil | Stated in seeds |
 | [Unknown transfer target is a typed error](#g3-typed-fallbacks-no-dead-letters) | `Out.xor` with an `_unknown` branch | Java: a no-op; Python: a `ValueError` | Proven + foil | One turn, multi-agent net |
 | [Race: one commit per turn](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) | Consumed `RACE_PERMIT` | First escalation wins (Java); losers not cancelled (Python) | Proven + foil | Per turn, untimed |
@@ -83,29 +84,61 @@ Python's `Workflow` does not model it either.
 **Net.** An admission token:
 
 - `LlmAgent_StartTurn` consumes `USER_IN` and `TURN_PERMIT` and produces
-  `TURN_ACTIVE` and `TURN_INPUT`.
-- `LlmAgent_EmitAnswer` and `LlmAgent_EmitTransfer` return the permit and
-  reset `REASK_BUDGET`.
-- `LlmAgent_AbortTurn` (priority 30) consumes `TURN_ABORT` and `TURN_ACTIVE`,
-  returns the permit, and resets every place a turn holds.
-- `LlmAgent_DropAbort` (priority 30) drops a `TURN_ABORT` that finds the
-  permit at rest. It outranks `StartTurn`: at equal priority, an abort and an
-  input landing in one pass would let `StartTurn` take the permit and
-  `AbortTurn` wipe the fresh turn.
+  `TURN_ACTIVE`, `TURN_INPUT` and `STEP_BUSY` (the turn's step chain owes a
+  result).
+- `LlmAgent_EmitAnswer` and `LlmAgent_EmitTransfer` consume `TURN_ACTIVE`
+  and `STEP_BUSY`, return the permit and reset `REASK_BUDGET`.
+- `LlmAgent_AbortTurn` (priority 30) consumes `TURN_ABORT` and `TURN_ACTIVE`
+  and marks `ABORTED`. The permit stays with the aborted turn while a model
+  call or tool round is still in flight: `LlmAgent_DropLate_<q>` drops its
+  late token wherever it lands, and `LlmAgent_ReleaseAborted`, under
+  `inhibitor(STEP_BUSY)`, then clears the conversation and budget and
+  returns the permit. In Python, `AbortTurn` also cancels that work (the
+  model call, the tool round, the stream), as ADK cancels an aborted
+  invocation's, and the cancelled step lands its token for `DropLate` to
+  take, so a call that never returns does not hold the session. Work that
+  ignores the cancel holds the permit until it returns.
+- `LlmAgent_WithdrawQueued` (priority 31, `inhibitor(TURN_ACTIVE)`) drops an
+  abort together with the input it finds queued: an abort that finds no turn
+  in flight but an input waiting belongs to that input (its caller left
+  while an aborted turn still held the permit, or in the pass its input
+  landed in). `LlmAgent_DropAbort` drops an abort that finds neither.
+- `LlmAgent_FailTurn` (or `FailAborted`, for a turn already aborted) takes
+  `TURN_FAILED`, resets the turn's places and returns the permit at once: a
+  failed transition leaves nothing in flight (EXEC-031).
+
+**At run time.** The adapters admit one turn per session at a time, in
+arrival order: `PetriAgent` in both ports, and `PetriWorkflow` and `PetriNet`
+in Python. An invocation that goes away before its answer aborts its turn
+(Python: ADK's server sets `abort_signal` and cancels the task when the
+client presses stop or goes away; Java: a disposed `Flowable`), and the
+session keeps serving. Every transition failure signals `TURN_ABORT`, then
+`TURN_FAILED`. The next turn is admitted only once the net has taken the
+previous turn's abort and failure signals, so one turn's abort never meets
+the next caller's input
+([ADR 0005](adr/0005-llm-agent-turn-permit.md), amended 2026-12-04).
 
 The permit is a seeded token because the verifier lets an inhibitor-guarded
 transition start twice from one marking; exclusion needs a token that both
 contenders consume (ADR 0005).
 
-<p align="center"><img src="diagrams/svg/llm-agent-turn-shell.svg" alt="LlmAgent turn shell exported from LlmAgentSubnet: StartTurn takes userIn and the seeded turnPermit and marks turnActive; BuildPrompt builds the request; EmitAnswer and EmitTransfer consume turnActive and return the permit; AbortTurn consumes turnAbort and turnActive, resets the turn's places and returns the permit; DropAbort reads the permit and drops a stray turnAbort" width="860"></p>
+<p align="center"><img src="diagrams/svg/llm-agent-turn-shell.svg" alt="LlmAgent turn shell exported from LlmAgentSubnet: StartTurn takes userIn and the seeded turnPermit and marks turnActive, turnInput and stepBusy; BuildPrompt builds the request; EmitAnswer and EmitTransfer consume turnActive and stepBusy and return the permit; AbortTurn consumes turnAbort and turnActive and marks aborted; ReleaseAborted, inhibited by stepBusy, consumes aborted, resets the budget and conversation and returns the permit; DropAbort reads the permit and drops a stray turnAbort; FailTurn consumes turnFailed and turnActive, resets the turn's places and returns the permit" width="860"></p>
 
 **Proved** in `StockSubnetProofsTest`: one turn in flight, one conversation,
-one budget seed, one permit however aborts arrive, one outcome per input, and
-recovery from a failure at any step.
+one budget seed, one permit however aborts arrive, one outcome per input,
+recovery from a failure at any step, and, with two inputs and two aborts
+arriving at any point, recovery from an abort, one step chain at a time
+(`STEP_BUSY`) and the permit in one place
+(`mutualExclusion(ABORTED, TURN_ACTIVE)`). Python's
+`test_stock_subnet_proofs.py` also proves one step-chain token wherever it
+rests (`mutual_exclusion` over the chain places), for `LlmAgent` and
+`StreamingLlmAgent`: an aborted turn's late result never reaches the next
+turn. The permit claim alone does not show that.
 
 **Limits.** The permit serialises turns but does not stamp them (N1). A second
-input waits in `USER_IN` for the next turn. ADR 0005 leaves open what an
-abort does to the late output of an action still running.
+input waits in `USER_IN` for the next turn. Answers are matched to turns by
+order, not by identity: if an aborted turn's in-flight work later fails,
+that failure is reported to the session's next turn.
 
 ## G2 Bounded autonomous loops (reask budget)
 
@@ -284,6 +317,26 @@ seam) or `SyncGeminiLiveConnection` (reads genai directly). ADK Python 2.15
 keeps them. Never shadow ADK's classes on the classpath to fix this: that is a
 fork. Details are in [java/README.md](../java/README.md#live-bidi).
 
+## Session lifetime
+
+In both ports the runner adds `PetriRunner_DrainEventOut` (in Python, to a
+net given as a `NetSpec`), which consumes each `EVENT_OUT` token once its
+event is sent, unless the net itself reads `EVENT_OUT`, so a long session's
+marking does not grow. The proofs check the net without the drain, where
+answers only pile up, so a bound proved on `EVENT_OUT` holds for the running
+net.
+
+In Python, `SessionExecutorRegistry.strong_owned(idle_timeout=...)` closes a
+session's runner once no turn has used it for that long and it rests at the
+marking it started from; the registry a `PetriWorkflow` or `PetriNet` node
+makes for itself uses 15 minutes. A runner whose marking holds state is
+checkpointed when the registry has a checkpoint store, and otherwise kept,
+with one warning; an idle run is saved as it rests and ended, so a timer due
+in between fires again after a resume (at least once). `PetriRunner.close` is bounded (30 s by default): past it
+the run is killed, and `close` returns `False` only if even the kill does
+not end it within a second (a blocked synchronous action). Details are in
+[`python/README.md`](../python/README.md#sessions-at-run-time).
+
 A checkpointed session (`SessionCheckpointStore`, experimental) is drained at
 teardown and saved without `EVENT_OUT`; the store is never read during
 execution, so the marking stays the state. In Java, a checkpoint that names a
@@ -337,7 +390,8 @@ The typed places every stock subnet shares; the same names in both ports
 | `LEGACY_SESSION_WRITE` | `LegacySessionWrite` | write-only bridge to `Session.state` |
 | `END_INVOCATION` | `Void` | termination signal |
 | `TURN_PERMIT` | `Void` | one-turn-at-a-time permit, seeded by `PetriRunner` |
-| `TURN_ABORT` | `Void` | clears a stranded turn (env place) |
+| `TURN_ABORT` | `Void` | aborts the turn in flight, or withdraws a queued input (env place) |
+| `TURN_FAILED` | `Void` | ends a failed turn at once (env place) |
 
 Add your own colours for in-net state, one typed place per concept, never a
 `Place<Map<String, Object>>` bag.
@@ -355,11 +409,11 @@ doubly bound action.
 | `ToolDispatch` | `TOOL_CALLS` | `TOOL_RESULTS` | Runs every call concurrently and joins them; per-call errors go in the response |
 | `PromptBuilder` | `USER_IN` | `LLM_REQUEST` | Builds the request (model, instruction, tools) |
 | `Router` | `LLM_RESPONSE` | `TOOL_CALLS` ✕ `TRANSFER` ✕ `EVENT_OUT` | Routes by response shape; `transfer_to_agent` wins |
-| `LlmAgent` | `USER_IN`, `TURN_ABORT` | `EVENT_OUT`, `TRANSFER` | The canonical composition, below |
+| `LlmAgent` | `USER_IN`, `TURN_ABORT`, `TURN_FAILED` | `EVENT_OUT`, `TRANSFER` | The canonical composition, below |
 | `PersistState` | `LEGACY_SESSION_WRITE` | none | The only writer to `Session.state`, one append at a time |
 | `TransferRouter` | `TRANSFER` | `target/<name>`, `target/_unknown` | XOR over known targets; a made-up name becomes a typed error ([G3](#g3-typed-fallbacks-no-dead-letters)) |
 | `LlmStreamingStep` *(exp.)* | `LLM_REQUEST` | `LLM_RESPONSE`, `EVENT_OUT` | SSE: each chunk becomes a partial `Event`, in order |
-| `StreamingLlmAgent` *(exp.)* | `USER_IN`, `TURN_ABORT` | `EVENT_OUT`, `TRANSFER` | `LlmAgent` over `LlmStreamingStep` |
+| `StreamingLlmAgent` *(exp.)* | `USER_IN`, `TURN_ABORT`, `TURN_FAILED` | `EVENT_OUT`, `TRANSFER` | `LlmAgent` over `LlmStreamingStep` |
 
 The voice subnets (`BargeIn`, `LiveApiRecovery`, `Vad`) are test-scope
 exemplars under `demos/voice/`; the library does not ship them.
@@ -377,8 +431,11 @@ yet, reached with one typed place and one transition.
 3. **`ReAsk`** spends one token per tool round and replays the conversation;
    `ReAskExhaustedFallback` answers when the budget is empty ([G2](#g2-bounded-autonomous-loops-reask-budget)).
 4. **`EmitAnswer` / `EmitTransfer`** end the turn and return the permit.
-5. **`AbortTurn`** clears a turn a failure stranded; **`DropAbort`** drops a
-   stray abort.
+5. **`AbortTurn`** ends an aborted turn for its caller; **`DropLate_<q>`**
+   drops its late work and **`ReleaseAborted`** then returns the permit.
+   **`WithdrawQueued`** drops an abort with the queued input it belongs to,
+   **`DropAbort`** a stray one. **`FailTurn`** / **`FailAborted`** end a
+   failed turn at once ([G1](#g1-one-turn-at-a-time-and-no-stranded-turn)).
 
 <p align="center"><img src="diagrams/svg/llm-agent-inner-loop.svg" alt="LlmAgent inner loop exported from LlmAgentSubnet, with LlmStep and ToolDispatch drawn as clusters and Router_Route between them: BuildPrompt seeds reaskBudget with K tokens; BeforeModel, LlmCall, AfterModel and OnModelError produce llmResponse; Route XOR-routes to toolCalls, handoff or answer; Dispatch produces toolResults; ReAsk consumes a budget token and the conversation; ReAskExhaustedFallback answers when the budget is empty" width="560"></p>
 
@@ -418,12 +475,13 @@ its tests in both ports.
 | `LlmAgent` deadlock-free, rests holding only its permit, k inputs to k outcomes | `LlmAgent`, `arrivals(k, k)` | `StockSubnetProofsTest` | [G1](#g1-one-turn-at-a-time-and-no-stranded-turn) |
 | One turn in flight, one conversation, a budget that never stacks | `LlmAgent`, two arrivals; `StreamingLlmAgent` | `StockSubnetProofsTest` | [G1](#g1-one-turn-at-a-time-and-no-stranded-turn), [G2](#g2-bounded-autonomous-loops-reask-budget) |
 | A failure at any step is recovered; aborts never mint a second permit | `LlmAgent` with a failure model | `StockSubnetProofsTest` | [G1](#g1-one-turn-at-a-time-and-no-stranded-turn) |
+| Recovers from an abort at any point; one step chain; the permit in one place; one step-chain token (Python: an aborted turn's late result never reaches the next turn) | `LlmAgent`, two inputs and two aborts; `StreamingLlmAgent` (Python) | `StockSubnetProofsTest`, `test_stock_subnet_proofs.py` | [G1](#g1-one-turn-at-a-time-and-no-stranded-turn) |
 | Deadlock-free with the chunk stream open | `LlmStreamingStep` | `LlmStreamingStepSubnetTest` | SSE |
 | Deadlock-free; one egress event per turn | multi-agent demo | `MultiAgentDemoTest` | [G3](#g3-typed-fallbacks-no-dead-letters) |
 | Deadlock-free | voice composition, env places `bounded(1)` | `VoiceSessionDemoTest` | [G5](#g5-escalation-ladders-timed-recovery-as-places), [G6](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) |
 | One commit and one event per turn; exclusive verdicts; each deadlock-free | Patterns A, B, C | `Pattern{A,B,C}_*DemoTest`, YAML twins | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
 | The race permit never stacks across turns | Pattern A, two arrivals | `PatternA_SpeculativeRaceDemoTest` | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
-| Every safety claim and deadlock freedom on sample DAGs (linear, router, fan-join, retrying, concurrent, budgeted cycle) | compiled workflows | Python: `tests/workflow/test_compile.py` | [Compile a Workflow](../README.md#compile-a-workflow) |
+| Every safety claim, deadlock freedom and recovery from an abort on sample DAGs (linear, router, fan-join, retrying, concurrent, budgeted cycle) | compiled workflows | Python: `tests/workflow/test_compile.py` | [Compile a Workflow](../README.md#compile-a-workflow) |
 | Each blueprint's `prove:` claims, including a composed net that mounts the race twice and an `llm_agent` | YAML blueprints | Python: `tests/net`, `demos/patterns/yaml` | [YAML or JSON](../README.md#write-the-net-in-yaml-or-json) |
 
 Structural validators (`AdkNetInvariants`, `adk_libpetri.verify`) need no

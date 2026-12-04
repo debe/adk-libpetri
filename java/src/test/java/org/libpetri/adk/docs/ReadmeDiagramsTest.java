@@ -175,11 +175,12 @@ class ReadmeDiagramsTest {
                         LlmAgentSubnet.Transitions.EMIT_ANSWER,
                         LlmAgentSubnet.Transitions.EMIT_TRANSFER,
                         LlmAgentSubnet.Transitions.ABORT_TURN,
-                        LlmAgentSubnet.Transitions.DROP_ABORT),
-                names(AdkColours.USER_IN, AdkColours.TURN_ABORT),
+                        LlmAgentSubnet.Transitions.RELEASE_ABORTED,
+                        LlmAgentSubnet.Transitions.DROP_ABORT,
+                        LlmAgentSubnet.Transitions.FAIL_TURN),
+                names(AdkColours.USER_IN, AdkColours.TURN_ABORT, AdkColours.TURN_FAILED),
                 Map.of(AdkColours.TURN_PERMIT.name(), "●"),
-                Map.of(LlmAgentSubnet.Transitions.ABORT_TURN,
-                        names(LlmAgentSubnet.Places.TURN_INPUT, LlmAgentSubnet.Places.CONVERSATION)),
+                Map.of(LlmAgentSubnet.Transitions.FAIL_TURN, Set.of()),
                 RankDir.TB, false, ClusterSource.NONE, false,
                 Map.of("nodesep", "0.25"), Map.of()));
 

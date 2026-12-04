@@ -6,6 +6,10 @@
       "type": "LlmResponseChunk"
     },
     {
+      "name": "LlmStreamingStep_unsentPartial",
+      "type": "LlmResponseChunk"
+    },
+    {
       "name": "eventOut",
       "type": "Event"
     },
@@ -42,6 +46,23 @@
         {
           "count": 1,
           "kind": "one",
+          "place": "LlmStreamingStep_unsentPartial"
+        }
+      ],
+      "match": null,
+      "name": "LlmStreamingStep_DropUnsent",
+      "output": null,
+      "priority": 20,
+      "reads": [],
+      "resets": [],
+      "timing": null
+    },
+    {
+      "inhibitors": [],
+      "inputs": [
+        {
+          "count": 1,
+          "kind": "one",
           "place": "LlmStreamingStep_chunk"
         }
       ],
@@ -50,7 +71,8 @@
       "output": {
         "xor": [
           "eventOut",
-          "llmResponse"
+          "llmResponse",
+          "LlmStreamingStep_unsentPartial"
         ]
       },
       "priority": 20,

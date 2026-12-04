@@ -7,6 +7,7 @@ from google.adk.workflow import FunctionNode, Workflow
 
 from adk_libpetri._aio import OrchestratorLoop
 from adk_libpetri.workflow import WorkflowTranslationError, compile_workflow, verify_workflow
+from adk_libpetri.workflow.compiler import RESUME_IN
 from support.smt_proofs import requires_z3
 
 from . import samples
@@ -62,12 +63,15 @@ def test_folding_the_retry_loop_keeps_the_verdicts() -> None:
     acts = cw.actions(P._StructuralScope())
     net = cw.spec.build(acts)
     unfolded = {
-        label: lp.verify(net, prop, **P._options(cw, 1, False)).verdict
+        label: lp.verify(net, prop, **P._options(cw, 1, False, True)).verdict
         for label, prop in P.workflow_properties(cw).items()
     }
     sinks = ["eventOut", "turnPermit", "wf/quiet", "wf/flaky/idle"]
     unfolded["deadlock_free"] = lp.verify(
-        net, lp.deadlock_free(), **P._options(cw, 1, True), sink_places=sinks
+        net, lp.deadlock_free(), **P._options(cw, 1, True, False), sink_places=sinks
+    ).verdict
+    unfolded["recovers from an abort: deadlock_free"] = lp.verify(
+        net, lp.deadlock_free(), **P._options(cw, 1, False, True), sink_places=sinks
     ).verdict
     assert unfolded == folded
     assert set(folded.values()) == {"proven"}
@@ -241,8 +245,11 @@ def test_a_workflow_proof_has_the_net_proofs_surface() -> None:
         assert hasattr(proofs[0], name), name
         assert name in NetProof.__dataclass_fields__ or hasattr(NetProof, name), name
     by_kind = {p.kind: p for p in proofs}
-    assert by_kind["safety"].scope == "userIn: at most 1 arrival(s)"
-    assert by_kind["deadlock"].scope == "userIn: exactly 1 arrival(s)"
+    by_label = {p.label: p for p in proofs}
+    with_aborts = "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment"
+    assert by_kind["safety"].scope == with_aborts
+    assert by_label["deadlock_free"].scope == "userIn: exactly 2 arrival(s)"
+    assert by_label["recovers from an abort: deadlock_free"].scope == with_aborts
     assert by_kind["safety"].notes == ()
 
 
@@ -250,12 +257,18 @@ def test_the_match_free_over_approximation_is_a_note() -> None:
     proofs = verify_workflow(compile_workflow(samples.hitl(), interruptible=["ask"]), k=2)
     assert proofs
     assert all(p.notes for p in proofs)
-    assert {p.scope for p in proofs} == {"userIn: at most 2 arrival(s)"}
+    # An interruptible net's proofs let resumes arrive too, and say so.
+    assert {p.scope for p in proofs} == {
+        "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment; "
+        f"{RESUME_IN.name}: at most 2 arrival(s)"
+    }
 
 
-def test_k_none_is_one_user_input_and_k_must_be_positive() -> None:
+def test_k_none_is_two_user_inputs_and_k_must_be_positive() -> None:
     cw = compile_workflow(samples.linear())
-    assert [p.scope for p in verify_workflow(cw)] == [p.scope for p in verify_workflow(cw, k=1)]
+    scopes = [p.scope for p in verify_workflow(cw)]
+    assert scopes == [p.scope for p in verify_workflow(cw, k=2)]
+    assert "userIn: exactly 2 arrival(s)" in scopes
     with pytest.raises(ValueError, match="at least 1"):
         verify_workflow(cw, k=0)
 
@@ -267,3 +280,55 @@ def test_petri_workflow_verify_runs_verify_workflow(orchestrator: OrchestratorLo
     assert [(p.label, p.result.verdict) for p in node.verify()] == [
         (p.label, p.result.verdict) for p in verify_workflow(node.compiled)
     ]
+
+
+def test_places_that_differ_only_in_slash_and_underscore_compile() -> None:
+    """wf/x/from/y_trigger and wf/x_from_y/trigger: each gets its own drop."""
+    from google.adk.workflow import JoinNode
+
+    def y_trigger(node_input: str) -> str:
+        return "a"
+
+    def z(node_input: str) -> str:
+        return "b"
+
+    def x_from_y(node_input: str) -> str:
+        return "c"
+
+    y, zz, other = FunctionNode(func=y_trigger), FunctionNode(func=z), FunctionNode(func=x_from_y)
+    j = JoinNode(name="x")
+    cw = compile_workflow(
+        Workflow(name="w", edges=[("START", y), ("START", zz), (y, j), (zz, j), (j, other)])
+    )
+    drops = {
+        t.inputs[0].place.name for t in cw.spec.transitions if t.name.startswith("Wf_DropStale_")
+    }
+    assert {"wf/x/from/y_trigger", "wf/x_from_y/trigger"} <= drops
+
+
+def test_a_node_named_like_a_drop_keeps_its_own_run_action() -> None:
+    """A node named DropStale_wf_x runs as Wf_DropStale_wf_x_Run: its action is
+    the node's run, not the drop of a stale token."""
+    from adk_libpetri.workflow.compiler import TurnScope
+
+    def DropStale_wf_x(node_input: str) -> str:
+        return node_input
+
+    def finish(node_input: str) -> str:
+        return node_input
+
+    cw = compile_workflow(
+        Workflow(
+            name="w",
+            edges=[
+                (
+                    "START",
+                    FunctionNode(func=DropStale_wf_x, name="DropStale_wf_x"),
+                    FunctionNode(func=finish, name="finish"),
+                )
+            ],
+        )
+    )
+    acts = cw.actions(TurnScope())
+    assert getattr(acts["Wf_DropStale_wf_x_Run"], "__name__", "") != "drop_stale"
+    assert getattr(acts["Wf_DropStale_wf_failed"], "__name__", "") == "drop_stale"

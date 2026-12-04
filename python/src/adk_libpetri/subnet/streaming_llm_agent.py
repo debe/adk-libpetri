@@ -22,7 +22,7 @@ from google.genai import types
 from .._experimental import experimental
 from .._spec import Action, NetSpec
 from . import llm_agent, llm_step, llm_streaming_step, tool_dispatch
-from ._common import IdSupplier, random_id
+from ._common import IdSupplier, InFlight, random_id
 from .actions import bind, merge
 
 if TYPE_CHECKING:
@@ -66,12 +66,15 @@ class Config:
 def action_bindings(llm: BaseLlm, config: Config, handle_ref: HandleRef) -> dict[str, Action]:
     """Full binding map. ``handle_ref`` must be per session (see :func:`runner_factory`)."""
     streaming = llm_streaming_step.Config(config.name, handle_ref, config.invocation_id_supplier)
+    inflight = InFlight()  # kept per running net: the map may serve many sessions
     return bind(
         DEF,
         merge(
-            llm_streaming_step.action_bindings(llm, streaming),
-            tool_dispatch.action_bindings(config.tools, config.tool_context_supplier),
-            llm_agent.own_actions(config.agent_config()),
+            llm_streaming_step.action_bindings(llm, streaming, inflight=inflight),
+            tool_dispatch.action_bindings(
+                config.tools, config.tool_context_supplier, inflight=inflight
+            ),
+            llm_agent.own_actions(config.agent_config(), llm_streaming_step.DEF, inflight=inflight),
         ),
     )
 

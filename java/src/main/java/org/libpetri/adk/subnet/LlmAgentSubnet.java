@@ -8,6 +8,7 @@ import com.google.genai.types.Content;
 import com.google.genai.types.FunctionCall;
 import com.google.genai.types.Part;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -38,7 +39,11 @@ import org.libpetri.adk.colours.AdkColours;
  * <ul>
  *   <li>{@code userIn}      — input,  {@link AdkColours#USER_IN}</li>
  *   <li>{@code turnAbort}   — input,  {@link AdkColours#TURN_ABORT}: abandon
- *       the turn in flight (signalled by {@code PetriAgent} on a failure)</li>
+ *       the turn in flight (signalled by {@code PetriAgent} when a turn's
+ *       caller goes before its answer)</li>
+ *   <li>{@code turnFailed}  (input)  {@link AdkColours#TURN_FAILED}: the turn
+ *       in flight failed (signalled by {@code PetriAgent} on a transition
+ *       failure)</li>
  *   <li>{@code eventOut}    — output, {@link AdkColours#EVENT_OUT}</li>
  *   <li>{@code transfer}    — output, {@link AdkColours#TRANSFER}
  *       (parent net demuxes via {@code Out.xor} over per-agent places)</li>
@@ -48,13 +53,15 @@ import org.libpetri.adk.colours.AdkColours;
  * executor needs it in its initial marking. {@code DEF.instantiate(prefix)}
  * renames it to {@code prefix/turnPermit}, which {@code PetriRunner} does not
  * seed: name it in {@code initialMarking} ({@link #turnPermitOf(Instance)}
- * finds it), or the start fails. The instance's
- * {@code turnAbort} port must be bound to {@link AdkColours#TURN_ABORT} for
- * {@code PetriAgent}'s abort to reach it.
+ * finds it), or the start fails. Leave the instance's {@code turnAbort} and
+ * {@code turnFailed} ports unbound: they become its own
+ * {@code prefix/turnAbort} and {@code prefix/turnFailed}, which
+ * {@code PetriRunner} declares and {@code PetriAgent} signals (see Abort and
+ * Failure below).
  *
  * <h2>Topology</h2>
  * <pre>
- *   [USER_IN] + [TURN_PERMIT] --T_StartTurn--> Out.and([TURN_ACTIVE], [TURN_INPUT])
+ *   [USER_IN] + [TURN_PERMIT] --T_StartTurn--> Out.and([TURN_ACTIVE], [TURN_INPUT], [STEP_BUSY])
  *   [TURN_INPUT] --T_BuildPrompt--> Out.and([LLM_REQUEST], [REASK_BUDGET]*N, [CONVERSATION])
  *
  *   [LLM_REQUEST]  --LlmStepSubnet--> [LLM_RESPONSE]
@@ -66,14 +73,30 @@ import org.libpetri.adk.colours.AdkColours;
  *   [TOOL_RESULTS] + inhibitor(REASK_BUDGET)
  *                  --T_ReAskExhaustedFallback (prio -10)--> [ANSWER] (canned)
  *
- *   [ANSWER]  + [TURN_ACTIVE] + [CONVERSATION], reset(REASK_BUDGET)
+ *   [ANSWER]  + [TURN_ACTIVE] + [CONVERSATION] + [STEP_BUSY], reset(REASK_BUDGET)
  *                  --T_EmitAnswer--> Out.and([EVENT_OUT], [TURN_PERMIT])
- *   [HANDOFF] + [TURN_ACTIVE] + [CONVERSATION], reset(REASK_BUDGET)
+ *   [HANDOFF] + [TURN_ACTIVE] + [CONVERSATION] + [STEP_BUSY], reset(REASK_BUDGET)
  *                  --T_EmitTransfer--> Out.and([TRANSFER], [TURN_PERMIT])
  *
- *   [TURN_ABORT] + [TURN_ACTIVE], reset(every place the turn holds)
- *                  --T_AbortTurn (prio 30)--> [TURN_PERMIT]
- *   [TURN_ABORT] + read(TURN_PERMIT) --T_DropAbort (prio 30)--> (nothing)
+ *   [TURN_ABORT] + [USER_IN] + inhibitor(TURN_ACTIVE)
+ *                                         --T_WithdrawQueued (prio 31)--> (nothing)
+ *   (all prio 30)
+ *   [TURN_ABORT] + [TURN_ACTIVE]          --T_AbortTurn--> [ABORTED]
+ *   [q] + [STEP_BUSY], read(ABORTED)      --T_DropLate_&lt;q&gt;--> (nothing), per chain place q
+ *   [ABORTED] + inhibitor(STEP_BUSY), reset(REASK_BUDGET, CONVERSATION)
+ *                                         --T_ReleaseAborted--> [TURN_PERMIT]
+ *   [TURN_ABORT] + read(ABORTED)          --T_DropAbortWhileAborting--> (nothing)
+ *   [TURN_ABORT] + read(TURN_PERMIT)      --T_DropAbort--> (nothing)
+ *   [TURN_FAILED] + [TURN_ACTIVE], reset(the turn's places) --T_FailTurn--> [TURN_PERMIT]
+ *   [TURN_FAILED] + [ABORTED], reset(the turn's places)     --T_FailAborted--> [TURN_PERMIT]
+ *   [TURN_FAILED] + read(TURN_PERMIT)     --T_DropFailed--> (nothing)
+ *
+ *   (streaming agent only)
+ *   [CHUNK] + read(TURN_ACTIVE) --LlmStreamingStep_EmitChunk (prio 20)--> Out.xor([EVENT_OUT], [LLM_RESPONSE], [UNSENT_PARTIAL])
+ *   [UNSENT_PARTIAL]         --LlmStreamingStep_DropUnsent (prio 20)--> (nothing)
+ *   [CHUNK] + read(ABORTED)  --T_DropLateChunk (prio 30)--> Out.xor([LLM_RESPONSE], [LATE_PARTIAL])
+ *   [LATE_PARTIAL]           --T_DropLatePartial (prio 30)--> (nothing)
+ *   FailTurn and FailAborted also reset CHUNK and LATE_PARTIAL
  * </pre>
  *
  * <h2>One turn at a time</h2>
@@ -84,26 +107,76 @@ import org.libpetri.adk.colours.AdkColours;
  * overlapping input reset the conversation and the budget of the turn still
  * in flight, which then answered with the newcomer's turns, or left both
  * conversations on the place. Every way a turn ends goes through one of
- * three transitions, and each returns the permit: {@code EmitAnswer} (the
+ * five transitions, and each returns the permit: {@code EmitAnswer} (the
  * router's answer, a model-error recovery, a {@code BeforeModel}
- * short-circuit, or the reask-exhausted fallback), {@code EmitTransfer}, and
- * {@code AbortTurn}. The permit-moving transitions only move tokens, so
- * none of them can fail and lose it; {@code BuildPrompt}, which can, runs
- * after {@code StartTurn} has handed the turn its {@code TURN_ACTIVE} token.
+ * short-circuit, or the reask-exhausted fallback), {@code EmitTransfer},
+ * {@code ReleaseAborted}, {@code FailTurn} and {@code FailAborted}. The
+ * permit-moving transitions only move tokens, so none of them can fail and
+ * lose it; {@code BuildPrompt}, which can, runs after {@code StartTurn} has
+ * handed the turn its {@code TURN_ACTIVE} token.
  *
- * <p>A failed transition consumes its inputs and produces nothing, which
- * leaves the turn holding the permit with nothing left to end it.
- * {@link AdkColours#TURN_ABORT} is the way out: {@code AbortTurn} clears the
- * places the turn holds and returns the permit, and {@code DropAbort} drops
- * an abort that arrives while no turn is in flight. {@code DropAbort} ranks
- * above {@code StartTurn}, so an abort and an input that land in one pass
- * with the permit at rest drop the abort before the input's turn starts. An
- * abort clears what is at rest; an action of the turn still running when it
- * lands deposits into the next turn. This agent runs one action at a time,
- * so a failure of one of its own transitions leaves nothing running. The
- * streaming agent does not: its stream stays in flight while it emits
- * chunks, so a failed chunk emission falls under the same late-output
- * limit. See ADR 0005.
+ * <h2>The step chain</h2>
+ * <p>A turn's work is one token moving through its chain places
+ * ({@code TURN_INPUT}, the step's places, the tool round's, {@code ANSWER}
+ * or {@code HANDOFF}), or in flight in an action between them.
+ * {@link Places#STEP_BUSY} marks that the chain owes a result:
+ * {@code StartTurn} marks it with the permit, and the emit or a drop
+ * consumes it with the chain's last token.
+ *
+ * <h2>Abort</h2>
+ * <p>{@code AbortTurn} ends the turn for its caller at once, but keeps the
+ * permit while the chain owes a result: an LLM call or a tool round in
+ * flight lands later, and {@code DropLate_<q>} drops it where it lands
+ * (above every step, the streaming step's chunk emission included; that
+ * emission also reads {@code TURN_ACTIVE}, so a chunk queued in the very
+ * firing pass the abort lands in is not emitted either). Only
+ * then does {@code ReleaseAborted} hand the permit on and clear the
+ * conversation and budget, so an aborted turn's late answer never reaches
+ * the next turn, which the stock proofs check with aborts arriving at any
+ * point. An abort that finds no turn in flight but an input queued is that
+ * input's: {@code WithdrawQueued} takes both, so a turn aborted before it
+ * started never starts, whether it waits behind an aborting turn or lands
+ * in one pass with its abort while the permit is at rest (it ranks above
+ * {@code DropAbort} and {@code StartTurn}). {@code DropAbort} drops an
+ * abort that finds nothing queued and no turn in flight, and
+ * {@code DropAbortWhileAborting} one that arrives while a turn is aborting
+ * already with nothing queued.
+ *
+ * <p>With the stock action bindings ({@link #actionBindings}),
+ * {@code AbortTurn} also cancels the work the turn waits on, so it lands at
+ * once: a model call on the step's error branch, a tool round as one error
+ * result per call (each running tool's thread interrupted), a stream as an
+ * empty terminal chunk. A model call or tool that never returns no longer
+ * holds the session; whatever it still returns is dropped.
+ *
+ * <h2>Failure</h2>
+ * <p>A failed transition consumes its inputs and produces nothing
+ * (EXEC-031), so the chain's token is gone and nothing will land.
+ * {@code PetriAgent} signals {@link AdkColours#TURN_ABORT} and then
+ * {@link AdkColours#TURN_FAILED} on every failure of the agent's own
+ * transitions (an instance's own places, below): {@code AbortTurn} then
+ * {@code FailAborted} (or, both landing in one pass, {@code FailTurn} and
+ * {@code DropAbort}) clear the turn and return the permit at once, and
+ * {@code DropFailed} drops the signal when the turn has ended already. An
+ * abort alone would not do on this net: the aborted turn would wait for a
+ * result that never lands.
+ *
+ * <p>{@code TURN_FAILED} asserts that the turn's work is gone, so it must
+ * only reach an agent whose own transition failed. An instance composed
+ * through {@code DEF.instantiate(prefix)} keeps its {@code turnFailed} port
+ * unbound, so it is the instance's own {@code prefix/turnFailed}, and
+ * {@code PetriAgent} signals it only for a failure of a transition named
+ * {@code prefix/...}. Bound to the net-wide {@link AdkColours#TURN_FAILED},
+ * a failure elsewhere would end its turn while its LLM call is still in
+ * flight, and that call's late answer would reach the next turn.
+ *
+ * <p>Its {@code turnAbort} port stays unbound for the same reason the other
+ * way round: {@code PetriAgent} signals every abort place, the net-wide one
+ * and each instance's {@code prefix/turnAbort}, so each agent hears the abort
+ * on its own place. Two agents bound to one shared {@code TURN_ABORT} would
+ * race for it, and an idle one's {@code DropAbort} could take it ahead of the
+ * busy one's {@code AbortTurn}, whose late answer would then reach the next
+ * turn.
  *
  * <h2>Reask-budget invariant</h2>
  * <p>{@code BuildPrompt} seeds {@code N} unit tokens on {@link Places#REASK_BUDGET}
@@ -148,7 +221,24 @@ public final class LlmAgentSubnet {
         public static final String EMIT_ANSWER               = NAME + "_EmitAnswer";
         public static final String EMIT_TRANSFER             = NAME + "_EmitTransfer";
         public static final String ABORT_TURN                = NAME + "_AbortTurn";
+        public static final String RELEASE_ABORTED           = NAME + "_ReleaseAborted";
         public static final String DROP_ABORT                = NAME + "_DropAbort";
+        public static final String DROP_ABORT_WHILE_ABORTING = NAME + "_DropAbortWhileAborting";
+        /** An abort of an input still queued for the permit: both go. */
+        public static final String WITHDRAW_QUEUED           = NAME + "_WithdrawQueued";
+        public static final String FAIL_TURN                 = NAME + "_FailTurn";
+        public static final String FAIL_ABORTED              = NAME + "_FailAborted";
+        public static final String DROP_FAILED               = NAME + "_DropFailed";
+        /** Streaming agent only: an aborted turn's late stream chunk. */
+        public static final String DROP_LATE_CHUNK           = NAME + "_DropLateChunk";
+        /** Streaming agent only: an aborted turn's late stream partial. */
+        public static final String DROP_LATE_PARTIAL         = NAME + "_DropLatePartial";
+
+        /** The transition that drops an aborted turn's late token on {@code place}. */
+        public static String dropLate(Place<?> place) {
+            return NAME + "_DropLate_" + place.name();
+        }
+
         private Transitions() {}
     }
 
@@ -180,6 +270,27 @@ public final class LlmAgentSubnet {
          * that ends the turn trades it back.
          */
         public static final Place<Void> TURN_ACTIVE = Place.of(NAME + "_turnActive", Void.class);
+
+        /**
+         * Internal place: the turn's step chain owes a result, from
+         * {@code StartTurn} to the emit, while its one token is on a chain
+         * place or in flight (an LLM call, a tool batch).
+         */
+        public static final Place<Void> STEP_BUSY = Place.of(NAME + "_stepBusy", Void.class);
+
+        /**
+         * Internal place: an aborted turn whose step chain still owes a
+         * result. Its late token is dropped where it lands, then
+         * {@code ReleaseAborted} returns the permit.
+         */
+        public static final Place<Void> ABORTED = Place.of(NAME + "_aborted", Void.class);
+
+        /**
+         * Internal place of {@link StreamingLlmAgentSubnet} only: an aborted
+         * turn's late stream partials, on their way to being dropped.
+         */
+        public static final Place<LlmStreamingStepSubnet.LlmResponseChunk> LATE_PARTIAL =
+                Place.of(NAME + "_latePartial", LlmStreamingStepSubnet.LlmResponseChunk.class);
 
         /** Internal place — the admitted user input, waiting for {@code BuildPrompt}. */
         public static final Place<Content> TURN_INPUT = Place.of(NAME + "_turnInput", Content.class);
@@ -369,6 +480,8 @@ public final class LlmAgentSubnet {
         var body = PetriNet.builder(netName)
                 .place(AdkColours.TURN_PERMIT)
                 .place(Places.TURN_ACTIVE)
+                .place(Places.STEP_BUSY)
+                .place(Places.ABORTED)
                 .place(Places.TURN_INPUT)
                 .place(Places.REASK_BUDGET)
                 .place(Places.CONVERSATION)
@@ -376,7 +489,7 @@ public final class LlmAgentSubnet {
                 .place(Places.HANDOFF)
                 .transition(Transition.builder(Transitions.START_TURN)
                         .inputs(Arc.In.one(AdkColours.USER_IN), Arc.In.one(AdkColours.TURN_PERMIT))
-                        .outputs(Arc.Out.and(Places.TURN_ACTIVE, Places.TURN_INPUT))
+                        .outputs(Arc.Out.and(Places.TURN_ACTIVE, Places.TURN_INPUT, Places.STEP_BUSY))
                         .build())
                 .transition(Transition.builder(Transitions.BUILD_PROMPT)
                         .inputs(Arc.In.one(Places.TURN_INPUT))
@@ -398,32 +511,34 @@ public final class LlmAgentSubnet {
                 .transition(RouterSubnet.routeTransition(Places.HANDOFF, Places.ANSWER))
                 .transition(Transition.builder(Transitions.EMIT_ANSWER)
                         .inputs(Arc.In.one(Places.ANSWER), Arc.In.one(Places.TURN_ACTIVE),
-                                Arc.In.one(Places.CONVERSATION))
+                                Arc.In.one(Places.CONVERSATION), Arc.In.one(Places.STEP_BUSY))
                         .reset(Places.REASK_BUDGET)
                         .outputs(Arc.Out.and(AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT))
                         .build())
                 .transition(Transition.builder(Transitions.EMIT_TRANSFER)
                         .inputs(Arc.In.one(Places.HANDOFF), Arc.In.one(Places.TURN_ACTIVE),
-                                Arc.In.one(Places.CONVERSATION))
+                                Arc.In.one(Places.CONVERSATION), Arc.In.one(Places.STEP_BUSY))
                         .reset(Places.REASK_BUDGET)
                         .outputs(Arc.Out.and(AdkColours.TRANSFER, AdkColours.TURN_PERMIT))
                         .build())
-                .transition(abortTurn(stepDef))
-                // Above StartTurn: an abort and an input that land in one
-                // pass with the permit at rest drop the abort first. At equal
-                // priority StartTurn would take the permit and AbortTurn would
-                // then wipe the fresh turn. The read leaves StartTurn enabled.
+                .transitions(turnEnds(stepDef).toArray(Transition[]::new))
+                // An abort that finds nothing queued and no turn in flight.
+                // Above StartTurn, so a stale abort never finds a turn that
+                // started in its own pass; WithdrawQueued (31) outranks it, so
+                // an input that lands in the same pass as its own abort is
+                // withdrawn rather than run.
                 .transition(Transition.builder(Transitions.DROP_ABORT)
                         .inputs(Arc.In.one(AdkColours.TURN_ABORT))
                         .read(AdkColours.TURN_PERMIT)
                         .priority(30)
                         .build())
-                .compose(stepDef)
+                .compose(chunksOnlyWhileActive(stepDef))
                 .compose(ToolDispatchSubnet.DEF)
                 .build();
         var iface = Interface.builder()
                 .inputPort("userIn", AdkColours.USER_IN)
                 .inputPort("turnAbort", AdkColours.TURN_ABORT)
+                .inputPort("turnFailed", AdkColours.TURN_FAILED)
                 .outputPort("eventOut", AdkColours.EVENT_OUT)
                 .outputPort("transfer", AdkColours.TRANSFER)
                 .build();
@@ -431,65 +546,219 @@ public final class LlmAgentSubnet {
     }
 
     /**
-     * {@code AbortTurn}: takes the turn's {@link Places#TURN_ACTIVE} token back for
-     * the permit and resets every place a turn holds, the step subnet's own
-     * places included (all of {@code stepDef}'s places but its egress).
+     * Where the turn's one step-chain token can rest: the turn input, the
+     * step's places (its egress, the streaming step's chunk queue and its
+     * unsent partials aside),
+     * the router's outcomes and the tool round's.
      */
-    private static Transition abortTurn(SubnetDef<Void> stepDef) {
-        var held = new LinkedHashSet<Place<?>>(List.of(
-                Places.TURN_INPUT, Places.REASK_BUDGET, Places.CONVERSATION,
-                Places.ANSWER, Places.HANDOFF,
-                AdkColours.LLM_REQUEST, AdkColours.LLM_RESPONSE,
+    static List<Place<?>> chainPlaces(SubnetDef<Void> stepDef) {
+        var places = new LinkedHashSet<Place<?>>(List.of(
+                Places.TURN_INPUT, AdkColours.LLM_REQUEST, AdkColours.LLM_RESPONSE,
                 AdkColours.TOOL_CALLS, AdkColours.TOOL_RESULTS));
         for (var place : stepDef.body().places()) {
-            if (!place.equals(AdkColours.EVENT_OUT)) held.add(place);
+            if (!place.equals(AdkColours.EVENT_OUT)
+                    && !place.equals(LlmStreamingStepSubnet.Places.CHUNK)
+                    && !place.equals(LlmStreamingStepSubnet.Places.UNSENT_PARTIAL)) {
+                places.add(place);
+            }
         }
-        // Above every step of the turn, the streaming step's chunk emission
-        // (20) included: a chunk admitted in the same pass as the abort is
-        // reset with the turn instead of being emitted as a partial of it.
-        var builder = Transition.builder(Transitions.ABORT_TURN)
+        places.add(Places.ANSWER);
+        places.add(Places.HANDOFF);
+        return List.copyOf(places);
+    }
+
+    /**
+     * The streaming step with {@code EmitChunk} reading {@link Places#TURN_ACTIVE};
+     * any other step unchanged.
+     *
+     * <p>libpetri fixes a firing pass's ready set when the pass starts: a chunk
+     * queued in the pass an abort lands in would still be emitted after
+     * {@code AbortTurn} (ranked higher) fired. A consumed read is seen within
+     * the pass, so the read arc stops it, and {@code DropLateChunk} takes it in
+     * the next pass. The standalone {@link LlmStreamingStepSubnet#DEF} is
+     * unchanged.
+     */
+    private static SubnetDef<Void> chunksOnlyWhileActive(SubnetDef<Void> stepDef) {
+        if (!streams(stepDef)) return stepDef;
+        var body = PetriNet.builder(stepDef.body().name());
+        stepDef.body().places().forEach(body::place);
+        for (var t : stepDef.body().transitions()) {
+            body.transition(t.name().equals(LlmStreamingStepSubnet.Transitions.EMIT_CHUNK)
+                    ? withRead(t, Places.TURN_ACTIVE)
+                    : t);
+        }
+        return SubnetDef.fromNet(body.build(), stepDef.iface());
+    }
+
+    /** {@code t} with one more read arc, on {@code place}. */
+    private static Transition withRead(Transition t, Place<?> place) {
+        var builder = Transition.builder(t.name())
+                .inputs(t.inputSpecs().toArray(Arc.In[]::new))
+                .outputs(t.outputSpec())
+                .timing(t.timing())
+                .priority(t.priority());
+        t.inhibitors().forEach(builder::inhibitorArc);
+        t.reads().forEach(builder::readArc);
+        t.resets().forEach(builder::resetArc);
+        if (t.matchSpec() != null) builder.match(t.matchSpec());
+        if (t.action() != null) builder.action(t.action());
+        return builder.readArc(new Arc.Read<>(place)).build();
+    }
+
+    private static boolean streams(SubnetDef<Void> stepDef) {
+        return stepDef.body().places().contains(LlmStreamingStepSubnet.Places.CHUNK);
+    }
+
+    /**
+     * How a turn ends other than by its answer: aborted, or failed.
+     *
+     * <p>An abort does not hand the permit back while the step chain owes a
+     * result ({@link Places#STEP_BUSY}): the late token is dropped where it
+     * lands, so it never reaches the next turn. A failure took the chain's
+     * token with it, so it ends the turn at once. All of them rank above
+     * every step of the turn, the streaming step's chunk emission (20)
+     * included.
+     */
+    private static List<Transition> turnEnds(SubnetDef<Void> stepDef) {
+        var chain = chainPlaces(stepDef);
+        // What the chain's actions deposit beside its token: cleared once no
+        // chain action can still be in flight, not when the abort lands.
+        List<Place<?>> shell = List.of(Places.REASK_BUDGET, Places.CONVERSATION);
+        var ends = new ArrayList<Transition>();
+        ends.add(Transition.builder(Transitions.ABORT_TURN)
                 .inputs(Arc.In.one(AdkColours.TURN_ABORT), Arc.In.one(Places.TURN_ACTIVE))
+                .outputs(Arc.Out.place(Places.ABORTED))
+                .priority(30)
+                .build());
+        var release = Transition.builder(Transitions.RELEASE_ABORTED)
+                .inputs(Arc.In.one(Places.ABORTED))
+                .inhibitor(Places.STEP_BUSY)
                 .outputs(Arc.Out.place(AdkColours.TURN_PERMIT))
                 .priority(30);
-        for (var place : held) builder.reset(place);
-        return builder.build();
+        ends.add(release.resets(shell.toArray(Place<?>[]::new)).build());
+        for (var q : chain) {
+            ends.add(Transition.builder(Transitions.dropLate(q))
+                    .inputs(Arc.In.one(q), Arc.In.one(Places.STEP_BUSY))
+                    .read(Places.ABORTED)
+                    .priority(30)
+                    .build());
+        }
+        // An abort of an input still waiting for the permit (behind an
+        // aborting turn, or landing with it in one pass): the input is that
+        // abort's turn, so both go and the turn never starts. It outranks
+        // every other consumer of an abort; its inhibitor leaves the abort
+        // of a turn in flight to AbortTurn.
+        ends.add(Transition.builder(Transitions.WITHDRAW_QUEUED)
+                .inputs(Arc.In.one(AdkColours.TURN_ABORT), Arc.In.one(AdkColours.USER_IN))
+                .inhibitor(Places.TURN_ACTIVE)
+                .priority(31)
+                .build());
+        ends.add(Transition.builder(Transitions.DROP_ABORT_WHILE_ABORTING)
+                .inputs(Arc.In.one(AdkColours.TURN_ABORT))
+                .read(Places.ABORTED)
+                .priority(30)
+                .build());
+        // A failed turn's stream chunks still queued: they would stream into
+        // the next turn.
+        List<Place<?>> stream = streams(stepDef)
+                ? List.of(LlmStreamingStepSubnet.Places.CHUNK, Places.LATE_PARTIAL)
+                : List.of();
+        ends.add(failTransition(Transitions.FAIL_TURN, Places.TURN_ACTIVE, shell, chain, stream));
+        ends.add(failTransition(Transitions.FAIL_ABORTED, Places.ABORTED, shell, chain, stream));
+        ends.add(Transition.builder(Transitions.DROP_FAILED)
+                .inputs(Arc.In.one(AdkColours.TURN_FAILED))
+                .read(AdkColours.TURN_PERMIT)
+                .priority(30)
+                .build());
+        if (streams(stepDef)) {
+            // A late stream's partials go; its merged response ends the chain.
+            ends.add(Transition.builder(Transitions.DROP_LATE_CHUNK)
+                    .inputs(Arc.In.one(LlmStreamingStepSubnet.Places.CHUNK))
+                    .read(Places.ABORTED)
+                    .outputs(Arc.Out.xor(AdkColours.LLM_RESPONSE, Places.LATE_PARTIAL))
+                    .priority(30)
+                    .build());
+            ends.add(Transition.builder(Transitions.DROP_LATE_PARTIAL)
+                    .inputs(Arc.In.one(Places.LATE_PARTIAL))
+                    .priority(30)
+                    .build());
+        }
+        return ends;
+    }
+
+    /** {@code FailTurn} / {@code FailAborted}: end the failed turn at once. */
+    private static Transition failTransition(String name, Place<Void> ended, List<Place<?>> shell,
+                                             List<Place<?>> chain, List<Place<?>> stream) {
+        var builder = Transition.builder(name)
+                .inputs(Arc.In.one(AdkColours.TURN_FAILED), Arc.In.one(ended))
+                .outputs(Arc.Out.place(AdkColours.TURN_PERMIT))
+                .priority(30);
+        return builder.resets(shell.toArray(Place<?>[]::new))
+                .resets(chain.toArray(Place<?>[]::new))
+                .reset(Places.STEP_BUSY)
+                .resets(stream.toArray(Place<?>[]::new))
+                .build();
     }
 
     /**
      * Full binding map — merges the contributing subnets' action bindings
      * with the agent's own. The merged map is validated against
      * {@link #DEF} by {@link SubnetActions#bind}.
+     *
+     * <p>The returned actions share one record of the turn's work in flight:
+     * {@code AbortTurn} cancels the model call or the tool round the aborted
+     * turn is waiting on (see Abort above). The record is kept per run and
+     * per agent instance (the transition-name prefix), so one map can serve
+     * many sessions' runners and several instances of the agent in one net.
      */
     public static Map<String, TransitionAction> actionBindings(BaseLlm baseLlm, Config config) {
         Objects.requireNonNull(baseLlm, "baseLlm");
         Objects.requireNonNull(config, "config");
 
+        var inflight = new InFlight();
         return SubnetActions.bind(DEF, SubnetActions.merge(
-                LlmStepSubnet.actionBindings(baseLlm, config.callbacks()),
+                LlmStepSubnet.actionBindings(baseLlm, config.callbacks(), inflight),
                 ToolDispatchSubnet.actionBindings(
-                        config.tools(), config.toolContext(), config.dispatchExecutor()),
-                ownActions(config)));
+                        config.tools(), config.toolContext(), config.dispatchExecutor(), inflight),
+                ownActions(config, LlmStepSubnet.DEF, inflight)));
     }
 
     /**
      * The agent's own transitions, router included, shared with
-     * {@link StreamingLlmAgentSubnet}.
+     * {@link StreamingLlmAgentSubnet}: {@code stepDef} is the step subnet the
+     * agent was composed with, whose places get a {@code DropLate} each.
+     * {@code inflight} is the step's and the dispatch's: {@code StartTurn}
+     * resets it and {@code AbortTurn} cancels it.
      */
-    static Map<String, TransitionAction> ownActions(Config config) {
-        return Map.of(
-                Transitions.START_TURN,                startTurnAction(),
-                Transitions.BUILD_PROMPT,              buildPromptAction(config),
-                Transitions.RE_ASK,                    reAskAction(config),
-                Transitions.RE_ASK_EXHAUSTED_FALLBACK, reAskExhaustedFallbackAction(config),
-                RouterSubnet.Transitions.ROUTE,
-                        RouterSubnet.routeAction(routerConfig(config), Places.HANDOFF, Places.ANSWER),
-                Transitions.EMIT_ANSWER,               emitAction(Places.ANSWER, AdkColours.EVENT_OUT),
-                Transitions.EMIT_TRANSFER,             emitAction(Places.HANDOFF, AdkColours.TRANSFER),
-                Transitions.ABORT_TURN,                abortTurnAction(),
-                Transitions.DROP_ABORT,                ctx -> {
-                    ctx.input(AdkColours.TURN_ABORT);   // no turn in flight: nothing to abort
-                    return CompletableFuture.completedFuture(null);
-                });
+    static Map<String, TransitionAction> ownActions(Config config, SubnetDef<Void> stepDef,
+                                                    InFlight inflight) {
+        var actions = new LinkedHashMap<String, TransitionAction>();
+        for (var q : chainPlaces(stepDef)) {
+            actions.put(Transitions.dropLate(q), dropLateAction(q));
+        }
+        if (streams(stepDef)) {
+            actions.put(Transitions.DROP_LATE_CHUNK, dropLateChunkAction());
+            actions.put(Transitions.DROP_LATE_PARTIAL, consume(Places.LATE_PARTIAL));
+        }
+        actions.put(Transitions.START_TURN,                startTurnAction(inflight));
+        actions.put(Transitions.BUILD_PROMPT,              buildPromptAction(config));
+        actions.put(Transitions.RE_ASK,                    reAskAction(config));
+        actions.put(Transitions.RE_ASK_EXHAUSTED_FALLBACK, reAskExhaustedFallbackAction(config));
+        actions.put(RouterSubnet.Transitions.ROUTE,
+                RouterSubnet.routeAction(routerConfig(config), Places.HANDOFF, Places.ANSWER));
+        actions.put(Transitions.EMIT_ANSWER,               emitAction(Places.ANSWER, AdkColours.EVENT_OUT));
+        actions.put(Transitions.EMIT_TRANSFER,             emitAction(Places.HANDOFF, AdkColours.TRANSFER));
+        actions.put(Transitions.ABORT_TURN,                abortTurnAction(inflight));
+        actions.put(Transitions.RELEASE_ABORTED,           releaseAbortedAction());
+        // No turn in flight, or one aborting already: nothing to abort.
+        actions.put(Transitions.DROP_ABORT,                consume(AdkColours.TURN_ABORT));
+        actions.put(Transitions.DROP_ABORT_WHILE_ABORTING, consume(AdkColours.TURN_ABORT));
+        actions.put(Transitions.WITHDRAW_QUEUED,           withdrawQueuedAction());
+        actions.put(Transitions.FAIL_TURN,                 failAction(Places.TURN_ACTIVE));
+        actions.put(Transitions.FAIL_ABORTED,              failAction(Places.ABORTED));
+        // The failed turn has ended already.
+        actions.put(Transitions.DROP_FAILED,               consume(AdkColours.TURN_FAILED));
+        return actions;
     }
 
     static RouterSubnet.Config routerConfig(Config c) {
@@ -500,15 +769,17 @@ public final class LlmAgentSubnet {
 
     // ======================== Agent-owned actions ========================
 
-    // The permit-moving actions (StartTurn, the emits, AbortTurn) only move
-    // tokens. A failure there would lose the permit with no turn left to
+    // The permit-moving actions (StartTurn, the emits, ReleaseAborted, the
+    // fails) only move tokens. A failure there would lose the permit with no turn left to
     // abort, so nothing that can throw belongs in them.
 
-    static TransitionAction startTurnAction() {
+    static TransitionAction startTurnAction(InFlight inflight) {
         return ctx -> {
+            inflight.reset(ctx);
             ctx.input(AdkColours.TURN_PERMIT);
             ctx.output(Places.TURN_INPUT, ctx.input(AdkColours.USER_IN));
             ctx.output(Places.TURN_ACTIVE, (Void) null);
+            ctx.output(Places.STEP_BUSY, (Void) null);
             return CompletableFuture.completedFuture(null);
         };
     }
@@ -578,17 +849,84 @@ public final class LlmAgentSubnet {
         return ctx -> {
             ctx.input(Places.TURN_ACTIVE);
             ctx.input(Places.CONVERSATION);
+            ctx.input(Places.STEP_BUSY);
             ctx.output(boundary, ctx.input(outcome));
             ctx.output(AdkColours.TURN_PERMIT, (Void) null);
             return CompletableFuture.completedFuture(null);
         };
     }
 
-    private static TransitionAction abortTurnAction() {
+    /**
+     * {@code AbortTurn}: cancels the turn's work in flight, which then lands
+     * where {@code DropLate} takes it.
+     */
+    private static TransitionAction abortTurnAction(InFlight inflight) {
         return ctx -> {
             ctx.input(AdkColours.TURN_ABORT);
             ctx.input(Places.TURN_ACTIVE);
+            inflight.cancel(ctx);
+            ctx.output(Places.ABORTED, (Void) null);
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    private static TransitionAction releaseAbortedAction() {
+        return ctx -> {
+            ctx.input(Places.ABORTED);
             ctx.output(AdkColours.TURN_PERMIT, (Void) null);
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    /** {@code FailTurn} / {@code FailAborted}: the resets clear the turn. */
+    private static TransitionAction failAction(Place<Void> ended) {
+        return ctx -> {
+            ctx.input(AdkColours.TURN_FAILED);
+            ctx.input(ended);
+            ctx.output(AdkColours.TURN_PERMIT, (Void) null);
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    /** {@code WithdrawQueued}: the abort and the queued input it withdraws. */
+    private static TransitionAction withdrawQueuedAction() {
+        return ctx -> {
+            ctx.input(AdkColours.TURN_ABORT);
+            ctx.input(AdkColours.USER_IN);
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    /** {@code DropLate_<q>}: an aborted turn's late result; nobody waits for it. */
+    private static TransitionAction dropLateAction(Place<?> place) {
+        return ctx -> {
+            ctx.input(place);
+            ctx.input(Places.STEP_BUSY);
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    /**
+     * {@code DropLateChunk}: a terminal chunk goes on to {@code LLM_RESPONSE},
+     * where {@code DropLate_llmResponse} drops it with the chain's debt; a
+     * partial goes to {@link Places#LATE_PARTIAL}.
+     */
+    private static TransitionAction dropLateChunkAction() {
+        return ctx -> {
+            var chunk = ctx.input(LlmStreamingStepSubnet.Places.CHUNK);
+            if (chunk.terminal()) {
+                ctx.output(AdkColours.LLM_RESPONSE, chunk.partial());
+            } else {
+                ctx.output(Places.LATE_PARTIAL, chunk);
+            }
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    /** Takes one token of {@code place} and produces nothing. */
+    private static TransitionAction consume(Place<?> place) {
+        return ctx -> {
+            ctx.input(place);
             return CompletableFuture.completedFuture(null);
         };
     }

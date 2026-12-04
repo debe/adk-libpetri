@@ -14,3 +14,10 @@
   a replacement for it waits.
 - **REG-006** `discard(key)` ends a session without saving and removes its
   checkpoint.
+- **REG-007** (Python) With `idle_timeout`, a sweeper (`evict_idle`) closes
+  a runner no `using(...)` body holds and no lookup has touched for that
+  long, once it rests as it started (`rests_as_started`); the next turn
+  starts a fresh one. A runner whose marking holds state is checkpointed
+  first when the registry has a checkpoint store, and otherwise kept, with
+  one warning. The registry a `PetriWorkflow` or `PetriNet` node makes for
+  itself uses 15 minutes.

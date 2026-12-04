@@ -6,6 +6,7 @@ import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
+import io.reactivex.rxjava3.disposables.Disposable;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -14,6 +15,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 import org.libpetri.adk.Experimental;
@@ -24,6 +26,7 @@ import org.libpetri.core.Place;
 import org.libpetri.core.SubnetDef;
 import org.libpetri.core.Transition;
 import org.libpetri.core.TransitionAction;
+import org.libpetri.core.TransitionContext;
 import org.libpetri.runtime.PetriNetExecutor;
 
 /**
@@ -68,8 +71,15 @@ import org.libpetri.runtime.PetriNetExecutor;
  *                   side effect: inject N partial chunks, then
  *                   one terminal merged response into CHUNK env place
  *
- *   [CHUNK]env --T_EmitChunk--> Out.xor([EVENT_OUT], [LLM_RESPONSE])
+ *   [CHUNK]env --T_EmitChunk--> Out.xor([EVENT_OUT], [LLM_RESPONSE], [UNSENT_PARTIAL])
+ *   [UNSENT_PARTIAL] --T_DropUnsent--> (nothing)
  * </pre>
+ *
+ * <p>{@code T_EmitChunk} is total: a partial it cannot turn into an event
+ * (the invocation id supplier throws, say) goes to {@code UNSENT_PARTIAL}
+ * with a warning, and {@code T_DropUnsent} drops it. A failed emission would
+ * otherwise count as a failure of the whole turn while the stream still
+ * runs, and the stream's terminal chunk would then answer a later turn.
  *
  * <h2>Executor wiring</h2>
  * <p>{@code T_LlmCallStream}'s action needs an executor handle (to
@@ -101,9 +111,12 @@ public final class LlmStreamingStepSubnet {
 
     public static final String NAME = "LlmStreamingStep";
 
+    private static final System.Logger LOG = System.getLogger(LlmStreamingStepSubnet.class.getName());
+
     public static final class Transitions {
         public static final String LLM_CALL_STREAM  = NAME + "_LlmCallStream";
         public static final String EMIT_CHUNK       = NAME + "_EmitChunk";
+        public static final String DROP_UNSENT      = NAME + "_DropUnsent";
         private Transitions() {}
     }
 
@@ -115,6 +128,13 @@ public final class LlmStreamingStepSubnet {
          */
         public static final Place<LlmResponseChunk> CHUNK =
                 Place.of(NAME + "_chunk", LlmResponseChunk.class);
+
+        /**
+         * A partial {@code T_EmitChunk} could not turn into an event, on its
+         * way to being dropped by {@code T_DropUnsent}.
+         */
+        public static final Place<LlmResponseChunk> UNSENT_PARTIAL =
+                Place.of(NAME + "_unsentPartial", LlmResponseChunk.class);
 
         private Places() {}
     }
@@ -167,12 +187,18 @@ public final class LlmStreamingStepSubnet {
             .place(AdkColours.LLM_RESPONSE)
             .place(AdkColours.EVENT_OUT)
             .place(Places.CHUNK)
+            .place(Places.UNSENT_PARTIAL)
             .transition(Transition.builder(Transitions.LLM_CALL_STREAM)
                     .inputs(Arc.In.one(AdkColours.LLM_REQUEST))
                     .build())
             .transition(Transition.builder(Transitions.EMIT_CHUNK)
                     .inputs(Arc.In.one(Places.CHUNK))
-                    .outputs(Arc.Out.xor(AdkColours.EVENT_OUT, AdkColours.LLM_RESPONSE))
+                    .outputs(Arc.Out.xor(AdkColours.EVENT_OUT, AdkColours.LLM_RESPONSE,
+                            Places.UNSENT_PARTIAL))
+                    .priority(20)
+                    .build())
+            .transition(Transition.builder(Transitions.DROP_UNSENT)
+                    .inputs(Arc.In.one(Places.UNSENT_PARTIAL))
                     .priority(20)
                     .build())
             .inputPort("llmRequest",   AdkColours.LLM_REQUEST)
@@ -181,11 +207,22 @@ public final class LlmStreamingStepSubnet {
             .build();
 
     public static Map<String, TransitionAction> actionBindings(BaseLlm baseLlm, Config config) {
+        return actionBindings(baseLlm, config, null);
+    }
+
+    /**
+     * {@link #actionBindings(BaseLlm, Config)} for a stock agent: with
+     * {@code inflight}, an abort of the turn cancels the stream, which then
+     * ends with an empty terminal chunk.
+     */
+    static Map<String, TransitionAction> actionBindings(BaseLlm baseLlm, Config config,
+                                                        InFlight inflight) {
         Objects.requireNonNull(baseLlm, "baseLlm");
         Objects.requireNonNull(config, "config");
         var session = new LinkedHashMap<String, TransitionAction>();
-        session.put(Transitions.LLM_CALL_STREAM, llmCallStreamAction(baseLlm, config));
+        session.put(Transitions.LLM_CALL_STREAM, llmCallStreamAction(baseLlm, config, inflight));
         session.put(Transitions.EMIT_CHUNK,      emitChunkAction(config));
+        session.put(Transitions.DROP_UNSENT,     dropUnsentAction());
         return SubnetActions.bind(DEF, session);
     }
 
@@ -193,7 +230,8 @@ public final class LlmStreamingStepSubnet {
     //  Actions
     // ============================================================
 
-    private static TransitionAction llmCallStreamAction(BaseLlm baseLlm, Config config) {
+    private static TransitionAction llmCallStreamAction(BaseLlm baseLlm, Config config,
+                                                        InFlight inflight) {
         return ctx -> {
             var executor = config.executorRef().get();
             if (executor == null) {
@@ -203,7 +241,7 @@ public final class LlmStreamingStepSubnet {
                                 + " PetriRunner.Builder.deferredExecutorRef(...), or set it"
                                 + " after building the executor and before it runs."));
             }
-            return streamChunks(baseLlm, ctx.input(AdkColours.LLM_REQUEST), executor);
+            return streamChunks(baseLlm, ctx.input(AdkColours.LLM_REQUEST), executor, inflight, ctx);
         };
     }
 
@@ -219,7 +257,8 @@ public final class LlmStreamingStepSubnet {
      * this module builds without preview features.
      */
     private static CompletableFuture<Void> streamChunks(
-            BaseLlm baseLlm, LlmRequest request, PetriNetExecutor executor) {
+            BaseLlm baseLlm, LlmRequest request, PetriNetExecutor executor, InFlight inflight,
+            TransitionContext ctx) {
 
         // Load-bearing contract: this fabricates a FRESH EnvironmentPlace
         // wrapper, yet it injects onto the SAME env place the runner
@@ -236,18 +275,55 @@ public final class LlmStreamingStepSubnet {
         var injections = new ArrayList<CompletableFuture<Boolean>>();
 
         CompletableFuture<Void> done = new CompletableFuture<>();
-        baseLlm.generateContent(request, /* stream */ true)
+        // Exactly one of the stream's end (complete or error) and an abort
+        // lands. An abort disposes the stream and ends the step with an empty
+        // terminal chunk: the turn's chain token, which the aborted agent's
+        // DropLateChunk then takes.
+        var ended = new AtomicBoolean();
+        var subscription = new AtomicReference<Disposable>();
+        Runnable abort = () -> {
+            // Under the lock a chunk's injection takes, so no partial is
+            // injected after the abort's terminal chunk.
+            synchronized (ended) {
+                if (!ended.compareAndSet(false, true)) return;
+                executor.inject(chunkEnv, new LlmResponseChunk(LlmResponse.builder().build(), true));
+            }
+            done.complete(null);
+            var stream = subscription.get();
+            if (stream != null) stream.dispose();
+        };
+        Runnable untrack = inflight == null ? () -> { } : inflight.track(ctx, abort);
+        if (untrack == null) {
+            abort.run();
+            return done;
+        }
+        done.whenComplete((v, e) -> untrack.run());
+        var stream = baseLlm.generateContent(request, /* stream */ true)
                 .subscribe(
                         chunk -> {
-                            // True incremental injection: each partial chunk lands on
-                            // CHUNK as the model stream produces it. T_EmitChunk
-                            // outranks Router, so the terminal cannot overtake a
-                            // queued partial.
-                            collected.add(chunk);
-                            injections.add(executor.inject(chunkEnv, new LlmResponseChunk(chunk)));
+                            synchronized (ended) {
+                                if (ended.get()) return;
+                                // True incremental injection: each partial chunk lands on
+                                // CHUNK as the model stream produces it. T_EmitChunk
+                                // outranks Router, so the terminal cannot overtake a
+                                // queued partial.
+                                collected.add(chunk);
+                                injections.add(executor.inject(chunkEnv, new LlmResponseChunk(chunk)));
+                            }
                         },
-                        done::completeExceptionally,
-                        () -> completeStream(executor, chunkEnv, collected, injections, done));
+                        error -> {
+                            if (ended.compareAndSet(false, true)) done.completeExceptionally(error);
+                        },
+                        () -> {
+                            boolean complete;
+                            synchronized (ended) {
+                                complete = ended.compareAndSet(false, true);
+                            }
+                            if (complete) completeStream(executor, chunkEnv, collected, injections, done);
+                        });
+        subscription.set(stream);
+        // Aborted before the subscription was set: dispose it here.
+        if (ended.get()) stream.dispose();
         return done;
     }
 
@@ -300,14 +376,34 @@ public final class LlmStreamingStepSubnet {
             if (chunk.terminal()) {
                 ctx.output(AdkColours.LLM_RESPONSE, chunk.partial());
             } else {
-                Event partial = Event.builder()
-                        .invocationId(config.invocationIdSupplier().get())
-                        .author(config.author())
-                        .content(chunk.partial().content().orElse(null))
-                        .partial(Boolean.TRUE)
-                        .build();
+                // Total for partials: a partial that cannot be emitted is
+                // dropped, not a failure. A failure here would end the turn
+                // while the stream still runs, and its terminal chunk would
+                // then answer the next turn.
+                Event partial;
+                try {
+                    partial = Event.builder()
+                            .invocationId(config.invocationIdSupplier().get())
+                            .author(config.author())
+                            .content(chunk.partial().content().orElse(null))
+                            .partial(Boolean.TRUE)
+                            .build();
+                } catch (RuntimeException e) {
+                    LOG.log(System.Logger.Level.WARNING,
+                            "could not emit a stream partial; dropped", e);
+                    ctx.output(Places.UNSENT_PARTIAL, chunk);
+                    return CompletableFuture.completedFuture(null);
+                }
                 ctx.output(AdkColours.EVENT_OUT, partial);
             }
+            return CompletableFuture.completedFuture(null);
+        };
+    }
+
+    /** {@code T_DropUnsent}: a partial {@code T_EmitChunk} could not emit. */
+    private static TransitionAction dropUnsentAction() {
+        return ctx -> {
+            ctx.input(Places.UNSENT_PARTIAL);
             return CompletableFuture.completedFuture(null);
         };
     }

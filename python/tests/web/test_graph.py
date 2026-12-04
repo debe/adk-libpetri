@@ -482,13 +482,18 @@ def test_each_run_lights_the_transition_that_runs_it(composed: NetGraph) -> None
 
 
 def test_a_place_nothing_produces_is_drawn_dim_and_is_not_a_predecessor() -> None:
-    """``turnAbort`` of the composed pattern: bound to the stock subnet, never produced."""
-    g = load_net(str(PATTERNS / "composed_agent.yaml")).graph
+    """``turnAbort`` of a net that takes it itself: the runner signals it, nothing
+    in the net produces it."""
+    g = load_net(str(BLUEPRINTS / "bp_turns" / "envdrop.yaml")).graph
     dot = g.to_dot(key=True)
     abort = _line(dot, "place:turnAbort")
     assert "dotted" in abort and "nothing in this net produces it" in abort
-    assert _incoming(dot)["assistant"] == ["question"]
     assert "dotted: nothing produces it" in dot
+
+
+def test_a_mounted_stock_agents_predecessors_are_its_bound_inputs() -> None:
+    g = load_net(str(PATTERNS / "composed_agent.yaml")).graph
+    assert _incoming(g.to_dot(key=True))["assistant"] == ["question"]
 
 
 def test_the_key_wraps_and_names_tokens() -> None:

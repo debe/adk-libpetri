@@ -19,11 +19,18 @@ same ref to ``PetriRunner.builder(...).handle_ref(ref)``, one per session;
 ``StreamingLlmAgentSubnet.runner_factory`` does this for you.
 
     [LLM_REQUEST] --LlmCallStream--> (side effect: inject N partials + 1 terminal into CHUNK)
-    [CHUNK]env    --EmitChunk (prio 20)--> xor([EVENT_OUT], [LLM_RESPONSE])
+    [CHUNK]env    --EmitChunk (prio 20)--> xor([EVENT_OUT], [LLM_RESPONSE], [UNSENT_PARTIAL])
+    [UNSENT_PARTIAL] --DropUnsent (prio 20)--> (nothing)
+
+``EmitChunk`` cannot fail on a partial: the stream is still running, and a
+failure would end the turn while its rest is still to come. A partial whose
+event cannot be built (an ``invocation_id_supplier`` that raises) is logged
+and dropped; the merged response still answers the turn.
 """
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -37,7 +44,7 @@ from .. import colours as C
 from .._aio import on_loop
 from .._experimental import experimental
 from .._spec import Action, Ctx, NetSpec, Place, Port, TransitionSpec, one, xor
-from ._common import IdSupplier, random_id
+from ._common import CANCELLED, IdSupplier, InFlight, flight_of, random_id
 from .actions import bind
 
 if TYPE_CHECKING:
@@ -45,10 +52,13 @@ if TYPE_CHECKING:
 
 NAME = "LlmStreamingStep"
 
+log = logging.getLogger("adk_libpetri.subnet")
+
 
 class Transitions:
     LLM_CALL_STREAM = f"{NAME}_LlmCallStream"
     EMIT_CHUNK = f"{NAME}_EmitChunk"
+    DROP_UNSENT = f"{NAME}_DropUnsent"
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +72,8 @@ class LlmResponseChunk:
 class Places:
     CHUNK: Place[LlmResponseChunk] = Place(f"{NAME}_chunk", LlmResponseChunk)
     """Per-chunk arrival queue; declare it as an env place on the runner."""
+    UNSENT_PARTIAL: Place[LlmResponseChunk] = Place(f"{NAME}_unsentPartial", LlmResponseChunk)
+    """A partial whose event could not be built: dropped, while the stream goes on."""
 
 
 @experimental
@@ -79,9 +91,10 @@ DEF = NetSpec(
         TransitionSpec(
             Transitions.EMIT_CHUNK,
             (one(Places.CHUNK),),
-            xor(C.EVENT_OUT, C.LLM_RESPONSE),
+            xor(C.EVENT_OUT, C.LLM_RESPONSE, Places.UNSENT_PARTIAL),
             priority=20,
         ),
+        TransitionSpec(Transitions.DROP_UNSENT, (one(Places.UNSENT_PARTIAL),), priority=20),
     ),
     extra_places=(C.LLM_RESPONSE, C.EVENT_OUT, Places.CHUNK),
     ports=(
@@ -120,7 +133,12 @@ async def stream_chunks(llm: BaseLlm, request: LlmRequest, ref: HandleRef) -> No
         raise RuntimeError("terminal chunk injection was rejected before streaming completed")
 
 
-def action_bindings(llm: BaseLlm, config: Config) -> dict[str, Action]:
+def action_bindings(
+    llm: BaseLlm, config: Config, *, inflight: InFlight | None = None
+) -> dict[str, Action]:
+    """The step's actions. With ``inflight`` (the stock agent's), an abort cancels
+    the stream, which then ends with an empty terminal chunk for the agent to drop."""
+
     async def llm_call_stream(ctx: Ctx) -> None:
         if not config.handle_ref.is_set:
             raise RuntimeError(
@@ -128,26 +146,42 @@ def action_bindings(llm: BaseLlm, config: Config) -> dict[str, Action]:
                 "PetriRunner.builder(...).handle_ref(ref)."
             )
         request = ctx.input(C.LLM_REQUEST)
-        await on_loop(stream_chunks(llm, request, config.handle_ref))
+        stream = stream_chunks(llm, request, config.handle_ref)
+        flight = flight_of(inflight, ctx)
+        if await on_loop(flight.run(stream) if flight is not None else stream) is CANCELLED:
+            # The chain's token is the terminal chunk: land one, or the turn's debt stays.
+            config.handle_ref.get().inject(
+                Places.CHUNK.name, LlmResponseChunk(LlmResponse(), terminal=True)
+            )
 
     def emit_chunk(ctx: Ctx) -> None:
         chunk = ctx.input(Places.CHUNK)
         if chunk.terminal:
             ctx.output(C.LLM_RESPONSE, chunk.partial)
-        else:
-            ctx.output(
-                C.EVENT_OUT,
-                Event(
-                    invocation_id=config.invocation_id_supplier(),
-                    author=config.author,
-                    content=chunk.partial.content,
-                    partial=True,
-                ),
+            return
+        try:
+            event = Event(
+                invocation_id=config.invocation_id_supplier(),
+                author=config.author,
+                content=chunk.partial.content,
+                partial=True,
             )
+        except Exception:
+            log.warning("could not emit a stream partial; dropped", exc_info=True)
+            ctx.output(Places.UNSENT_PARTIAL, chunk)
+            return
+        ctx.output(C.EVENT_OUT, event)
+
+    def drop_unsent(ctx: Ctx) -> None:
+        ctx.input(Places.UNSENT_PARTIAL)
 
     return bind(
         DEF,
-        {Transitions.LLM_CALL_STREAM: llm_call_stream, Transitions.EMIT_CHUNK: emit_chunk},
+        {
+            Transitions.LLM_CALL_STREAM: llm_call_stream,
+            Transitions.EMIT_CHUNK: emit_chunk,
+            Transitions.DROP_UNSENT: drop_unsent,
+        },
     )
 
 

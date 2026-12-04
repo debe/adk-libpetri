@@ -137,8 +137,10 @@ over unchanged:
   yielded as this node's event, any other value becomes `ctx.output`;
 - `env: [...]` declares further environment places, filled with
   `PetriNet.inject(session, place, value)`; a `turnPermit` place is seeded
-  with one token; `turnAbort` is signalled on any transition failure, and a
-  mounted child's `turnAbort` fuses with the parent's;
+  with one token; when a turn is aborted (ADK's stop, a client gone) or a
+  transition fails, the runner signals `turnAbort` and each mounted child's
+  own `inst/turnAbort`, and on a failure then the `turnFailed` of the part
+  that failed; the next turn is admitted once the net has taken them;
 - a session's net serves one turn at a time (a second invocation waits;
   [ADR 0010](0010-turn-release.md) lets it start at a declared release), and
   no transition may consume, read or inhibit `eventOut`, which keeps every
@@ -149,9 +151,11 @@ ADK's context are shared with `PetriWorkflow` (`adk_libpetri/_net_node.py`).
 Runners are keyed by the node's name and a digest of its net, so two nodes
 of one name in one registry keep their own. A node with its own registry
 (the default, and every node ADK's loader builds) closes its runners when it
-is collected; until then each session it served keeps its runner, so under
-`adk web` a session's net lives until its agent is reloaded or the process
-ends. A caller that passes a registry closes sessions itself.
+is collected, and since Python 1.1.0 closes a session idle for 15 minutes
+once its net rests at the marking it started from (one that holds state is
+checkpointed if the registry has a store, else kept with a warning). A
+caller that passes a registry closes sessions itself, or gives the registry
+an `idle_timeout`.
 
 ### Why `nodes` is a `list[EdgeItem]` field
 
@@ -199,9 +203,19 @@ subnets:
 under its existing port names, configured from an ADK `LlmAgent` node named
 in `from:` (its model, through `LLMRegistry` for a string; its instruction;
 its tools). The mounted `llm_agent` is fingerprint-equal to `llm_agent.DEF`
-under its prefix. Its `turnAbort` in-port, like any mounted child's, fuses with
-the parent's `turnAbort` unless bound elsewhere: only the top-level place is
-signalled by the runner. Toolsets and instruction providers are rejected.
+under its prefix. Every mount keeps its own `inst/turnAbort`, which the runner
+signals with the net's own (Python 1.1.0; a shared place went to whichever
+instance took it first, an idle one included, so a busy agent never heard its
+abort). `bind: {turnAbort: turnAbort}` still means the instance's own; bound
+to another place, `turnAbort` is the blueprint's own abort signal. A net
+that puts down `turnAbort` itself (its own transition, or a mounted child's
+out-port bound to it), or declares a port on it, keeps 1.0's wiring: a
+mount's `turnAbort` left unbound or bound to it, with a port for it or not,
+and every abort place nested in a mount, is the net's `turnAbort`, so the
+net's own abort reaches it. A stock
+agent's `turnFailed` port cannot be bound: the runner signals
+`inst/turnFailed` for that instance's own failures only. Toolsets and
+instruction providers are rejected.
 
 ### `prove:`
 
@@ -238,7 +252,8 @@ libpetri's name-aware route rests on declares no names and stays unknown,
 with a note. The `env:` places get
 at most `k` arrivals (exactly `k` for `deadlock_free` and
 `joined_or_dead_lettered`, which also get no `turnAbort`), and a safety claim
-also lets `turnAbort` arrive. An `initial_marking` keeps this, except that an
+also lets every `turnAbort` arrive (the net's own and each mount's
+`inst/turnAbort`). An `initial_marking` keeps this, except that an
 environment place it seeds is closed. An explicit `environment` drops the
 turn order and must list every `env:` place. `assume_atomic_firing` on a net
 with nodes or stock subnets needs `assume_atomic_nodes: true` as well. The
@@ -274,13 +289,16 @@ loader refuses the option on a net with nodes unless
 - A safety claim covers one turn by default, `deadlock_free` and
   `joined_or_dead_lettered` two; `--k N` covers N.
   `place_bound: {place: eventOut, bound: 1}` is a per-turn
-  statement: `turn:next` takes each answer when the next turn starts, while
+  statement for the turns covered (the first only, by default):
+  `turn:next` takes each answer when the next turn starts, while
   at run time `eventOut` keeps every turn's answer (hence no arc may test
   it). The turn model lets the next input arrive once the node runs are
   done, even if other transitions are still enabled, which over-approximates
   the runtime.
 - `deadlock_free` and `joined_or_dead_lettered` cover runs where no action
-  fails: they never let `turnAbort` arrive. Safety claims do, at any time.
+  fails: they never let `turnAbort` arrive. Safety claims let every
+  `turnAbort` arrive, at any time: the net's own and each mount's
+  `inst/turnAbort`.
 - Each verdict's scope says how far it reaches ("the first turn only", "the
   first 2 turns only, ..."). Claims over every turn of a session that never
   ends need the verifier to start the next turn only at rest (nothing else
@@ -289,9 +307,12 @@ loader refuses the option on a net with nodes unless
   the eager executor never does. adk-libpetri models such a session
   (`turn_spec(session=True)`), behind `SESSION_PROOFS`, off until libpetri
   offers that schedule.
-- A proof cannot hold vacuously: an `arrivals` maximum of 0, an
-  `initial_marking` that closes an `env:` place with 0 tokens and `k` below 1
-  are refused.
+- The loader refuses the setups that would make a claim hold by
+  construction: an `arrivals` or `bounded` maximum of 0, an
+  `initial_marking` that closes an `env:` place with 0 tokens, an explicit
+  `environment` that leaves out an `env:` place, and `k` below 1. It does
+  not refuse a net whose turn can never start: every safety claim holds
+  there, and only `deadlock_free` catches it (the input stays on `userIn`).
 - The relay contract the ν proofs assume (NU-051: a `node:` that takes a name
   puts it into each name-carrying place it marks, in the same field) is
   checked at run time for the blueprint's own nodes: a run that breaks it

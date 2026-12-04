@@ -1,0 +1,18 @@
+# A turn shape with no drop for a stray abort: Cancel takes busy, and an
+# abort that finds no busy stays, to take the next turn's busy.
+agent_class: adk_libpetri.net.PetriNet
+name: no_drop
+nodes:
+  - [.agent.tag]
+places:
+  busy: {}
+  work: {type: Content}
+  done: {type: str}
+  eventOut: {type: str}
+  cancelled: {}
+transitions:
+  NoDrop_Start: {in: [userIn], out: {and: [work, busy]}}
+  NoDrop_Work: {in: [work], out: done, node: tag}
+  NoDrop_Answer: {in: [done, busy], out: eventOut}
+  NoDrop_Cancel: {in: [turnAbort, busy], out: cancelled, priority: 30}
+  NoDrop_Clear: {in: [cancelled]}

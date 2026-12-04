@@ -21,11 +21,11 @@ digraph llm_agent_inner_loop {
         style="rounded,dashed";
         bgcolor="#FAFAFA";
         penwidth=1.5;
-        p_llmRequest [label="llmRequest", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
-        p_llmResponse [label="llmResponse", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
-        p_LlmStep_readyToCall [label="readyToCall", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
-        p_LlmStep_rawResponse [label="rawResponse", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
-        p_LlmStep_llmError [label="llmError", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_llmRequest [label="llmRequest", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_llmResponse [label="llmResponse", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_LlmStep_readyToCall [label="readyToCall", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_LlmStep_rawResponse [label="rawResponse", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_LlmStep_llmError [label="llmError", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
         t_LlmStep_BeforeModel [label="BeforeModel", shape="box", style="filled", fillcolor="#fff3cd", color="#856404", penwidth=1, height=0.4, width=0.8];
         t_LlmStep_LlmCall [label="LlmCall", shape="box", style="filled", fillcolor="#fff3cd", color="#856404", penwidth=1, height=0.4, width=0.8];
         t_LlmStep_AfterModel [label="AfterModel", shape="box", style="filled", fillcolor="#fff3cd", color="#856404", penwidth=1, height=0.4, width=0.8];
@@ -51,8 +51,8 @@ digraph llm_agent_inner_loop {
         style="rounded,dashed";
         bgcolor="#FAFAFA";
         penwidth=1.5;
-        p_toolResults [label="toolResults", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
-        p_toolCalls [label="toolCalls", shape="ellipse", style="filled", fillcolor="#FFFFFF", color="#333333", penwidth=1.5, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_toolResults [label="toolResults", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+        p_toolCalls [label="toolCalls", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
         t_ToolDispatch_Dispatch [label="Dispatch", shape="box", style="filled", fillcolor="#fff3cd", color="#856404", penwidth=1, height=0.4, width=0.8];
         p_toolCalls -> t_ToolDispatch_Dispatch [color="#333333", style="solid", arrowhead="normal"];
         t_ToolDispatch_Dispatch -> p_toolResults [color="#333333", style="solid", arrowhead="normal"];

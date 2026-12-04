@@ -137,7 +137,7 @@ def test_every_safety_claim_and_deadlock_freedom_are_proven() -> None:
     verdicts = {p.label: p.result.verdict for p in proofs}
     assert {p.kind for p in proofs} == {"safety", "deadlock"}
     assert TERMINAL_CLAIM in verdicts
-    assert len(verdicts) == 8  # 2 turn claims, 1 terminal, 4 serial nodes, deadlock freedom
+    assert len(verdicts) == 9  # 2 turn claims, 1 terminal, 4 serial nodes, 2 deadlock claims
     assert all(v == "proven" for v in verdicts.values()), verdicts
 
 

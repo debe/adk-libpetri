@@ -62,9 +62,11 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import concurrent.futures as cf
 import inspect
 import itertools
 import textwrap
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
@@ -74,7 +76,7 @@ from google.adk.workflow import DEFAULT_ROUTE, Workflow
 from google.adk.workflow._base_node import START, BaseNode
 
 from .. import colours as C
-from .._aio import on_loop
+from .._aio import on_future
 from .._spec import (
     Action,
     Ctx,
@@ -92,6 +94,7 @@ from .._spec import (
     out,
     xor,
 )
+from ..runner.turn_gate import TurnGate
 from .report import (
     AmbiguousRouteError,
     LoopBudgetExhausted,
@@ -112,6 +115,9 @@ TURN_ACTIVE: Place[None] = Place("wf/turnActive")
 CONFLICT: Place[None] = Place("wf/terminalConflict")
 FAILED: Place[WorkflowFailure] = Place("wf/failed", WorkflowFailure)
 PARKED: Place[Parked] = Place("wf/parked", Parked)
+PARKING: Place[Parked] = Place("wf/parking", Parked)
+"""A node run's interrupt, parked by ``Wf_Park`` while its turn is active; one
+that lands after its turn was aborted is dropped (``Wf_DropStale_wf_parking``)."""
 RESUME_IN: Place[Resumed] = Place("wf/resumeIn", Resumed)
 RESUMED: Place[Resumed] = Place("wf/resumed", Resumed)
 CONCURRENCY: Place[None] = Place("wf/concurrency")
@@ -191,12 +197,70 @@ class TurnScope:
     """Per-node run counters of the current workflow run (ADK's
     ``_LoopState.run_counters``): reset when a turn starts a new run, kept
     across a resume."""
+    gate: TurnGate = field(default_factory=TurnGate, repr=False)
+    """Admits one invocation at a time: the next one binds once this one's turn
+    has ended (``PetriWorkflow``)."""
+    live: int = 0
+    """The turn the net is running (``Wf_Start``/``Wf_Resume`` set it, an abort
+    clears it). A node run started under another turn ends without output."""
+    _turn_count: int = field(default=0, repr=False)
+    _runs: set[cf.Future[Any]] = field(default_factory=set, repr=False)
+    _runs_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _aborted: bool = field(default=False, repr=False)
 
     def next_run_id(self, node: str) -> str:
         counter = self.run_ids.get(node)
         if counter is None:
             counter = self.run_ids[node] = itertools.count(1)
         return str(next(counter))
+
+    def start_turn(self) -> int:
+        """The net starts (or resumes) a turn: number it, so its node runs know it."""
+        self._turn_count += 1
+        self.live = self._turn_count
+        with self._runs_lock:
+            self._aborted = False
+        return self.live
+
+    def run(self, coro: Any) -> cf.Future[Any]:
+        """Run a node's coroutine on the invocation's loop, cancellable by an abort."""
+        if self.loop is None:
+            coro.close()
+            raise RuntimeError("compiled workflow node ran outside a turn")
+        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        with self._runs_lock:
+            aborted = self._aborted
+            if not aborted:
+                self._runs.add(fut)
+        if aborted:
+            # Started by the aborted turn's tokens after the abort (a cancelled
+            # run's error branch, the next step of a chain): cancelled at once,
+            # as abort() cancelled the runs it found.
+            fut.cancel()
+            return fut
+        fut.add_done_callback(self._forget)
+        return fut
+
+    def _forget(self, fut: cf.Future[Any]) -> None:
+        with self._runs_lock:
+            self._runs.discard(fut)
+
+    @property
+    def aborted(self) -> bool:
+        """:meth:`abort` was called: a node run of this turn puts down no output."""
+        with self._runs_lock:
+            return self._aborted
+
+    def abort(self) -> None:
+        """The turn is aborted: no node run of it may output, and each is cancelled
+        (ADK cancels the aborted invocation's tasks, so a run waiting on it would
+        wait forever)."""
+        self.live = 0
+        with self._runs_lock:
+            self._aborted = True
+            runs = list(self._runs)
+        for fut in runs:
+            fut.cancel()
 
 
 @dataclass(frozen=True)
@@ -946,6 +1010,9 @@ def _build_spec(
     conflict = len(terminals) > 1
 
     # -- turn start ----------------------------------------------------------
+    # A turn starts only with every node idle: a run left over from an aborted
+    # turn hands its idle back (without output) before the next turn begins.
+    idles = tuple(_idle(n) for n in plans)
     start_outs: list[Any] = [TURN_ACTIVE]
     start_outs += [_dest_place(d, START.name, plans, budgets) for d in start_dests]
     start_outs += budget_places
@@ -954,6 +1021,7 @@ def _build_spec(
             "Wf_Start",
             (one(INPUT), one(C.TURN_PERMIT)),
             and_(*start_outs),
+            reads=idles,
             resets=(PARKED, *budget_places, *((CONFLICT,) if conflict else ())),
         )
     )
@@ -963,6 +1031,7 @@ def _build_spec(
                 "Wf_Resume",
                 (at_least(1, RESUME_IN), one(C.TURN_PERMIT)),
                 and_(TURN_ACTIVE, RESUMED),
+                reads=idles,
             )
         )
         resume_outs = [_resume(n) for n in interruptible]
@@ -1095,7 +1164,6 @@ def _build_spec(
         )
 
     # -- turn end ----------------------------------------------------------------
-    idles = tuple(_idle(n) for n in plans)
     work = _work_places(plans, budgets)
     # Attempt and retry tokens stand for a node that is still busy (they hold
     # its idle token), so no turn end may reset them: that would lose the
@@ -1111,15 +1179,24 @@ def _build_spec(
     clearable = tuple(q for q in clearable if q not in arrivals)
     unmatched = tuple(_unmatched(n) for n, p in plans.items() if p.unmatched)
     ends = (C.EVENT_OUT, C.TURN_PERMIT)
-    no_park = (PARKED,) if interruptible else ()
+    no_park = (PARKED, PARKING) if interruptible else ()
+    parking = (PARKING,) if interruptible else ()
     if interruptible:
+        ts.append(
+            TransitionSpec(
+                "Wf_Park",
+                (one(PARKING),),
+                out(PARKED),
+                reads=(TURN_ACTIVE,),
+            )
+        )
         ts.append(
             TransitionSpec(
                 "Wf_EndTurnWaiting",
                 (one(TURN_ACTIVE),),
                 and_(*ends),
                 reads=(PARKED, QUIET, *idles),
-                inhibitors=(*clearable, FAILED),
+                inhibitors=(*clearable, FAILED, PARKING),
                 resets=(*terminals, *unmatched),
                 priority=-100,
             )
@@ -1167,7 +1244,7 @@ def _build_spec(
             (one(TURN_ACTIVE), at_least(1, FAILED)),
             and_(*ends),
             reads=(QUIET, *idles),
-            resets=(*clearable, *pending, *terminals, *unmatched, *budget_places, PARKED),
+            resets=(*clearable, *pending, *terminals, *unmatched, *budget_places, PARKED, *parking),
             priority=-90,
         )
     )
@@ -1176,10 +1253,75 @@ def _build_spec(
             "Wf_AbortTurn",
             (one(C.TURN_ABORT), one(TURN_ACTIVE)),
             out(C.TURN_PERMIT),
-            resets=(*clearable, *terminals, *unmatched, *budget_places, PARKED, FAILED),
+            resets=(
+                *clearable,
+                *pending,
+                *terminals,
+                *unmatched,
+                *budget_places,
+                PARKED,
+                *parking,
+                FAILED,
+            ),
             priority=30,
         )
     )
+    # A node run still in flight when its turn was aborted may complete with
+    # output after the abort's resets. Its tokens drain while no turn is active
+    # (the permit is home), and no turn starts or resumes until they have: they
+    # never reach the next turn.
+    stale = (*clearable, *terminals, *unmatched, FAILED, *parking)
+    taken = {t.name for t in ts}
+    for q in (*stale, *pending):
+        # '/' reads as an instance prefix, so it becomes '_'; two places that
+        # differ only there (wf/x/from/y_t, wf/x_from_y/t) get a numbered name.
+        name = base = f"Wf_DropStale_{q.name.replace('/', '_')}"
+        n = 1
+        while name in taken:
+            n += 1
+            name = f"{base}_{n}"
+        taken.add(name)
+        ts.append(
+            TransitionSpec(
+                name,
+                (at_least(1, q),),
+                None,
+                reads=(C.TURN_PERMIT,),
+                # A parked turn keeps its join arrivals for its resume.
+                inhibitors=(PARKED,) if q in pending else (),
+                priority=30,
+            )
+        )
+    for i, t in enumerate(ts):
+        if t.name == "Wf_Start":
+            # A new run drops a parked run's arrivals, as it drops the parked run.
+            ts[i] = replace(t, inhibitors=stale, resets=(*t.resets, *pending))
+        elif t.name == "Wf_Resume":
+            ts[i] = replace(t, inhibitors=stale)
+    # An invocation aborted before its turn could start (no turn in flight:
+    # an aborted turn's run still holds a node's idle, or its input landed in
+    # the abort's pass): its input goes, so no turn starts that nobody waits
+    # for. The adapters signal a turn's abort only once every earlier abort
+    # was taken, so the abort is that input's own.
+    ts.append(
+        TransitionSpec(
+            "Wf_AbortQueued",
+            (one(C.TURN_ABORT), one(INPUT)),
+            None,
+            inhibitors=(TURN_ACTIVE,),
+            priority=31,
+        )
+    )
+    if interruptible:
+        ts.append(
+            TransitionSpec(
+                "Wf_AbortQueuedResume",
+                (one(C.TURN_ABORT), at_least(1, RESUME_IN)),
+                None,
+                inhibitors=(TURN_ACTIVE,),
+                priority=31,
+            )
+        )
     ts.append(
         TransitionSpec(
             "Wf_DropAbort",
@@ -1226,11 +1368,12 @@ def _node_output(
     if p.wait_for_output and not p.terminal:
         branches.append(and_(*give_back))
     if p.interruptible:
-        branches.append(and_(*give_back, PARKED))
+        branches.append(and_(*give_back, PARKING))
     for retry in retries:
         branches.append(out(retry))  # the node stays busy: idle is not given back
-    if p.folded_retries:
-        branches.append(and_(*give_back))  # a dropped or cancelled retry
+    # A dropped or cancelled retry, or a run whose turn was aborted: the node is
+    # handed back with no output.
+    branches.append(and_(*give_back))
     branches.append(and_(*give_back, FAILED))
     unique: dict[str, Out] = {}
     for br in branches:
@@ -1309,6 +1452,7 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         ctx.input(C.TURN_PERMIT)
         content = ctx.input(INPUT)
         ctx.signal(TURN_ACTIVE)
+        scope.start_turn()
         scope.run_ids.clear()  # a new workflow run: ADK's run ids restart at @1
         sub = len(start_dests) > 1
         for d in start_dests:
@@ -1323,6 +1467,7 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         def resume(ctx: Ctx) -> None:
             ctx.input(C.TURN_PERMIT)
             ctx.signal(TURN_ACTIVE)
+            scope.start_turn()
             ctx.output_many(RESUMED, ctx.inputs(RESUME_IN))
 
         def resume_match(ctx: Ctx) -> None:
@@ -1332,8 +1477,12 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
             answer = ctx.input(RESUMED)
             ctx.output(_resume(parked.node), ResumeTrigger(parked, answer.response))
 
+        def park(ctx: Ctx) -> None:
+            ctx.output(PARKED, ctx.input(PARKING))
+
         acts["Wf_Resume"] = resume
         acts["Wf_ResumeMatch"] = resume_match
+        acts["Wf_Park"] = park
 
         def drop_resume(ctx: Ctx) -> None:
             ctx.input(RESUMED)
@@ -1382,15 +1531,24 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
 
                 if run_id is None:
                     run_id = scope.next_run_id(n)
+                turn = scope.live
+                if not turn:
+                    give_back()  # fired as its turn was aborted: nothing to run for
+                    return
                 if resume and not p.node.rerun_on_resume:
                     outcome = _Outcome(output=next(iter(resume_inputs.values())))  # type: ignore[union-attr]
                 else:
-                    if scope.loop is None:
-                        raise RuntimeError("compiled workflow node ran outside a turn")
-                    outcome = await on_loop(
-                        _run_node(scope, execs[attempt], token, run_id, p.terminal, resume_inputs),
-                        loop=scope.loop,
+                    run = scope.run(
+                        _run_node(scope, execs[attempt], token, run_id, p.terminal, resume_inputs)
                     )
+                    try:
+                        outcome = await on_future(run)
+                    except (asyncio.CancelledError, cf.CancelledError):
+                        give_back()  # its turn was aborted: the node is idle again
+                        return
+                if turn != scope.live:
+                    give_back()  # its turn was aborted meanwhile: no output
+                    return
                 if (
                     not resume
                     and attempt < p.attempts
@@ -1520,7 +1678,16 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
     def abort(ctx: Ctx) -> None:
         ctx.input(C.TURN_ABORT)
         ctx.input(TURN_ACTIVE)
+        scope.abort()
         ctx.signal(C.TURN_PERMIT)
+
+    def abort_queued(ctx: Ctx) -> None:
+        ctx.input(C.TURN_ABORT)
+        ctx.input(INPUT)
+
+    def abort_queued_resume(ctx: Ctx) -> None:
+        ctx.input(C.TURN_ABORT)
+        ctx.inputs(RESUME_IN)  # one invocation's answers: the gate admits one at a time
 
     if any(p.interruptible for p in plans.values()):
         acts["Wf_EndTurnWaiting"] = end_waiting
@@ -1535,11 +1702,29 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
     acts["Wf_EndTurnEmpty"] = end_empty
     acts["Wf_EndTurnFailed"] = end_failed
     acts["Wf_AbortTurn"] = abort
+    acts["Wf_AbortQueued"] = abort_queued
+    if any(p.interruptible for p in plans.values()):
+        acts["Wf_AbortQueuedResume"] = abort_queued_resume
 
     def drop_abort(ctx: Ctx) -> None:
         ctx.input(C.TURN_ABORT)
 
     acts["Wf_DropAbort"] = drop_abort
+
+    for t in cw.spec.transitions:
+        # By shape, not by name alone: a node named DropStale_x has its own
+        # Wf_DropStale_x_Run, which puts tokens down.
+        if (
+            t.name.startswith("Wf_DropStale_")
+            and t.output is None
+            and len(t.inputs) == 1
+            and tuple(p.name for p in t.reads) == (C.TURN_PERMIT.name,)
+        ):
+
+            def drop_stale(ctx: Ctx, place: Place[Any] = t.inputs[0].place) -> None:
+                ctx.inputs(place)  # left over from an aborted turn
+
+            acts[t.name] = drop_stale
     cw.spec.check_bindings(acts)
     return acts
 
@@ -1574,7 +1759,7 @@ def _route_outcome(
             )
             return
         for iid in outcome.interrupts:
-            ctx.output(PARKED, Parked(n, iid, token, run_id))
+            ctx.output(PARKING, Parked(n, iid, token, run_id))
         return
     if p.terminal:
         if outcome.output is not None:
@@ -1615,6 +1800,7 @@ __all__ = [
     "FAILED",
     "INPUT",
     "PARKED",
+    "PARKING",
     "QUIET",
     "RESUMED",
     "RESUME_IN",

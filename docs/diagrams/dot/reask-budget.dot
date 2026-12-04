@@ -22,6 +22,7 @@ digraph reask_budget {
     p_toolResults [label="toolResults", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_LlmAgent_answer [label="LlmAgent_answer", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_LlmAgent_turnActive [label="LlmAgent_turnActive", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
+    p_LlmAgent_stepBusy [label="LlmAgent_stepBusy", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     p_eventOut [label="eventOut", shape="ellipse", style="filled", fillcolor="#cce5ff", color="#004085", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03", peripheries=2];
     p_turnPermit [label="turnPermit", shape="ellipse", style="filled,dotted", fillcolor="#f6f8fa", color="#8c959f", penwidth=2, height=0.3, width=0.3, fixedsize="false", margin="0.08,0.03"];
     t_LlmAgent_BuildPrompt [label="LlmAgent_BuildPrompt", shape="box", style="filled", fillcolor="#fff3cd", color="#856404", penwidth=1, height=0.4, width=0.8];
@@ -49,6 +50,7 @@ digraph reask_budget {
     p_LlmAgent_answer -> t_LlmAgent_EmitAnswer [color="#333333", style="solid", arrowhead="normal"];
     p_LlmAgent_turnActive -> t_LlmAgent_EmitAnswer [color="#333333", style="solid", arrowhead="normal"];
     p_LlmAgent_conversation -> t_LlmAgent_EmitAnswer [color="#333333", style="solid", arrowhead="normal"];
+    p_LlmAgent_stepBusy -> t_LlmAgent_EmitAnswer [color="#333333", style="solid", arrowhead="normal"];
     t_LlmAgent_EmitAnswer -> j_LlmAgent_EmitAnswer__and_0 [color="#333333", style="solid", arrowhead="normal"];
     j_LlmAgent_EmitAnswer__and_0 -> p_eventOut [color="#333333", style="solid", arrowhead="normal"];
     j_LlmAgent_EmitAnswer__and_0 -> p_turnPermit [color="#333333", style="solid", arrowhead="normal"];

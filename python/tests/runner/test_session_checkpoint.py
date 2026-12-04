@@ -79,7 +79,6 @@ async def test_a_session_closed_at_rest_resumes_with_its_marking(
         assert runner.inject(C.USER_IN, user_message("remember me"))
         await take_one(egress)
         before = dict((await runner.snapshot()).marking.snapshot())
-        assert C.EVENT_OUT.name in before
 
         assert await registry.aclose(KEY) is True
         saved = checkpoints.load(KEY)

@@ -58,9 +58,9 @@ import org.libpetri.verification.VerificationResult;
  * come to rest with exactly {@value #K} outcomes across them: one per input,
  * none lost, none duplicated.
  *
- * <p>The composed LLM agents are the exception: their {@code turnAbort} port
- * must not receive the harness's arrivals, so they are verified as composed
- * nets (see the section on them below).
+ * <p>The composed LLM agents are the exception: their {@code turnAbort} and
+ * {@code turnFailed} ports must not receive the harness's arrivals, so they
+ * are verified as composed nets (see the section on them below).
  *
  * <p>Actions are bound (CORE-043) to stubs that are never invoked; only the
  * structure is encoded.
@@ -163,11 +163,12 @@ class StockSubnetProofsTest {
     //  The composed LLM agent: one turn at a time, under its permit
     // ============================================================
     //
-    // The agent has a turnAbort input port, and the harness would feed every
-    // input port the same arrivals, so these proofs verify the composed net
-    // directly: USER_IN is the environment place, TURN_ABORT an ordinary one
-    // that only the failure model below ever marks, and TURN_PERMIT carries
-    // the one token PetriRunner seeds. None of them assumes atomic firing.
+    // The agent has turnAbort and turnFailed input ports, and the harness
+    // would feed every input port the same arrivals, so these proofs verify
+    // the composed net directly: USER_IN is the environment place, and
+    // TURN_ABORT one too where a claim says aborts arrive. TURN_FAILED is
+    // marked only by the failure model below. TURN_PERMIT carries the one
+    // token PetriRunner seeds. None of them assumes atomic firing.
 
     /**
      * Two user inputs, the second free to arrive at any point of the first
@@ -230,10 +231,11 @@ class StockSubnetProofsTest {
      * A failed transition consumes its inputs and produces nothing. The
      * failure model adds, for every place a turn's single in-flight token can
      * rest on, a transition that takes it and signals
-     * {@link AdkColours#TURN_ABORT}, which is what {@code PetriAgent} does on
-     * a failure. With failures possible at every step of every turn, the agent
-     * still comes to rest holding its permit, and still never runs two turns
-     * or holds two conversations.
+     * {@link AdkColours#TURN_ABORT} and {@link AdkColours#TURN_FAILED}, which
+     * is what {@code PetriAgent} does on a failure. With failures possible at
+     * every step of every turn, and aborts arriving at any point besides, the
+     * agent still comes to rest holding its permit, and still never runs two
+     * turns, holds two conversations or two step chains.
      *
      * <p>A model error with a recovery callback, and a {@code BeforeModel}
      * short-circuit, are not failures: they land on {@code LLM_RESPONSE} and
@@ -252,28 +254,70 @@ class StockSubnetProofsTest {
                 AdkColours.LLM_RESPONSE,
                 AdkColours.TOOL_CALLS,
                 AdkColours.TOOL_RESULTS));
+        var claims = new LinkedHashMap<String, SmtProperty>(Map.of(
+                "deadlockFree",
+                SmtProperty.deadlockFree(),
+                "one turn in flight: placeBound(TURN_ACTIVE, 1)",
+                SmtProperty.placeBound(LlmAgentSubnet.Places.TURN_ACTIVE, 1),
+                "one conversation: placeBound(CONVERSATION, 1)",
+                SmtProperty.placeBound(LlmAgentSubnet.Places.CONVERSATION, 1)));
+        claims.putAll(abortClaims());
         SmtProofs.assertEachProven(net,
                 v -> v.initialMarking(b -> b.tokens(AdkColours.TURN_PERMIT, 1))
-                        .environmentPlaces(EnvironmentPlace.of(AdkColours.USER_IN))
+                        .environmentPlaces(EnvironmentPlace.of(AdkColours.USER_IN),
+                                EnvironmentPlace.of(AdkColours.TURN_ABORT))
                         .environmentMode(EnvironmentAnalysisMode.arrivals(K, K))
                         .sinkPlaces(AdkColours.EVENT_OUT, AdkColours.TRANSFER, AdkColours.TURN_PERMIT),
-                Map.of(
-                        "deadlockFree",
-                        SmtProperty.deadlockFree(),
-                        "one turn in flight: placeBound(TURN_ACTIVE, 1)",
-                        SmtProperty.placeBound(LlmAgentSubnet.Places.TURN_ACTIVE, 1),
-                        "one conversation: placeBound(CONVERSATION, 1)",
-                        SmtProperty.placeBound(LlmAgentSubnet.Places.CONVERSATION, 1)));
+                claims);
+    }
+
+    /**
+     * An aborted turn's late result never reaches the next turn: the permit
+     * stays with the aborted turn until its one step-chain token is dropped,
+     * so a new turn's chain is the only one, and an emit consumes that turn's
+     * own.
+     */
+    private static Map<String, SmtProperty> abortClaims() {
+        return Map.of(
+                "one step chain: placeBound(STEP_BUSY, 1)",
+                SmtProperty.placeBound(LlmAgentSubnet.Places.STEP_BUSY, 1),
+                "no turn starts while an aborted one owes a result: "
+                        + "mutualExclusion(ABORTED, TURN_ACTIVE)",
+                SmtProperty.mutualExclusion(
+                        LlmAgentSubnet.Places.ABORTED, LlmAgentSubnet.Places.TURN_ACTIVE));
+    }
+
+    /**
+     * Aborts arrive at any point, an LLM call or a tool round in flight
+     * included, and every turn still ends: the net comes back to its permit,
+     * and no aborted turn's late result reaches the next turn
+     * ({@link #abortClaims}). With {@value #K} inputs and {@value #K} aborts
+     * this covers the second input queued behind an aborting first turn and
+     * aborted itself, which {@code WithdrawQueued} takes with its abort.
+     */
+    @Test
+    @EnabledIf("z3Available")
+    void an_aborted_turn_never_answers_into_the_next_one() {
+        var claims = new LinkedHashMap<String, SmtProperty>(Map.of(
+                "recovers from an abort: deadlockFree", SmtProperty.deadlockFree()));
+        claims.putAll(abortClaims());
+        SmtProofs.assertEachProven(agentNet(),
+                v -> v.initialMarking(b -> b.tokens(AdkColours.TURN_PERMIT, 1))
+                        .environmentPlaces(EnvironmentPlace.of(AdkColours.USER_IN),
+                                EnvironmentPlace.of(AdkColours.TURN_ABORT))
+                        .environmentMode(EnvironmentAnalysisMode.arrivals(K, K))
+                        .sinkPlaces(AdkColours.EVENT_OUT, AdkColours.TRANSFER, AdkColours.TURN_PERMIT),
+                claims);
     }
 
     /**
      * The permit holds whatever the aborts do: with {@link AdkColours#TURN_ABORT}
      * an environment place that receives aborts at any moment, a turn in
      * flight or not, there is still never a second permit and never a second
-     * turn. ({@code DropAbort} takes an abort that finds no turn.) What an
-     * abort that lands while an action of the turn is still running does to
-     * that action's late output is not covered here; ADR 0005 states that
-     * limit.
+     * turn. ({@code WithdrawQueued} takes an abort that finds an input
+     * queued and no turn, {@code DropAbort} one that finds neither.) What it
+     * does to a late output of the aborted turn is
+     * {@link #an_aborted_turn_never_answers_into_the_next_one}.
      */
     @Test
     @EnabledIf("z3Available")
@@ -291,9 +335,16 @@ class StockSubnetProofsTest {
     }
 
     /**
-     * The SSE agent shares the composition, permit included. Its chunks reach
-     * the net through an environment place the verifier cannot tie to the
-     * request that streamed them, so only the safety half is claimed here.
+     * The SSE agent shares the composition, permit and abort included.
+     *
+     * <p>At run time {@code LlmCallStream} injects its chunks onto the
+     * {@code CHUNK} environment place, the terminal one last. Free
+     * environment arrivals would let a chunk answer a request that was never
+     * sent, so the proof models the stream as caused by its request:
+     * {@code LlmCallStream} turns the request into one chunk, which
+     * {@code EmitChunk} (or, after an abort, {@code DropLateChunk}) takes as a
+     * partial or as the terminal response. Only the safety half is claimed: a
+     * chunk taken as a partial ends the modelled stream without a response.
      */
     @Test
     @EnabledIf("z3Available")
@@ -303,22 +354,32 @@ class StockSubnetProofsTest {
                 .dispatchExecutor(EXECUTOR)
                 .executorRef(new AtomicReference<>())
                 .build();
-        var net = PetriNet.builder("streaming-agent")
-                .compose(StreamingLlmAgentSubnet.DEF)
-                .build()
+        var body = StreamingLlmAgentSubnet.DEF.body();
+        var caused = PetriNet.builder("streaming-agent");
+        body.places().forEach(caused::place);
+        for (var t : body.transitions()) {
+            caused.transition(!t.name().equals(LlmStreamingStepSubnet.Transitions.LLM_CALL_STREAM) ? t
+                    : Transition.builder(t.name())
+                            .inputs(Arc.In.one(AdkColours.LLM_REQUEST))
+                            .outputs(Arc.Out.place(LlmStreamingStepSubnet.Places.CHUNK))
+                            .build());
+        }
+        var net = caused.build()
                 .bindActions(StreamingLlmAgentSubnet.actionBindings(stubLlm(), config));
+        var claims = new LinkedHashMap<String, SmtProperty>(Map.of(
+                "one turn in flight: placeBound(TURN_ACTIVE, 1)",
+                SmtProperty.placeBound(LlmAgentSubnet.Places.TURN_ACTIVE, 1),
+                "placeBound(TURN_PERMIT, 1)",
+                SmtProperty.placeBound(AdkColours.TURN_PERMIT, 1),
+                "one conversation: placeBound(CONVERSATION, 1)",
+                SmtProperty.placeBound(LlmAgentSubnet.Places.CONVERSATION, 1)));
+        claims.putAll(abortClaims());
         SmtProofs.assertEachProven(net,
                 v -> v.initialMarking(b -> b.tokens(AdkColours.TURN_PERMIT, 1))
                         .environmentPlaces(EnvironmentPlace.of(AdkColours.USER_IN),
-                                EnvironmentPlace.of(LlmStreamingStepSubnet.Places.CHUNK))
+                                EnvironmentPlace.of(AdkColours.TURN_ABORT))
                         .environmentMode(EnvironmentAnalysisMode.arrivals(K)),
-                Map.of(
-                        "one turn in flight: placeBound(TURN_ACTIVE, 1)",
-                        SmtProperty.placeBound(LlmAgentSubnet.Places.TURN_ACTIVE, 1),
-                        "placeBound(TURN_PERMIT, 1)",
-                        SmtProperty.placeBound(AdkColours.TURN_PERMIT, 1),
-                        "one conversation: placeBound(CONVERSATION, 1)",
-                        SmtProperty.placeBound(LlmAgentSubnet.Places.CONVERSATION, 1)));
+                claims);
     }
 
     /** {@link LlmAgentSubnet#DEF} composed alone, with its actions bound. */
@@ -336,8 +397,9 @@ class StockSubnetProofsTest {
     /**
      * {@code net} plus, for each place in {@code restingPoints}, a transition
      * {@code Fail_<place>} that takes a token from it and signals
-     * {@link AdkColours#TURN_ABORT}: the consuming transition failing (its
-     * input gone, no output), followed by {@code PetriAgent}'s abort.
+     * {@link AdkColours#TURN_ABORT} and {@link AdkColours#TURN_FAILED}: the
+     * consuming transition failing (its input gone, no output), followed by
+     * {@code PetriAgent}'s failure signals.
      */
     private static PetriNet withFailures(PetriNet net, List<Place<?>> restingPoints) {
         var builder = PetriNet.builder(net.name() + "-with-failures");
@@ -346,10 +408,11 @@ class StockSubnetProofsTest {
         for (var place : restingPoints) {
             builder.transition(Transition.builder("Fail_" + place.name())
                     .inputs(Arc.In.one(place))
-                    .outputs(Arc.Out.place(AdkColours.TURN_ABORT))
+                    .outputs(Arc.Out.and(AdkColours.TURN_ABORT, AdkColours.TURN_FAILED))
                     .action(ctx -> {
                         ctx.input(place);
                         ctx.output(AdkColours.TURN_ABORT, (Void) null);
+                        ctx.output(AdkColours.TURN_FAILED, (Void) null);
                         return CompletableFuture.completedFuture(null);
                     })
                     .build());

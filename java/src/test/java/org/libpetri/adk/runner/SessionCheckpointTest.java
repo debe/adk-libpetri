@@ -76,7 +76,6 @@ class SessionCheckpointTest {
             runner.inject(AdkColours.USER_IN, userMessage("remember me")).get(1, TimeUnit.SECONDS);
             egress.awaitCount(1);
             var before = new LinkedHashMap<>(runner.snapshot().marking());
-            assertThat(before).containsKey(AdkColours.EVENT_OUT.name());
 
             assertThat(registry.close(KEY)).isTrue();
             var saved = checkpoints.load(KEY).orElseThrow();
@@ -97,9 +96,10 @@ class SessionCheckpointTest {
     }
 
     /**
-     * Delivered events are never consumed in the net, so a checkpoint that
-     * kept them would hand every resume all earlier sessions' events again,
-     * one more batch per session. Across three sessions, none is saved.
+     * A checkpoint that kept delivered events would hand every resume all
+     * earlier sessions' events again, one more batch per session (the runner
+     * drains them, but one may not be taken yet when the session closes).
+     * Across three sessions, none is saved.
      */
     @Test
     void delivered_events_do_not_accumulate_across_resumes() throws Exception {

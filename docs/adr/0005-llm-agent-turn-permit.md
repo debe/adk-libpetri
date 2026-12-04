@@ -1,10 +1,65 @@
 # ADR 0005: One turn at a time for the stock LLM agent
 
-- **Status:** Accepted
+- **Status:** Accepted; amended 2026-12-04 (an aborted turn keeps the permit
+  until its late work is dropped, and a queued input's abort withdraws it:
+  see below)
 - **Date:** 2026-10-03
 - **Scope:** Java, unreleased. `LlmAgentSubnet` and `StreamingLlmAgentSubnet`
   (which share `buildComposedDef`), `PetriRunner`, `PetriAgent`,
   `AdkColours`.
+
+## Amendment: aborted turns keep the permit (2026-12-04)
+
+Python 1.1.0 and the next Java release. Gaps the decision below left open
+let an aborted turn's work or abort reach the next turn; the amendment
+closes them.
+
+- **Late work.** `AbortTurn` returned the permit at once, while the
+  aborted turn's model call or tool round could still be in flight; its
+  late answer then answered the next turn (the "What an abort does not
+  cover" consequence below). `StartTurn` now also marks `STEP_BUSY`, which
+  the turn's step chain owes until its last token is consumed. `AbortTurn`
+  (priority 30) takes `TURN_ABORT` and `TURN_ACTIVE` and marks `ABORTED`;
+  `DropLate_<q>` drops the late token wherever it lands, and `STEP_BUSY`
+  with it; then `ReleaseAborted`, under `inhibitor(STEP_BUSY)`, clears the
+  conversation and budget and returns the permit. `AbortTurn` also cancels
+  the turn's work in flight, as ADK does, so a model call or tool that never
+  returns cannot hold the permit for good: the cancelled step lands its
+  token (the model call on its error branch, the tool round as error
+  results, the stream as an empty terminal chunk), and `DropLate` takes it.
+  `DropAbortWhileAborting` drops a further abort meanwhile.
+- **Stale aborts.** The rule was that `DropAbort` ranks above `StartTurn`,
+  so a stale abort and an input landing in one pass drop the abort first.
+  That rule is gone. A turn's end (abort or failure) now waits until the
+  net has consumed its turn-end signals before the session's next turn is
+  admitted, so a previous turn's abort never meets the next caller's
+  input. An abort that finds an input queued and no turn in flight belongs
+  to that input: its caller left while an aborted turn still held the
+  permit, or in the pass its input landed in. `WithdrawQueued` (priority
+  31, `inhibitor(TURN_ACTIVE)`) drops both, so the input never starts a
+  turn nobody waits for.
+- **Failures.** A failed transition leaves nothing in flight (EXEC-031), so
+  waiting for late work would wait forever. The new `TURN_FAILED` place
+  ends a failed turn at once: `FailTurn` (with `TURN_ACTIVE`) or
+  `FailAborted` (with `ABORTED`) resets the turn's places and returns the
+  permit; `DropFailed` drops the signal when the turn has ended already.
+  `PetriAgent` signals `TURN_ABORT`, then `TURN_FAILED`.
+- **Overlapping callers.** `PetriAgent` (and in Python `PetriWorkflow` and
+  `PetriNet`) now admits one turn per session at a time, in arrival order,
+  so the "correlates egress by position" consequence no longer needs
+  callers that do not overlap. A disposed or cancelled turn signals
+  `TURN_ABORT`.
+- **Streaming.** `EmitChunk` reads `TURN_ACTIVE`, so a chunk queued in the
+  abort's pass no longer streams (`DropLateChunk` takes it), replacing the
+  "`AbortTurn` outranks the chunk emission" consequence.
+
+New proofs (`StockSubnetProofsTest` and its Python twin), with `USER_IN`
+and `TURN_ABORT` both `arrivals(2, 2)`: deadlock freedom,
+`placeBound(STEP_BUSY, 1)` and `mutualExclusion(ABORTED, TURN_ACTIVE)` (no
+turn starts while an aborted one owes a result), also under the failure
+model. Known limit: answers are still matched to turns by order, not by
+identity, so if an aborted turn's in-flight work later fails, that failure
+is reported to the session's next turn.
 
 ## Context
 
@@ -44,12 +99,15 @@ structurally until the current turn has ended.
 - **A failure has a way out.** A transition that fails consumes its inputs
   and produces nothing (EXEC-031), which would leave the turn holding the
   permit forever. `AdkColours.TURN_ABORT` is an environment place.
-  `AbortTurn` takes it with `TURN_ACTIVE`, resets every place a turn holds,
-  and returns the permit; `DropAbort` takes an abort that finds the permit
-  at rest. `DropAbort` ranks above `StartTurn` (it only reads the permit),
-  so a stale abort and an input that land in one pass drop the abort first;
-  at equal rank `StartTurn` would win and the abort would wipe the new turn. `PetriAgent` signals `TURN_ABORT` on every transition failure of
-  a runner it created, once per failure, from one subscription per runner.
+  `AbortTurn` takes it with `TURN_ACTIVE` and marks `ABORTED`;
+  `ReleaseAborted` returns the permit once the turn's in-flight work has
+  landed and been dropped. An abort that finds an input queued and no turn
+  in flight is that input's own, and `WithdrawQueued` drops both;
+  `DropAbort` takes an abort that finds neither. `TURN_FAILED` ends a failed
+  turn at once (`FailTurn`, `FailAborted`). `PetriAgent` signals
+  `TURN_ABORT`, then `TURN_FAILED`, on every transition failure of a runner
+  it created, once per failure, from one subscription per runner. (Amended
+  2026-12-04; the rule this replaces is in the amendment.)
 - **The permit is seeded by the runner.** `PetriRunner` seeds one
   `TURN_PERMIT` token on a fresh start of a net that has the place (not on a
   restore or checkpoint resume, and not when the caller's initial marking

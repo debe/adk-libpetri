@@ -172,7 +172,7 @@ def test_every_safety_claim_and_deadlock_freedom_are_proven(sequential: bool) ->
     verdicts = {p.label: p.result.verdict for p in proofs}
     assert {p.kind for p in proofs} == {"safety", "deadlock"}  # no route: no coverage lint
     assert "deadlock_free" in verdicts
-    # 2 turn claims, aggregate's terminal output, 5 serial nodes, deadlock freedom.
-    assert len(verdicts) == 9
+    # 2 turn claims, aggregate's terminal output, 5 serial nodes, 2 deadlock claims.
+    assert len(verdicts) == 10
     assert "aggregate keeps one output: place_bound(aggregate/terminalOutput, 1)" in verdicts
     assert all(v == "proven" for v in verdicts.values()), verdicts

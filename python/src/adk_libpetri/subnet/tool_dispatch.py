@@ -28,7 +28,7 @@ from google.genai import types
 from .. import colours as C
 from .._aio import on_loop
 from .._spec import Action, Ctx, NetSpec, Port, TransitionSpec, one, out
-from ._common import exception_type
+from ._common import CANCELLED, InFlight, exception_type, flight_of
 from .actions import bind
 
 NAME = "ToolDispatch"
@@ -76,7 +76,11 @@ async def dispatch_one(
 def action_bindings(
     tools: Mapping[str, BaseTool],
     tool_context_supplier: ToolContextSupplier = lambda: None,
+    *,
+    inflight: InFlight | None = None,
 ) -> dict[str, Action]:
+    """The dispatch action. With ``inflight`` (the stock agent's), an abort
+    cancels the tool round, which then lands as one error result per call."""
     tools = dict(tools)
 
     async def dispatch(ctx: Ctx) -> None:
@@ -98,7 +102,12 @@ def action_bindings(
                 )
             )
 
-        responses = await on_loop(run_all())
+        round_ = run_all()
+        flight = flight_of(inflight, ctx)
+        responses = await on_loop(flight.run(round_) if flight is not None else round_)
+        if responses is CANCELLED:
+            cancelled = {"error": "the turn was aborted", "exceptionType": "CancelledError"}
+            responses = [_response(c, cancelled) for c in batch.calls]
         ctx.output(C.TOOL_RESULTS, C.ToolResults(tuple(responses), model_turn))
 
     return bind(DEF, {Transitions.DISPATCH: dispatch})

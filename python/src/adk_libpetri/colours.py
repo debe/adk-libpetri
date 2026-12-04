@@ -116,11 +116,25 @@ unless the run is a restore or the initial marking already names it.
 """
 
 TURN_ABORT: Place[None] = Place("turnAbort", VOID)
-"""Abandon the turn in flight.
+"""Abandon the turn in flight: its caller is gone (ADK's ``abort_signal``, a
+cancelled invocation) or a transition of it failed.
 
-A failed transition consumes its inputs and produces nothing, so a failure
-mid-turn would keep the permit forever. ``PetriAgent`` signals this place on
-every transition failure of a runner it created.
+Work of the turn may still be running, so a net must not hand the next turn
+anything that work deposits later (the stock ``LlmAgent`` drops it). The
+adapters signal it when a turn they injected ends unanswered, and on every
+transition failure.
+"""
+
+TURN_FAILED: Place[None] = Place("turnFailed", VOID)
+"""A transition of this part of the net failed, after ``TURN_ABORT``.
+
+A failed transition consumes its inputs and produces nothing (libpetri
+EXEC-031), so the work it held is gone and will never land: a net that waits
+for its in-flight work after an abort (the stock ``LlmAgent``) can end the
+turn now. The adapters signal it only for the part that failed: an instance's
+``inst/turnFailed`` for its own transitions, the net's ``turnFailed`` for the
+rest. Compose a stock agent with other transitions that can fail under an
+instance prefix, or its ``turnFailed`` would also hear their failures.
 """
 
 __all__ = [
@@ -133,6 +147,7 @@ __all__ = [
     "TOOL_RESULTS",
     "TRANSFER",
     "TURN_ABORT",
+    "TURN_FAILED",
     "TURN_PERMIT",
     "USER_IN",
     "LegacySessionWrite",

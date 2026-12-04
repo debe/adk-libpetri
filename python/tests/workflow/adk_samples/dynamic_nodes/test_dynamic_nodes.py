@@ -210,9 +210,13 @@ def test_proofs() -> None:
         "orchestrate keeps one output: place_bound(orchestrate/terminalOutput, 1)",
         "orchestrate runs serially: place_bound(orchestrate/idle, 1)",
         "deadlock_free",
+        "recovers from an abort: deadlock_free",
     }
     # Proven of the one-transition net. The while-True loop inside the
     # transition is not modelled, so deadlock_free says nothing about it.
     assert all(p.proven for p in proofs.values()), {k: p.result.verdict for k, p in proofs.items()}
     assert proofs["deadlock_free"].kind == "deadlock"
-    assert {p.kind for label, p in proofs.items() if label != "deadlock_free"} == {"safety"}
+    assert proofs["recovers from an abort: deadlock_free"].kind == "deadlock"
+    assert {p.kind for label, p in proofs.items() if not label.endswith("deadlock_free")} == {
+        "safety"
+    }

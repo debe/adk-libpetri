@@ -332,7 +332,7 @@ class LlmAgentSubnetTest {
         var portNames = LlmAgentSubnet.DEF.iface().ports().stream()
                 .map(p -> p.name()).sorted().toList();
         assertThat(portNames).containsExactly(
-                "eventOut", "transfer", "turnAbort", "userIn").inOrder();
+                "eventOut", "transfer", "turnAbort", "turnFailed", "userIn").inOrder();
     }
 
     @Test
@@ -348,7 +348,16 @@ class LlmAgentSubnetTest {
                 LlmAgentSubnet.Transitions.EMIT_ANSWER,
                 LlmAgentSubnet.Transitions.EMIT_TRANSFER,
                 LlmAgentSubnet.Transitions.ABORT_TURN,
+                LlmAgentSubnet.Transitions.RELEASE_ABORTED,
                 LlmAgentSubnet.Transitions.DROP_ABORT,
+                LlmAgentSubnet.Transitions.DROP_ABORT_WHILE_ABORTING,
+                LlmAgentSubnet.Transitions.WITHDRAW_QUEUED,
+                LlmAgentSubnet.Transitions.FAIL_TURN,
+                LlmAgentSubnet.Transitions.FAIL_ABORTED,
+                LlmAgentSubnet.Transitions.DROP_FAILED,
+                LlmAgentSubnet.Transitions.dropLate(AdkColours.LLM_REQUEST),
+                LlmAgentSubnet.Transitions.dropLate(LlmStepSubnet.Places.RAW_RESPONSE),
+                LlmAgentSubnet.Transitions.dropLate(LlmAgentSubnet.Places.ANSWER),
                 // from LlmStepSubnet
                 LlmStepSubnet.Transitions.BEFORE_MODEL,
                 LlmStepSubnet.Transitions.LLM_CALL,
@@ -449,7 +458,8 @@ class LlmAgentSubnetTest {
                 LlmAgentSubnet.Places.REASK_BUDGET, List.of(Token.unit()),
                 LlmAgentSubnet.Places.CONVERSATION, List.of(Token.of(
                         new LlmAgentSubnet.Conversation(List.of(user1)))),
-                LlmAgentSubnet.Places.TURN_ACTIVE, List.of(Token.unit()));
+                LlmAgentSubnet.Places.TURN_ACTIVE, List.of(Token.unit()),
+                LlmAgentSubnet.Places.STEP_BUSY, List.of(Token.unit()));
         var marking = BitmapNetExecutor.builder(net, midTurnOne).build().run();
 
         assertThat(requests).hasSize(2);
@@ -527,12 +537,13 @@ class LlmAgentSubnetTest {
     /**
      * A transition that fails consumes its inputs and produces nothing, so
      * the turn it belonged to holds the permit with nothing left to end it.
-     * A model error with no recovery callback is that case. A
-     * {@link AdkColours#TURN_ABORT} clears the turn and returns the permit,
+     * A model error with no recovery callback is that case. The failure
+     * signals ({@link AdkColours#TURN_ABORT}, then
+     * {@link AdkColours#TURN_FAILED}) clear the turn and return the permit,
      * and the next input runs with a fresh conversation.
      */
     @Test
-    void a_turn_abort_clears_a_failed_turn_and_the_next_input_runs() throws Exception {
+    void a_turn_failure_ends_the_turn_and_the_next_input_runs() throws Exception {
         var requests = new ArrayList<LlmRequest>();
         var calls = new AtomicInteger();
         var llm = new BaseLlm("fails-first") {
@@ -550,18 +561,18 @@ class LlmAgentSubnetTest {
                 .dispatchExecutor(EXECUTOR)
                 .build();
 
-        assertAbortRecovers(llm, config, requests,
+        assertFailureRecovers(llm, config, requests,
                 LlmStepSubnet.Transitions.ON_MODEL_ERROR);
     }
 
     /**
      * The same recovery from a failure in the middle of the tool loop, where
      * the turn has a conversation and budget on the places: the tool context
-     * supplier throws, so dispatch fails. The abort resets both, and the next
-     * turn starts with its own.
+     * supplier throws, so dispatch fails. {@code TURN_FAILED} resets both,
+     * and the next turn starts with its own.
      */
     @Test
-    void a_turn_abort_clears_a_turn_that_failed_in_its_tool_loop() throws Exception {
+    void a_turn_failure_in_the_tool_loop_ends_the_turn() throws Exception {
         var requests = new ArrayList<LlmRequest>();
         var llm = capturingLlm(requests,
                 responseWithCalls(FunctionCall.builder().name("t").id("c1").build()),
@@ -579,7 +590,60 @@ class LlmAgentSubnetTest {
                 })
                 .build();
 
-        assertAbortRecovers(llm, config, requests, ToolDispatchSubnet.Transitions.DISPATCH);
+        assertFailureRecovers(llm, config, requests, ToolDispatchSubnet.Transitions.DISPATCH);
+    }
+
+    /**
+     * An abort while the turn's LLM call is in flight ends the turn for its
+     * caller, but the call still lands later. The aborted turn keeps the
+     * permit until its late answer has been dropped, so the next input, which
+     * arrived meanwhile, runs after it and answers with its own reply. The
+     * abort used to return the permit at once: the late answer then waited
+     * on {@code ANSWER} and the next turn emitted it as its own.
+     */
+    @Test
+    void an_aborted_turns_late_answer_never_reaches_the_next_turn() throws Exception {
+        var entered = new CountDownLatch(1);
+        var releaseFirst = new java.util.concurrent.CompletableFuture<LlmResponse>();
+        var calls = new AtomicInteger();
+        var llm = new BaseLlm("slow-first") {
+            @Override public Flowable<LlmResponse> generateContent(LlmRequest r, boolean s) {
+                if (calls.getAndIncrement() == 0) {
+                    entered.countDown();
+                    return Single.fromCompletionStage(releaseFirst).toFlowable();
+                }
+                return Flowable.just(textResponse("turn-2 answer"));
+            }
+            @Override public BaseLlmConnection connect(LlmRequest r) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        var config = LlmAgentSubnet.Config.builder("agent", "fake-model")
+                .dispatchExecutor(EXECUTOR)
+                .build();
+        var net = PetriNet.builder("test-host")
+                .compose(LlmAgentSubnet.DEF)
+                .build()
+                .bindActions(LlmAgentSubnet.actionBindings(llm, config));
+
+        try (var runner = PetriRunner.builder(net)
+                .environmentPlace(AdkColours.USER_IN)
+                .orchestratorExecutor(EXECUTOR)
+                .start()) {
+            var events = runner.adkEvents().test();
+            runner.inject(AdkColours.USER_IN, userMessage("turn-1 user")).get(5, TimeUnit.SECONDS);
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            runner.signal(AdkColours.TURN_ABORT).get(5, TimeUnit.SECONDS);
+            runner.inject(AdkColours.USER_IN, userMessage("turn-2 user")).get(5, TimeUnit.SECONDS);
+            // The aborted turn's call is still in flight: it keeps the permit.
+            assertThat(runner.snapshot().marking()).doesNotContainKey(AdkColours.TURN_PERMIT.name());
+
+            releaseFirst.complete(textResponse("turn-1 late answer"));
+            events.awaitCount(1);
+            awaitResting(runner, Map.of(AdkColours.TURN_PERMIT.name(), 1));
+            assertThat(events.values().stream().map(e -> e.content().get().text()).toList())
+                    .containsExactly("turn-2 answer");
+        }
     }
 
     /**
@@ -604,6 +668,9 @@ class LlmAgentSubnetTest {
                 .start()) {
             var events = runner.adkEvents().test();
             runner.signal(AdkColours.TURN_ABORT).get(5, TimeUnit.SECONDS);
+            // Taken before the input lands, as PetriAgent waits for it: an
+            // abort beside a queued input would withdraw it (WithdrawQueued).
+            awaitResting(runner, Map.of(AdkColours.TURN_PERMIT.name(), 1));
             runner.inject(AdkColours.USER_IN, userMessage("go")).get(5, TimeUnit.SECONDS);
             events.awaitCount(1);
             assertThat(events.values().get(0).content().get().text()).isEqualTo("fine");
@@ -612,13 +679,16 @@ class LlmAgentSubnetTest {
     }
 
     /**
-     * A stale abort that lands in the same pass as an input, with the permit
-     * at rest, is dropped before the input starts its turn. If the input won
-     * the permit first, the abort would find a turn in flight and wipe it.
+     * An abort that lands in the same pass as an input, with the permit at
+     * rest, is that input's own: its caller left before the turn started.
+     * {@code WithdrawQueued} takes both, so no turn starts and no LLM call is
+     * made. ({@code PetriAgent} admits the next turn only once an earlier
+     * turn's abort has been taken, so a stale abort never meets an input.)
      */
     @Test
-    void a_stale_turn_abort_in_the_same_pass_as_an_input_does_not_abort_it() {
-        var llm = scriptedLlm(textResponse("fine"));
+    void an_abort_in_the_same_pass_as_an_input_withdraws_it() {
+        var requests = new ArrayList<LlmRequest>();
+        var llm = capturingLlm(requests);
         var config = LlmAgentSubnet.Config.builder("agent", "fake-model")
                 .dispatchExecutor(EXECUTOR)
                 .build();
@@ -633,11 +703,93 @@ class LlmAgentSubnetTest {
 
         var marking = BitmapNetExecutor.builder(net, initial).build().run();
 
-        var answers = List.copyOf(marking.peekTokens(AdkColours.EVENT_OUT));
-        assertThat(answers).hasSize(1);
-        assertThat(answers.get(0).value().content().get().text()).isEqualTo("fine");
-        assertThat(restingTokens(net, marking, AdkColours.EVENT_OUT))
+        assertThat(marking.peekTokens(AdkColours.EVENT_OUT)).isEmpty();
+        synchronized (requests) {
+            assertThat(requests).isEmpty();
+        }
+        assertThat(restingTokens(net, marking))
                 .isEqualTo(Map.of(AdkColours.TURN_PERMIT.name(), 1));
+    }
+
+    /**
+     * Turn 1 is aborted mid LLM call, so its permit stays out; turn 2's input
+     * queues behind it, and turn 2 is aborted too, before it starts. Its abort
+     * is its input's: {@code WithdrawQueued} takes both, so once turn 1's late
+     * answer is dropped and the permit is back, no turn runs for nobody. It
+     * used to be dropped as a second abort of turn 1, and turn 2's input then
+     * started a turn whose answer the next caller took as its own.
+     */
+    @Test
+    void an_abort_of_a_queued_input_withdraws_it() throws Exception {
+        var entered = new CountDownLatch(1);
+        var releaseFirst = new java.util.concurrent.CompletableFuture<LlmResponse>();
+        var calls = new AtomicInteger();
+        var llm = new BaseLlm("slow-first") {
+            @Override public Flowable<LlmResponse> generateContent(LlmRequest r, boolean s) {
+                if (calls.getAndIncrement() == 0) {
+                    entered.countDown();
+                    return Single.fromCompletionStage(releaseFirst).toFlowable();
+                }
+                return Flowable.just(textResponse(
+                        "answer to " + r.contents().getLast().text()));
+            }
+            @Override public BaseLlmConnection connect(LlmRequest r) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        var config = LlmAgentSubnet.Config.builder("agent", "fake-model")
+                .dispatchExecutor(EXECUTOR)
+                .build();
+        // The stock bindings cancel an aborted turn's model call, which ends
+        // the abort at once. A call that ignores cancellation keeps turn 1
+        // aborting while turn 2's input queues behind it.
+        var actions = new java.util.LinkedHashMap<>(LlmAgentSubnet.actionBindings(llm, config));
+        actions.put(LlmStepSubnet.Transitions.LLM_CALL, ctx -> {
+            var request = ctx.input(LlmStepSubnet.Places.READY_TO_CALL);
+            return llm.generateContent(request, false).firstOrError().toCompletionStage()
+                    .thenAccept(response -> ctx.output(LlmStepSubnet.Places.RAW_RESPONSE, response));
+        });
+        var net = PetriNet.builder("test-host")
+                .compose(LlmAgentSubnet.DEF)
+                .build()
+                .bindActions(actions);
+
+        try (var runner = PetriRunner.builder(net)
+                .environmentPlace(AdkColours.USER_IN)
+                .orchestratorExecutor(EXECUTOR)
+                .start();
+             // Closes first: a failed assertion must not leave the call in
+             // flight, or the runner's close would wait for it.
+             AutoCloseable unblock = () -> releaseFirst.complete(textResponse("unblocked"))) {
+            var events = runner.adkEvents().test();
+            runner.inject(AdkColours.USER_IN, userMessage("turn-1 user")).get(5, TimeUnit.SECONDS);
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            runner.signal(AdkColours.TURN_ABORT).get(5, TimeUnit.SECONDS);
+            runner.inject(AdkColours.USER_IN, userMessage("turn-2 user")).get(5, TimeUnit.SECONDS);
+            // Turn 2's input waits behind the aborting turn 1.
+            awaitMarked(runner, LlmAgentSubnet.Places.ABORTED, 1);
+            awaitMarked(runner, AdkColours.USER_IN, 1);
+            assertThat(runner.snapshot().marking()).doesNotContainKey(AdkColours.TURN_PERMIT.name());
+
+            runner.signal(AdkColours.TURN_ABORT).get(5, TimeUnit.SECONDS);
+            awaitMarked(runner, AdkColours.USER_IN, 0);
+            awaitMarked(runner, AdkColours.TURN_ABORT, 0);
+            awaitMarked(runner, LlmAgentSubnet.Places.ABORTED, 1);
+
+            releaseFirst.complete(textResponse("turn-1 late answer"));
+            awaitResting(runner, Map.of(AdkColours.TURN_PERMIT.name(), 1));
+            assertThat(runner.snapshot().marking().getOrDefault(
+                    AdkColours.EVENT_OUT.name(), List.of())).isEmpty();
+            events.assertNoValues();
+
+            // The next turn answers itself, not the withdrawn input.
+            runner.inject(AdkColours.USER_IN, userMessage("turn-3 user")).get(5, TimeUnit.SECONDS);
+            events.awaitCount(1);
+            awaitResting(runner, Map.of(AdkColours.TURN_PERMIT.name(), 1));
+            assertThat(events.values().stream().map(e -> e.content().get().text()).toList())
+                    .containsExactly("answer to turn-3 user");
+            assertThat(calls.get()).isEqualTo(2);
+        }
     }
 
     /**
@@ -687,9 +839,10 @@ class LlmAgentSubnetTest {
 
     /**
      * Drives one failing turn and one recovering turn on a running net,
-     * signalling the abort the way {@code PetriAgent} does: on the failure.
+     * signalling the failure the way {@code PetriAgent} does: an abort, then
+     * {@link AdkColours#TURN_FAILED}.
      */
-    private static void assertAbortRecovers(BaseLlm llm, LlmAgentSubnet.Config config,
+    private static void assertFailureRecovers(BaseLlm llm, LlmAgentSubnet.Config config,
                                             List<LlmRequest> requests, String failingTransition)
             throws Exception {
         var net = PetriNet.builder("test-host")
@@ -715,6 +868,7 @@ class LlmAgentSubnetTest {
             assertThat(runner.snapshot().marking()).doesNotContainKey(AdkColours.TURN_PERMIT.name());
 
             runner.signal(AdkColours.TURN_ABORT).get(5, TimeUnit.SECONDS);
+            runner.signal(AdkColours.TURN_FAILED).get(5, TimeUnit.SECONDS);
             events.awaitCount(1);
             assertThat(events.values().get(0).content().get().text()).isEqualTo("recovered");
             awaitResting(runner, Map.of(AdkColours.TURN_PERMIT.name(), 1));
@@ -722,6 +876,18 @@ class LlmAgentSubnetTest {
         synchronized (requests) {
             assertThat(requests.getLast().contents()).containsExactly(user2);
         }
+    }
+
+    /** Waits until {@code place} holds {@code count} tokens in the running net. */
+    private static void awaitMarked(PetriRunner runner, Place<?> place, int count)
+            throws InterruptedException {
+        int marked = -1;
+        for (int i = 0; i < 500; i++) {
+            marked = runner.snapshot().marking().getOrDefault(place.name(), List.of()).size();
+            if (marked == count) return;
+            Thread.sleep(10);
+        }
+        assertThat(marked).isEqualTo(count);
     }
 
     /** Waits until the running net's marking, egress aside, is {@code expected}. */

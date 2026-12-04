@@ -16,7 +16,7 @@
 ``check`` and ``verify`` also take a compiled workflow's YAML
 (``agent_class: adk_libpetri.workflow.PetriWorkflow``): ``check`` compiles it,
 ``verify`` runs :func:`~adk_libpetri.workflow.verify_workflow` (``--k`` user
-inputs, one by default). Every ``--json`` payload carries ``"format": 1``.
+inputs, two by default). Every ``--json`` payload carries ``"format": 1``.
 
 A file is loaded the way ``adk web`` and ``adk run`` load it: the directory
 above the file's own directory goes on ``sys.path`` (``adk web`` runs from the
