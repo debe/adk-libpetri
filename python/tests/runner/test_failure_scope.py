@@ -429,12 +429,16 @@ async def test_a_failure_racing_a_turns_input_is_aborted_once(
     job: Place[types.Content] = Place("job", types.Content)
     done: Place[types.Content] = Place("done", types.Content)
     boom: Place[None] = Place("boom", type(None))
+    # Work waits for go, which only the second turn puts down: the first turn
+    # is still in flight when its abort lands, whatever the runner's speed.
+    go: Place[None] = Place("go", type(None))
 
     def start(ctx: Ctx) -> None:
         ctx.output(job, ctx.input(C.USER_IN))
         ctx.signal(busy)
 
     async def work(ctx: Ctx) -> None:
+        ctx.input(go)
         ctx.output(done, ctx.input(job))
 
     def answer(ctx: Ctx) -> None:
@@ -456,7 +460,7 @@ async def test_a_failure_racing_a_turns_input_is_aborted_once(
         "dropless",
         (
             TransitionSpec("Start", (one(C.USER_IN),), and_(busy, job)),
-            TransitionSpec("Work", (one(job),), out(done)),
+            TransitionSpec("Work", (one(job), one(go)), out(done)),
             TransitionSpec("Answer", (one(done), one(busy)), out(C.EVENT_OUT)),
             TransitionSpec(
                 "Cancel", (one(C.TURN_ABORT), one(busy)), None, resets=(job, done), priority=30
@@ -469,6 +473,7 @@ async def test_a_failure_racing_a_turns_input_is_aborted_once(
         PetriRunner.builder(spec, actions)
         .environment_place(C.USER_IN)
         .environment_place(boom)
+        .environment_place(go)
         .orchestrator(orchestrator)
         .astart()
     )
@@ -493,7 +498,9 @@ async def test_a_failure_racing_a_turns_input_is_aborted_once(
     try:
         abort_turns_on_failure(runner)
         assert await asyncio.wait_for(turn(fail_while_injecting), 15) == "failed"
-        two = await asyncio.wait_for(turn(lambda: runner.inject(C.USER_IN, msg("two"))), 15)
+        two = await asyncio.wait_for(
+            turn(lambda: runner.inject(C.USER_IN, msg("two")) and runner.signal(go)), 15
+        )
         assert two == "re:two"
     finally:
         logging.disable(logging.NOTSET)
