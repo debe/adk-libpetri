@@ -547,6 +547,91 @@ def canned_reply(node_input: None = None) -> str:  # due has no type: no input
     return "a specialist will follow up"
 ```
 
+### Search and recommendations: assemble only matching replies
+
+`Search_Start` puts the same fresh search key on both requests. Each node
+copies that key into its reply. `Search_Combine` waits for both replies to
+the *same* search, not just for two occupied places. The join owns
+correlation; the `combine_catalog` action owns the answer's text. The
+proofs check the reply places for orphans and count exactly one answer at
+rest in the one-turn model. They cannot check what the answer says: run
+both functions and their join with real input to check the payload.
+
+```yaml
+# file: catalog.yaml
+agent_class: adk_libpetri.net.PetriNet
+name: catalog
+nodes:
+  - [.agent.prepare_catalog, .agent.search_catalog, .agent.recommend_catalog, .agent.combine_catalog]
+places:
+  searchRequest: {type: .agent.CatalogQuery}
+  recommendationRequest: {type: .agent.CatalogQuery}
+  searchDone: {type: .agent.CatalogReply}
+  recommendationDone: {type: .agent.CatalogReply}
+transitions:
+  Search_Start:
+    in: [userIn]
+    out: {and: [searchRequest, recommendationRequest]}
+    node: prepare_catalog
+    mint: [searchRequest.key, recommendationRequest.key]
+  Search_Lookup: {in: [searchRequest], out: searchDone, node: search_catalog}
+  Search_Recommend: {in: [recommendationRequest], out: recommendationDone, node: recommend_catalog}
+  Search_Combine:
+    in: [searchDone, recommendationDone]
+    match: {searchDone: key, recommendationDone: key}
+    node: combine_catalog
+    out: eventOut
+prove:
+  claims:
+    - deadlock_free
+    - joined_or_dead_lettered: searchDone
+    - joined_or_dead_lettered: recommendationDone
+    - quiescent_count: {places: [eventOut], min: 1, max: 1}
+```
+
+```python
+# file: agent.py
+from dataclasses import dataclass
+
+from google.genai import types
+
+
+@dataclass(frozen=True)
+class CatalogQuery:
+    text: str
+    key: str = ""  # assigned by mint:
+
+
+@dataclass(frozen=True)
+class CatalogReply:
+    items: tuple[str, ...]
+    key: str
+
+
+CATALOG = ("linen shirt", "linen trousers", "wool sweater", "canvas belt", "silk scarf")
+PAIRINGS = {"linen": ("canvas belt",), "wool": ("silk scarf",)}
+
+
+def prepare_catalog(node_input: types.Content) -> CatalogQuery:
+    query = "".join(p.text or "" for p in node_input.parts or [])
+    return CatalogQuery(query.strip().casefold())
+
+
+def search_catalog(node_input: CatalogQuery) -> CatalogReply:
+    matches = tuple(item for item in CATALOG if node_input.text and node_input.text in item)
+    return CatalogReply(matches, node_input.key)
+
+
+def recommend_catalog(node_input: CatalogQuery) -> CatalogReply:
+    return CatalogReply(PAIRINGS.get(node_input.text, ()), node_input.key)
+
+
+def combine_catalog(node_input: dict[str, CatalogReply]) -> str:
+    matches = ", ".join(node_input["searchDone"].items) or "none"
+    recommendations = ", ".join(node_input["recommendationDone"].items) or "none"
+    return f"Matches: {matches}. Recommendations: {recommendations}."
+```
+
 ## Ports and subnets
 
 A blueprint can be mounted inside another. The child declares its
@@ -691,7 +776,7 @@ prove:
 
 ```text
 prove:
-  options:            # shared by every claim
+  options:            # shared by the ordinary claims, not by contract
     initial_marking:  {place: n}            # laid over the seeds
     environment:      {place: always | {arrivals: k} | {arrivals: [lo, hi]} | {bounded: k}}
     sinks:            [place]               # deadlock_free: where tokens may rest
@@ -707,33 +792,37 @@ prove:
     - unreachable: [p, q]                   # never all marked at once
     - mutual_exclusion: [p, q]              # never two marked at once
     - joined_or_dead_lettered: p            # no token left on p at rest
+    - quiescent_count: {places: [p, q], min: 1, max: 1, waived_by: [halt]}
+    - terminates_at_sink: [done]           # a listed place is marked at every rest
+    - name_aligned: [p, q]                # at most one distinct name, at every marking
+    - quiescent_name_aligned: [p, q]      # same predicate, at rest only
+    - contract: default                  # native open-net proof of a ports boundary
     - place_bound: {place: p, bound: 1}
       label: my name for the verdict line
       options: {...}                        # laid over the shared options
   on_load: true                             # prove when the file loads; fail if not proven
 ```
 
-- **Turns.** With no `environment`, the user's inputs come as a session's
-  turns do: the next one on `userIn` only once an answer is on `eventOut`
-  and the turn's node runs are done. A safety claim covers one turn,
-  `deadlock_free` and `joined_or_dead_lettered` two (a first turn can
-  leave the net unable to answer the next, or leave a late reply that
-  arrives in the next); `--k N` sets N turns for every claim.
-  `place_bound: {place: eventOut, bound: 1}` then means one answer a turn,
-  in the turns covered; the `under:` line says which.
+- **Turns.** With no `environment`, the user's inputs come turn by turn.
+  The next input waits for an answer on `eventOut` and the turn's node runs,
+  or for the release signal if `turn.release` is set. `deadlock_free` and
+  `joined_or_dead_lettered` cover two turns by default; other ordinary
+  claims cover one. `--k N` sets N turns for ordinary claims. In the
+  answer-gated model, `place_bound: {place: eventOut, bound: 1}` bounds each
+  turn's answers; with `turn.release`, it counts accumulated answers.
+  The `under:` line says which turns are covered.
 - **Environment places.** Every `env:` place gets at most k arrivals
-  (exactly k for `deadlock_free` and `joined_or_dead_lettered`). A safety
-  claim also lets every `turnAbort` arrive (the net's own and each mount's
-  `inst/turnAbort`), since the runner signals them on any failure or ADK
-  abort, and every `turnFailed` it signals on a failure (the net's own and
-  each mount's `inst/turnFailed`); `deadlock_free` and `joined_or_dead_lettered`
-  cover runs where nothing fails.
+  (exactly k for claims about the net at rest). Safety claims also let
+  every `turnAbort` and `turnFailed` arrive (the net's own and each
+  mount's `inst/turnAbort` and `inst/turnFailed`), since the runner sends
+  them on a failure or abort. The claims at rest omit these implicit
+  arrivals: they cover runs where nothing fails.
 - **Refused setups.** The loader refuses a run that would make a claim hold
   by construction: an `arrivals` or `bounded` maximum of 0, an
   `initial_marking` that closes an `env:` place with 0 tokens, an
   `environment` that leaves out an `env:` place, and `--k` below 1. A net
   whose turn can never start (a missing seed, say) is not refused: every
-  safety claim holds there, and only `deadlock_free` catches it.
+  safety claim holds there, but `deadlock_free` catches the stranded input.
 - `initial_marking` keeps all of that. An environment place it seeds is
   closed: `initial_marking: {userIn: 1}` covers that one input and no
   further turn.
@@ -750,6 +839,29 @@ prove:
   `sinks` is given.
 - `sinks_when` excuses a place only while a marker is marked: for example
   a loser's trigger that the winner's `won` inhibits.
+- **Rest counts and sinks.** `quiescent_count` counts tokens across the
+  listed places at rest. `max: inf` omits the upper bound; a token on any
+  `waived_by` place waives only the minimum. `terminates_at_sink` requires
+  at least one token on its own listed sinks at every rest, so an empty
+  marking can pass `deadlock_free` but fail this claim. The `sinks` and
+  `sinks_when` options do not add any places to it. None of these claims
+  proves that the net eventually rests. Under an `always` or `bounded`
+  environment it may never rest, and a proven claim can be vacuous.
+- **Alignment.** `name_aligned` checks every reachable marking;
+  `quiescent_name_aligned` checks at rest only. Across all the listed
+  places there is at most one distinct correlation name. Empty places
+  are allowed. List only name-carrying places of the `match:` fragment:
+  keys, relay destinations and places forwarding a name toward a key.
+  All writers must preserve or mint the name in the checked field; an
+  unvalidated writer is a load error. If mounted outputs bind to one place,
+  every output must satisfy that place's name projection. If libpetri's
+  name-aware route cannot decide the claim, the verdict is unknown, never
+  a count-only proof.
+- Count, sink and quiescent alignment claims check rest of the **whole
+  modeled run**, not every turn boundary. With `--k 2`, a leftover token
+  from the first turn can count at rest. In the answer-gated model,
+  `turn:next` moves earlier answers off `eventOut`; with `turn.release`, it
+  consumes the release instead, so answers can accumulate.
 - **Names.** On a net with `match:`, `verify` follows each name from its
   `mint:` to the joins that key it and proves name by name: a reply that
   joins one turn's name is never counted against another's.
@@ -821,22 +933,22 @@ prove:
   itself. A budgeted run may take several times `timeout_ms`, because
   libpetri grants that timeout afresh to each solver phase.
   `total_budget_ms`, passed to `PetriNet.verify`, caps each claim's run.
-  `deadlock_free` and `joined_or_dead_lettered` still go through the
-  name-aware graph first. If that graph is truncated and a budget is
-  declared, libpetri hands the claim to its name-coloured encoding (under
-  `arrivals: k` or the default turns, not under an `always` or `bounded`
-  environment). That encoding may still answer unknown, so a budget is not
-  a sure remedy for a truncated quiescence claim. Its reason is then often
+  Ordinary claims about rest still go through the name-aware graph first.
+  If that graph is truncated, a declared budget can hand quiescence to
+  libpetri's name-coloured encoding (under `arrivals: k` or the default
+  turns, not under an `always` or `bounded` environment); name alignment
+  itself always needs the name-aware route.
+  The encoding can still answer unknown. Its reason is often
   libpetri's name-blind quiescence guard ("cannot decide it soundly",
   NU-050), which does not say that the graph was truncated or why the
   budget did not help. `result.report` (Python API) lists the routes
   libpetri tried. To see the name-aware graph's own reason (for example,
-  truncated: raise `nu_max_classes:`), verify without `budget_places`.
+  truncated: raise `nu_max_classes:`), remove `prove.options.budget_places`
+  and verify again.
   Under an `always` or `bounded` environment `verify` does not pass the
-  budget for `deadlock_free` or `joined_or_dead_lettered`, so the name-aware
-  graph decides the claim alone, and a note says so. Under such an
-  environment the net may never come to rest, so prefer `{arrivals: k}`
-  for claims about the net at rest.
+  budget for claims at rest, so the name-aware graph decides the claim
+  alone, and a note says so. Under such an environment the net may never
+  come to rest, so prefer `{arrivals: k}` for claims about the net at rest.
 - Proofs check the structure only and never run an action. A node with an
   xor may take any branch. They are untimed: a `delayed` transition may
   fire as soon as it is enabled, so state what a delay ensures with an arc
@@ -860,6 +972,53 @@ prove:
   with no input, so there the limit does nothing), or check a smaller
   net. `PetriNet.verify(nu_max_classes=...)` from Python wins over the
   blueprint's own limit; `None` there keeps the blueprint's.
+- Name-model inputs cannot be supplied as Python verifier options. Write
+  `match:`, `mint:` and `relay:` on the transitions and `budget_places:` under
+  proof options, so the blueprint can check the projections and writers.
+- If `on_load: true` refuses the file, set `prove.on_load: false` temporarily
+  for the named net and run `adk-libpetri verify` (`--recursive` for a mounted
+  inline net). For an unmounted inline net, call `verify(include_contracts=True)`
+  on the loaded child.
+
+### Open-net contracts
+
+`contract: default` checks an isolated blueprint, with its seeds and ports
+but without the ordered turn driver or implicit environment and failure
+arrivals. It supplies one arrival per distinct consumed `in` place other
+than the runner's abort and failure places, and expects exactly one token
+in total across the distinct `out` places at rest. Inferred outputs must
+not be seeded. Undeclared arrivals on `env:` and read-only or inhibit-only
+input places are not assumed: seed those places or write `arrive:`. The
+proof also checks for stranded work and requires termination. Non-port
+protocol rest places may still hold tokens.
+
+To replace those assumptions, write a claim like this under `prove.claims`:
+
+```text
+- label: consume one request and produce one outcome
+  contract:
+    arrive: [{places: [request, retry], min: 1, max: 1}]
+    expect:
+      outcome: {places: [answer, rejection], min: 1, max: 1}
+    max_classes: 50000
+    smt: true
+```
+
+Each arrival lands on one of its group's places. If a side is supplied it
+replaces that side's defaults; `arrive: []` means no arrivals and
+`expect: {}` means no named count predicates. `inout` or overlapping port
+roles require both sides explicitly. An expectation may use `max: inf`;
+arrival maxima must be finite and positive. `max_classes: 0` skips
+enumeration; `smt: false` disables the fallback. If enumeration cannot
+finish and neither route settles the claim, it stays unknown.
+
+`--k` and ordinary proof options do not change contracts. On `match:` nets,
+use a YAML `contract` or `verify_contract(bp)` on the native base name
+fragment (no carrier places or relays). The Python binding does not expose
+the environment transitions of a supplied `OpenNetContract`, so its joins
+cannot be checked against the blueprint's name fields. Verifying a contract
+needs a libpetri wheel built with Z3 support; `check` does not run the proof
+unless `on_load: true`.
 
 ## Reading a counterexample
 
@@ -872,6 +1031,10 @@ VIOLATED place_bound(raceWon, 1)  [place_bound]
     4: {eventOut: 2, raceWon: 2}
 ```
 
+The names below describe entries generated by the verifier. A transition you
+named `complete:T` is not the completion of `T` just because it has that
+spelling. Likewise, an authored `inflight:T` place is still an authored place.
+
 - `complete:T` is the completion step of transition T. The verifier
   splits a firing into a start, which consumes, and a completion, which
   deposits. Other transitions fire in between, as they do at run time.
@@ -881,12 +1044,16 @@ VIOLATED place_bound(raceWon, 1)  [place_bound]
   arrival on environment place P; `env:decline[i]` is an optional arrival
   that never comes. `env:optional[i]` and `env:arrivals[i]` in a marking
   hold the arrivals still to come.
-- `turn:next` starts the next turn: it moves the answer to `turn:answered`
-  and puts the next input on `userIn`. `turn:remaining` holds the turns to
-  come. In a multi-turn proof a node transition T shows as T (it starts the
-  run, marking `inflight:T:run`) and `complete:T:run` (the output lands);
-  T's own `turn:quiet:T` token keeps `turn:next` out while T's start is in
-  flight.
+- `turn:next` puts the next input on `userIn`. In the answer-gated model it
+  moves the answer to `turn:answered`; with `turn.release` it consumes the
+  release instead and records it on `turn:released`. `turn:remaining` holds
+  the turns to come. In an answer-gated multi-turn proof a split node T
+  marks `inflight:T:run` on start and deposits its output at `complete:T:run`.
+  T's `turn:quiet:T` token keeps `turn:next` out while its start is in flight.
 - Here both commits started before either deposited `raceWon`, so the
   inhibitor never saw it. The fix is a consumed permit: see the permit
   race.
+- Contract violations can include a cycle or a verifier finding without a
+  confirmed replay. Read the native violation text when there are no ordered
+  `fires:` and `markings:`. A quiescent count violation is about the final
+  marking; a missing token is not a highlighted token.

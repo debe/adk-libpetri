@@ -37,15 +37,16 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .graph import _PALETTES, NetGraph, Theme
-
-_INFLIGHT = "inflight:"
-_COMPLETE = "complete:"
-_HIDDEN = ("env:",)
-"""The verifier's own bookkeeping places (environment arrivals), not the net's."""
+from .report import _ARRIVAL_PREFIX, _COMPLETE_PREFIX, _INFLIGHT_PREFIX, _Replay
 
 
-def _shown(m: Mapping[str, int]) -> dict[str, int]:
-    return {k: v for k, v in m.items() if v and not k.startswith(_HIDDEN)}
+def _replay_for(claim: Any) -> _Replay:
+    replay = getattr(claim, "_replay", None)
+    return replay if replay is not None else _Replay(frozenset(getattr(claim, "places", ())))
+
+
+def _shown(m: Mapping[str, int], named: frozenset[str]) -> dict[str, int]:
+    return {k: v for k, v in m.items() if v and (not k.startswith(_ARRIVAL_PREFIX) or k in named)}
 
 
 @dataclass(frozen=True)
@@ -68,14 +69,28 @@ class Step:
     """Places whose tokens break the claim at this step."""
 
 
+def _witness(claim: Any) -> Any:
+    """A ``contract`` claim's violation its steps replay (see ``ContractEvidence.witness``)."""
+    contract = getattr(claim, "contract", None)
+    return None if contract is None else contract.witnessed
+
+
 def _bad(claim: Any, marking: Mapping[str, int], last: bool) -> frozenset[str]:
     places: Sequence[str] = getattr(claim, "places", ())
     match getattr(claim, "kind", ""):
         case "place_bound":
             bound = getattr(claim, "bound", 0)
             return frozenset(p for p in places if marking.get(p, 0) > bound)
+        case "quiescent_count" if last and claim.count_range is not None:
+            _, hi = claim.count_range
+            if hi is not None and sum(marking.get(p, 0) for p in places) > hi:
+                return frozenset(p for p in places if marking.get(p, 0))
+            return frozenset()
         case "unreachable" | "mutual_exclusion" | "joined_or_dead_lettered" if last:
             return frozenset(p for p in places if marking.get(p, 0))
+        case "contract" if last:
+            replay = getattr(claim, "_replay", None)
+            return frozenset() if replay is None else replay.stranded
         case _:
             return frozenset()
 
@@ -88,46 +103,53 @@ def steps(claim: Any) -> list[Step]:
         return []
     out: list[Step] = []
     n = min(len(fires), len(markings) - 1)
+    replay = _replay_for(claim)
+    named = replay.authored_places
+    before: dict[str, int] = {}
     for i in range(n + 1):
-        m = _shown(markings[i])
-        before = _shown(markings[i - 1]) if i else {}
+        m = _shown(markings[i], named)
         new = frozenset(k for k, v in m.items() if i and v > before.get(k, 0))
         fewer = {k: m.get(k, 0) for k, v in before.items() if m.get(k, 0) < v}
         t, verb = "", ""
         if i:
             f = fires[i - 1]
-            if f.startswith(_COMPLETE):
-                t, verb = f.removeprefix(_COMPLETE), "completes"
-            elif m.get(_INFLIGHT + f, 0) > before.get(_INFLIGHT + f, 0):
+            if f.startswith(_COMPLETE_PREFIX) and f not in replay.authored_transitions:
+                t, verb = f.removeprefix(_COMPLETE_PREFIX), "completes"
+            elif (flight := _INFLIGHT_PREFIX + f) in new and flight not in named:
                 t, verb = f, "starts"
             else:
                 t, verb = f, "fires"
         out.append(Step(i, t, verb, m, new, fewer, _bad(claim, m, i == n)))
+        before = m
     return out
 
 
-def _place(name: str) -> str:
-    return f"{name.removeprefix(_INFLIGHT)} in flight" if name.startswith(_INFLIGHT) else name
+def _in_flight(name: str, named: frozenset[str]) -> bool:
+    return name.startswith(_INFLIGHT_PREFIX) and name not in named
 
 
-def _order(item: tuple[str, int]) -> tuple[bool, str]:
-    return item[0].startswith(_INFLIGHT), item[0]
+def _place(name: str, named: frozenset[str]) -> str:
+    return f"{name.removeprefix(_INFLIGHT_PREFIX)} in flight" if _in_flight(name, named) else name
 
 
-def _marking_text(m: Mapping[str, int]) -> str:
+def _ordered(m: Mapping[str, int], named: frozenset[str]) -> list[tuple[str, int]]:
+    return sorted(m.items(), key=lambda item: (_in_flight(item[0], named), item[0]))
+
+
+def _marking_text(m: Mapping[str, int], named: frozenset[str]) -> str:
     if not m:
         return "(empty)"
-    return ", ".join(
-        _place(k) + (f"={v}" if v != 1 else "") for k, v in sorted(m.items(), key=_order)
-    )
+    return ", ".join(_place(k, named) + (f"={v}" if v != 1 else "") for k, v in _ordered(m, named))
 
 
-def _change_text(s: Step) -> str:
+def _change_text(s: Step, named: frozenset[str]) -> str:
     """``+a1, -q2, won=2``: what the step changed (a count when it is not 0 or 1)."""
     out = []
-    for k, v in sorted({**{k: s.marking[k] for k in s.new}, **s.fewer}.items(), key=_order):
+    for k, v in _ordered({**{k: s.marking[k] for k in s.new}, **s.fewer}, named):
         sign = "+" if k in s.new else "-"
-        out.append(f"{sign}{_place(k)}" + (f" (now {v})" if v > 1 or (sign == "-" and v) else ""))
+        out.append(
+            f"{sign}{_place(k, named)}" + (f" (now {v})" if v > 1 or (sign == "-" and v) else "")
+        )
     return ", ".join(out) or "no change"
 
 
@@ -148,6 +170,20 @@ def violation(claim: Any, last: Step | None) -> str:
             return "reached: " + ", ".join(p for p in places if m.get(p, 0))
         case "joined_or_dead_lettered":
             return "at rest with a token left on " + ", ".join(places)
+        case "quiescent_count" if last is not None and claim.count_range is not None:
+            lo, hi = claim.count_range
+            count = sum(m.get(p, 0) for p in places)
+            upper = "inf" if hi is None else str(hi)
+            return f"at rest: {count} token(s) across {', '.join(places)}; expected {lo}..{upper}"
+        case "terminates_at_sink":
+            return "at rest without a token on any sink: " + ", ".join(places)
+        case "name_aligned" | "quiescent_name_aligned":
+            return "more than one distinct name across " + ", ".join(places)
+        case "contract" if (w := _witness(claim)) is not None:
+            text = f"[{w.subject}] {w.kind}: {w.detail}"
+            if w.cycle_start is not None:
+                text += f"; the firings after step {w.cycle_start} repeat forever"
+            return text
         case _:
             return "the claim fails here"
 
@@ -159,14 +195,15 @@ def step_lines(claim: Any) -> list[str]:
     the whole marking and what breaks the claim there.
     """
     ss = steps(claim)
+    named = _replay_for(claim).authored_places
     lines = []
     for s in ss:
         if not s.index:
-            lines.append(f"0. initial marking: {_marking_text(s.marking)}")
+            lines.append(f"0. initial marking: {_marking_text(s.marking, named)}")
         else:
-            lines.append(f"{s.index}. {s.transition} {s.verb}: {_change_text(s)}")
+            lines.append(f"{s.index}. {s.transition} {s.verb}: {_change_text(s, named)}")
     if len(ss) > 1:
-        lines[-1] += f"; marking now: {_marking_text(ss[-1].marking)}"
+        lines[-1] += f"; marking now: {_marking_text(ss[-1].marking, named)}"
     if ss:
         lines[-1] += f"  <- {violation(claim, ss[-1])}"
     return lines
@@ -297,6 +334,7 @@ def counterexample_svg(
     out, and a line says the full-size picture has it.
     """
     ss = steps(claim)
+    named = _replay_for(claim).authored_places
     last = ss[-1] if ss else None
     at = ss[-1 if step is None else max(0, min(step, len(ss) - 1))] if ss else None
     parts: list[str] = []
@@ -305,12 +343,12 @@ def counterexample_svg(
     # -- the net at the step -----------------------------------------------------
     nets: list[tuple[str, float, float]] = []
     if draw_net and graph is not None and at is not None and render is not None:
-        fired = None
-        if at.transition:
-            fired = _COMPLETE + at.transition if at.verb == "completes" else at.transition
+        fired = at.transition or None
+        if fired and at.verb == "completes":
+            fired = _COMPLETE_PREFIX + fired
         for theme in ("light", "dark"):
             src = graph.to_dot(
-                dict(at.marking), fired=fired, theme=theme, alarm=at.bad, collapse_mounts=False
+                at.marking, fired=fired, theme=theme, alarm=at.bad, collapse_mounts=False
             )
             svg = render(src)
             if svg is None:
@@ -426,12 +464,12 @@ def counterexample_svg(
         shown = dict(s.marking) if whole else {k: s.marking[k] for k in s.new}
         if not whole:
             shown.update(s.fewer)
-        chips = sorted(shown.items(), key=_order)
+        chips = _ordered(shown, named)
         if not chips:
             empty = "no tokens" if whole else "no change"
             rows.append(f'<text class="mu" x="{x:.1f}" y="{y + 14}" font-size="11">{empty}</text>')
         for name, n in chips:
-            text = ("▶ " if name.startswith(_INFLIGHT) else "") + name.removeprefix(_INFLIGHT)
+            text = f"▶ {name.removeprefix(_INFLIGHT_PREFIX)}" if _in_flight(name, named) else name
             count = "○" if not n else "●" * n if n <= 3 else f"×{n}"
             cw = _w(text, 11) + _w(count, 11) + 22
             if x + cw > width - _PAD and x > chips_x0:

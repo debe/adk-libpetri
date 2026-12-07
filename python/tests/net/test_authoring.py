@@ -19,7 +19,12 @@ import pytest
 import yaml
 
 from adk_libpetri.cli import main
+from adk_libpetri.net import PetriNet
+from adk_libpetri.net.report import load_node
 from support.smt_proofs import requires_z3
+
+from ._harness import answers, session, text_of
+from .conftest import Serve
 
 GUIDE = resources.files("adk_libpetri.net").joinpath("AUTHORING.md").read_text(encoding="utf-8")
 BLOCKS = re.findall(r"^```yaml\n(.*?)^```", GUIDE, flags=re.S | re.M)
@@ -79,7 +84,7 @@ def run(*argv: str) -> tuple[int, str]:
 
 def test_the_guide_has_every_motif() -> None:
     motifs = {"race.yaml", "quorum.yaml", "retry.yaml", "optimistic.yaml", "escalate.yaml"}
-    assert motifs | {"late_work.yaml"} <= set(FILES)
+    assert motifs | {"late_work.yaml", "catalog.yaml"} <= set(FILES)
     assert len(NETS) >= 7
 
 
@@ -112,6 +117,20 @@ def test_each_guide_block_is_proven(folder: Path, name: str) -> None:
     code, out = run("verify", str(folder / name), "--recursive")
     assert code == 0, out
     assert "VIOLATED" not in out and "UNKNOWN" not in out, out
+
+
+async def test_catalog_combines_the_payload_for_each_search(folder: Path, serve: Serve) -> None:
+    node = load_node(str(folder / "catalog.yaml"))
+    assert isinstance(node, PetriNet)
+    chat = await session(serve(node))
+    for query, expected in (
+        ("Linen", "Matches: linen shirt, linen trousers. Recommendations: canvas belt."),
+        ("wool", "Matches: wool sweater. Recommendations: silk scarf."),
+        ("ceramic", "Matches: none. Recommendations: none."),
+    ):
+        turn = await chat.say(query)
+        assert turn.error is None, turn.error
+        assert [text_of(e) for e in answers(turn.events, node.name)] == [expected]
 
 
 def test_the_blocks_match_the_schema() -> None:

@@ -385,7 +385,7 @@ and not behind `origin/main`, `build` and `twine` importable by `python3`,
 before the upload, which cannot be undone), a CHANGELOG section for the
 version, and a tag that does not yet exist.
 
-**Versioning.** Python is 1.x and follows semver for every surface not
+**Versioning.** Python follows semver for every surface not
 marked `@experimental`: the turn-based path, `adk_libpetri.net` (blueprints,
 the CLI) and `adk_libpetri.workflow`. SSE, BIDI/live, checkpoints, `web/`
 and its `MarkingTraces` stay `@experimental` and may change in any release.

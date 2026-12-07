@@ -40,8 +40,8 @@ Requirement -> the tests that cover it in each port. Paths are relative to
 | NET-005..007 | (Python only) | `net/test_yaml_nets.py`, `net/test_blueprint_parse.py` (action plans), `net/test_turns.py` (turns, inputs, node outputs), `net/test_nu_join.py` (`mint:`, the witness rule, late replies dropped by name) |
 | NET-008 | (Python only) | `net/test_blueprint_parse.py`, `net/test_yaml_nets.py`, `net/test_loader_edges.py` |
 | NET-009..010 | (Python only) | `net/test_composition.py`, `net/test_turns.py` (turnAbort, runner keys and teardown) |
-| NET-011 | (Python only) | `net/test_prove.py`, `net/test_prove_scope.py`, `net/test_nu_join.py` (`joined_or_dead_lettered`, nets that join by name, the relay contract), `net/test_honesty.py` (vacuity, `k`, `priority_semantics`, verdicts both ways), `demos/patterns/yaml/*` |
-| NET-012 | (Python only) | `net/test_cli.py` |
+| NET-011 | (Python only) | `net/test_prove.py`, `net/test_prove_scope.py`, `net/test_nu_join.py` (joins and relays), `net/test_honesty.py` (vacuity and scope), `net/test_prove_count.py`, `net/test_prove_alignment.py`, `net/test_prove_contract.py`, [native solver-input parity](../python/tests/conformance/test_smt_proof_parity.py), `demos/patterns/yaml/*` |
+| NET-012 | (Python only) | `net/test_cli.py`, `net/test_prove_count.py` and `net/test_prove_contract.py` (native witnesses and contract scopes) |
 | NET-013 | (Python only) | `net/test_schema.py`, `net/test_authoring.py` |
 | NET-014 | (Python only) | `demos/patterns/yaml/*` |
 | NET-015 | (Python only) | `net/test_blueprint_parse.py`, `net/test_schema.py` |

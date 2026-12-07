@@ -14,7 +14,7 @@ from .blueprint import (
     parse_blueprint,
 )
 from .node import RELEASED, PetriNet, is_released
-from .proofs import NetProof, verify_blueprint
+from .proofs import NetProof, verify_blueprint, verify_contract
 
 __all__ = [
     "BLUEPRINT_VERSION",
@@ -30,4 +30,5 @@ __all__ = [
     "is_released",
     "parse_blueprint",
     "verify_blueprint",
+    "verify_contract",
 ]

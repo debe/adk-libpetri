@@ -393,6 +393,28 @@ existed.
   `python/tests/readme_diagrams`.
 
 
+## Python 2.0.0 - 2026-12-07
+
+- **Breaking: blueprints own their name assumptions.** `PetriNet.verify()`
+  and `verify_blueprint()` no longer accept the native options
+  `mint_transitions`, `fragment_mode`, `carrier_places` or `budget_places`.
+  Declare names with `match:`, `mint:` and `relay:` and budgets under
+  `prove.options.budget_places` so the blueprint can validate them.
+- **Verify what a blueprint leaves at rest.** `quiescent_count` checks a
+  token count across places, and `terminates_at_sink` needs a marked sink.
+  `name_aligned` and `quiescent_name_aligned` check that places never hold
+  different correlation names, respectively at any marking or at rest.
+- **Verify a blueprint's ports in isolation.** The `contract` claim checks
+  arrivals, expected outputs, stranded tokens and termination without a
+  turn driver. `verify_contract` derives a contract from the ports or accepts
+  a native libpetri contract on a net without `match:`. The CLI reports all
+  claims; pass `include_contracts=True` in Python for mixed verdicts and
+  native evidence.
+- **Blueprint diagnostics preserve authored names.** Replay no longer mistakes
+  names such as `complete:Finish` or `inflight:Finish` for verifier steps or
+  places. A refused `on_load` gate says how to inspect the failed claims.
+
+
 ## Python 1.1.0 - 2026-12-04
 
 Turns on a live server: concurrent invocations, stop and disconnect. ADK

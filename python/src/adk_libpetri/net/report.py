@@ -16,7 +16,11 @@ import os
 import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass, field, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .._spec import NetSpec
+    from .blueprint import Blueprint, ContractClaim
 
 JSON_FORMAT = 1
 """The ``"format"`` of every ``to_dict()`` payload; bumped when a key changes meaning."""
@@ -114,12 +118,17 @@ def load_node(path: str) -> Any:
         except Exception as err:
             bp = _cause(err, BlueprintError)
             if bp is not None:
-                bp = bp.with_source(os.path.abspath(path))
-                raise LoadError(str(bp), key_path=bp.path, detail=bp.message, hint=bp.hint) from err
+                raise _blueprint_error(bp.with_source(os.path.abspath(path))) from err
             invalid = _cause(err, ValidationError)
             if invalid is not None:
                 raise LoadError(_validation_lines(os.path.abspath(path), invalid)) from err
             raise LoadError(f"{path}: {type(err).__name__}: {err}") from err
+
+
+def _blueprint_error(err: Any) -> LoadError:
+    """A :class:`~adk_libpetri.net.blueprint.BlueprintError` as a :class:`LoadError`,
+    with its key path and fix: what ``check`` and ``verify`` report."""
+    return LoadError(str(err), key_path=err.path, detail=err.message, hint=err.hint)
 
 
 def load_net(path: str) -> Any:
@@ -255,6 +264,18 @@ def check_file(path: str) -> CheckReport:
 
 
 Verdict = Literal["proven", "violated", "unknown"]
+_ARRIVAL_PREFIX = "env:"
+_INFLIGHT_PREFIX = "inflight:"
+_COMPLETE_PREFIX = "complete:"
+
+
+@dataclass(frozen=True, slots=True)
+class _Replay:
+    """Authored names that look synthetic, and the places a witness leaves stranded."""
+
+    authored_places: frozenset[str]
+    authored_transitions: frozenset[str] = frozenset()
+    stranded: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -274,9 +295,70 @@ class ClaimResult:
     report: str = ""
     reason: str = ""
     places: tuple[str, ...] = ()
-    """The places the claim names (all kinds but ``deadlock_free``)."""
+    """The places the property names, if any."""
     bound: int = 0
     """A ``place_bound`` claim's bound."""
+    count_range: tuple[int, int | None] | None = None
+    """A ``quiescent_count`` range; ``None`` as its upper bound means unbounded."""
+    waived_by: tuple[str, ...] = ()
+    """Places that waive the lower bound of a ``quiescent_count`` claim."""
+    contract: ContractEvidence | None = None
+    """A ``contract`` claim's native open-net evidence (``None`` for every other kind)."""
+    _replay: _Replay | None = field(default=None, kw_only=True, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
+class PortStep:
+    """One firing of a contract violation that touches the net's boundary."""
+
+    step: int
+    transition: str
+    environment: Literal["arrival", "decline", "transition"] | None
+    changes: tuple[tuple[str, int], ...]
+
+
+@dataclass(frozen=True)
+class ContractViolation:
+    """One broken part of an open-net contract, as libpetri reports it.
+
+    ``markings`` is the marking before the first firing, then after each;
+    ``cycle_start`` (a run that never comes to rest) is the step from which the
+    firings after it repeat forever. ``confirmed`` is False when the verifier
+    could not replay the firing sequence on the net."""
+
+    kind: Literal["clause", "stranded", "termination"]
+    subject: str
+    detail: str
+    transitions: tuple[str, ...]
+    markings: tuple[dict[str, int], ...]
+    cycle_start: int | None
+    confirmed: bool
+    port_trace: tuple[PortStep, ...]
+
+    @property
+    def ordered(self) -> bool:
+        """A confirmed firing sequence with the marking before and after each firing."""
+        return self.confirmed and len(self.markings) == len(self.transitions) + 1
+
+
+@dataclass(frozen=True)
+class ContractEvidence:
+    """A ``contract`` claim's verdict details from ``libpetri.verify_open_net``."""
+
+    route: Literal["enumeration", "smt"]
+    method: str | None
+    class_count: int
+    graph_complete: bool
+    inductive_invariant: str | None
+    violations: tuple[ContractViolation, ...]
+    witness: int | None
+    """The violation the claim's ``fires``/``markings`` replay: the first with an
+    ordered, confirmed sequence. ``None``: no violation has one, and the claim
+    carries no firing sequence."""
+
+    @property
+    def witnessed(self) -> ContractViolation | None:
+        return None if self.witness is None else self.violations[self.witness]
 
 
 @dataclass(frozen=True)
@@ -314,20 +396,106 @@ class VerifyReport:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(replace(self, graphs={}))
         del d["graphs"]
+        for c in d["claims"]:
+            del c["_replay"]
+            if c["kind"] != "quiescent_count":
+                del c["count_range"], c["waived_by"]
+            if c["kind"] != "contract":
+                del c["contract"]
         d.update(ok=self.ok, proven=self.proven, violated=self.violated, unknown=self.unknown)
         return {"format": JSON_FORMAT, **d}
 
 
-def _claim(net: str, proof: Any, claim: Any = None) -> ClaimResult:
+def _marking(m: Mapping[str, int]) -> dict[str, int]:
+    return {str(p): int(n) for p, n in sorted(m.items())}
+
+
+def _contract(r: Any) -> ContractEvidence:
+    """``libpetri.OpenNetResult`` as data: every violation as libpetri reports it."""
+    violations = tuple(
+        ContractViolation(
+            kind=v.kind,
+            subject=v.subject,
+            detail=v.detail,
+            transitions=tuple(v.transitions),
+            markings=tuple(_marking(m) for m in v.markings),
+            cycle_start=v.cycle_start,
+            confirmed=v.confirmed,
+            port_trace=tuple(
+                PortStep(s.step, s.transition, s.environment, tuple(s.changes))
+                for s in v.port_trace
+            ),
+        )
+        for v in r.violations
+    )
+    witness = next((i for i, v in enumerate(violations) if v.ordered), None)
+    return ContractEvidence(
+        route=r.route,
+        method=r.method,
+        class_count=r.class_count,
+        graph_complete=r.graph_complete,
+        inductive_invariant=r.inductive_invariant,
+        violations=violations,
+        witness=witness,
+    )
+
+
+def _stranded_places(
+    bp: Blueprint, claim: ContractClaim, witness: ContractViolation
+) -> frozenset[str]:
+    """Authored contracts have only rest places and count clauses, no environment
+    transitions or conditional terminals. Mark the net places left outside that rest set.
+    """
+    if witness.kind != "stranded" or witness.cycle_start is not None:
+        return frozenset()
+    from .proofs import _contract_boundary
+
+    boundary = _contract_boundary(bp, claim, "contract")
+    allowed = set(boundary.rest)
+    allowed.update(p for _, places, _, _ in boundary.expect for p in places)
+    final = witness.markings[-1]
+    return frozenset(
+        p.name for p in bp.spec.places if final.get(p.name, 0) and p.name not in allowed
+    )
+
+
+def _contract_claim(
+    bp: Blueprint, proof: Any, claim: ContractClaim, replay: _Replay
+) -> ClaimResult:
+    """A ``contract`` claim: the native report and reason as they come, and the
+    generic firing sequence only from a confirmed, ordered witness."""
+    r = proof.result
+    evidence = _contract(r)
+    verdict: Verdict = r.verdict
+    seen = evidence.witnessed if verdict == "violated" else None
+    return ClaimResult(
+        net=bp.name,
+        label=proof.label,
+        kind=proof.kind,
+        verdict=verdict,
+        scope=proof.scope,
+        notes=tuple(proof.notes),
+        fires=seen.transitions if seen else (),
+        markings=seen.markings if seen else (),
+        report=str(r.report or ""),
+        reason=str(r.reason or r.report or "") if verdict == "unknown" else "",
+        contract=evidence,
+        _replay=replace(replay, stranded=_stranded_places(bp, claim, seen)) if seen else None,
+    )
+
+
+def _claim(
+    net: str, proof: Any, claim: Any = None, *, replay: _Replay | None = None
+) -> ClaimResult:
+    from .blueprint import _FINAL_REST_CLAIMS
+
     r = proof.result
     verdict: Verdict = "proven" if proof.proven else "violated" if proof.violated else "unknown"
     fires: tuple[str, ...] = ()
     markings: tuple[dict[str, int], ...] = ()
     if verdict == "violated":
         fires = tuple(r.counterexample_transitions or ())
-        markings = tuple(
-            {str(p): int(n) for p, n in sorted(m.items())} for m in r.counterexample_trace or ()
-        )
+        markings = tuple(_marking(m) for m in r.counterexample_trace or ())
     return ClaimResult(
         net=net,
         label=proof.label,
@@ -337,24 +505,55 @@ def _claim(net: str, proof: Any, claim: Any = None) -> ClaimResult:
         notes=tuple(proof.notes),
         fires=fires,
         markings=markings,
-        report=str(r.report or "") if verdict == "violated" else "",
+        report=str(r.report or "")
+        if verdict == "violated" or (verdict == "proven" and proof.kind in _FINAL_REST_CLAIMS)
+        else "",
         reason=str(r.reason or r.report or "") if verdict == "unknown" else "",
         places=tuple(getattr(claim, "places", ())),
         bound=int(getattr(claim, "bound", 0)),
+        count_range=getattr(claim, "count_range", None),
+        waived_by=tuple(getattr(claim, "waived_by", ())),
+        _replay=replay if markings else None,
+    )
+
+
+def _authored_replay(spec: NetSpec) -> _Replay:
+    return _Replay(
+        frozenset(
+            p.name for p in spec.places if p.name.startswith((_ARRIVAL_PREFIX, _INFLIGHT_PREFIX))
+        ),
+        frozenset(t.name for t in spec.transitions if t.name.startswith(_COMPLETE_PREFIX)),
     )
 
 
 def verify_net(node: Any, k: int | None = None) -> list[ClaimResult]:
-    """Every ``prove:`` claim of one loaded net, or every claim of a ``PetriWorkflow``."""
+    """Every ``prove:`` claim of one loaded net, contracts included, or every claim
+    of a ``PetriWorkflow``. A claim the verifier refuses (a blueprint the solver
+    cannot express) raises :class:`LoadError` with its key path and fix."""
     if not _is_net(node):
-        return [_claim(node.name, p) for p in node.verify(k)]
-    claims = node.blueprint.proof.claims
-    return [_claim(node.name, p, c) for p, c in zip(node.verify(k), claims, strict=True)]
+        proofs = node.verify(k)
+        replay = _authored_replay(node.compiled.verification_spec)
+        return [_claim(node.name, p, replay=replay) for p in proofs]
+    from .blueprint import BlueprintError, ContractClaim
+
+    bp = node.blueprint
+    try:
+        proofs = node.verify(k, include_contracts=True)
+    except BlueprintError as err:
+        raise _blueprint_error(err.with_source(bp.source)) from err
+    replay = _authored_replay(bp.spec)
+    return [
+        _contract_claim(bp, p, c, replay)
+        if isinstance(c, ContractClaim)
+        else _claim(node.name, p, c, replay=replay)
+        for p, c in zip(proofs, bp.proof.claims, strict=True)
+    ]
 
 
 def verify_file(path: str, k: int | None = None, *, recursive: bool = False) -> VerifyReport:
     """Run the ``prove:`` claims of ``path`` (and, ``recursive``, of each mounted child),
-    or a ``PetriWorkflow``'s claims."""
+    or a ``PetriWorkflow``'s claims. A net whose claims the verifier refuses ends
+    the run: the report has the claims verified before it, and the error."""
     import libpetri as lp
 
     try:
@@ -364,14 +563,22 @@ def verify_file(path: str, k: int | None = None, *, recursive: bool = False) -> 
     nets = nets_of(node, recursive=recursive)
     claims: list[ClaimResult] = []
     empty: list[str] = []
+    failed: LoadError | None = None
     for net in nets:
         if not summary(net).claims:
             empty.append(net.name)
-        claims.extend(verify_net(net, k))
+        try:
+            claims.extend(verify_net(net, k))
+        except LoadError as err:
+            failed = err
+            break
     return VerifyReport(
         path,
         nets=tuple(n.name for n in nets),
         claims=tuple(claims),
+        error=None if failed is None else str(failed),
+        key_path=None if failed is None else failed.key_path,
+        hint=None if failed is None else failed.hint,
         z3=lp.z3_available(),
         no_claims=tuple(empty),
         graphs={n.name: n.graph for n in nets},
@@ -382,8 +589,11 @@ __all__ = [
     "JSON_FORMAT",
     "CheckReport",
     "ClaimResult",
+    "ContractEvidence",
+    "ContractViolation",
     "LoadError",
     "NetSummary",
+    "PortStep",
     "VerifyReport",
     "agents_dir_on_path",
     "check_file",

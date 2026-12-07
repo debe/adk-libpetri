@@ -25,8 +25,8 @@ a plain sequence, loop or fan-out, keep ADK's own agents.
   and `adk-libpetri guide "the turn"`.
 - Start from the closest motif: `adk-libpetri guide "permit race"`,
   `"quorum"`, `"budget"`, `"optimistic commit"`, `"timed escalation"`,
-  `"late work"`, `"ports and subnets"`, `"stock subnets"`. Each is a
-  complete, proven file.
+  `"late work"`, `"search and recommendations"`, `"ports and subnets"`,
+  `"stock subnets"`. Each is a complete, proven file.
 - `adk-libpetri guide "prove:"` for the claims, and
   `adk-libpetri guide "reading a counterexample"` before fixing one.
 - `adk-libpetri schema` prints the exact YAML shape (JSON Schema).
@@ -44,16 +44,23 @@ unknown.
    `ERROR <file>: <key path>: <message>. Fix: <hint>` line. Fix the key the
    path names and run it again until it prints `OK`.
 3. Put the properties the net must have under `prove:`: at least
-   `deadlock_free`, and `place_bound: {place: eventOut, bound: 1}` for one
-   answer per turn (in the turns the proof covers: the first only, unless
-   `--k N`). Run `adk-libpetri verify FILE`. It prints one `PROVEN`,
+   `deadlock_free`. For answer-gated turns, use `place_bound: {place: eventOut,
+   bound: 1}` for at most one answer per turn (first turn only unless `--k N`).
+   With `turn.release`, answers accumulate instead. Use `quiescent_count` for
+   exactly one answer at rest, or `terminates_at_sink` for a marked sink.
+   These claims check only the whole run's final rest; they do not prove that rest is
+   reached. Use `name_aligned` or `quiescent_name_aligned` for at most one
+   name across name-carrying places. For an isolated boundary use
+   `contract` (see `adk-libpetri guide "open-net contracts"`), not turn
+   options. Run `adk-libpetri verify FILE`. It prints one `PROVEN`,
    `VIOLATED` or `UNKNOWN` line per claim, with an `under:` line naming its
    scope. Exit code 0 means every claim is proven. Keep `deadlock_free`: a
-   net whose turn can never start passes every safety claim, and only
-   `deadlock_free` fails it. Add `--recursive` for a net with mounted child blueprints.
-4. A violated claim prints its counterexample: the transitions that fire
-   (`fires:`) and the marking after each step (`markings:`). Find the step
-   where the bad marking first appears; that transition's arcs are the bug.
+   net whose turn can never start passes every safety claim but can strand
+   its input. Add `--recursive` for a net with mounted child blueprints.
+4. Read the violated claim's evidence: the transitions that fire (`fires:`)
+   and the marking after each step (`markings:`), or the verifier's native
+   finding if a contract violation has no confirmed replay. For a replay,
+   find where the bad marking appears and which transition allows it.
    Fix the net, or ask the user when the claim itself may be wrong, then run
    `verify` again.
 5. An unknown claim is not a proof. Read the `note:` lines under its verdict
@@ -65,10 +72,9 @@ unknown.
    that bounds the names (`budget_places:`, `adk-libpetri guide "prove:"`),
    which takes safety claims off the name-aware graph (libpetri tries that
    graph once more when the budget leaves one unknown; outside an `always`
-   or `bounded` environment, a truncated `deadlock_free` or
-   `joined_or_dead_lettered` then goes to libpetri's name-coloured encoding,
-   which may still answer unknown; under one, `verify` does not pass the
-   budget for those two claims), raise the class limit a truncated graph
+   or `bounded` environment, truncated claims about rest can try the
+   name-coloured encoding and still be unknown; alignment claims need the
+   name-aware graph). Raise the class limit a truncated graph
    stopped at (`nu_max_classes:` on a net with `match:`, or
    `enumeration_max_classes:` on a net without `match:` whose environment
    is closed or takes arrivals and that is untimed once `verify` reads

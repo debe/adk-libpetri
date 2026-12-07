@@ -98,6 +98,42 @@ def test_each_node_run_holds_a_quiet_token_of_its_own() -> None:
     assert all(marking[q] == 1 for q in quiets.values())
 
 
+@pytest.mark.parametrize(
+    ("section", "collision"),
+    [("places", "inflight:Draft:run"), ("transitions", "complete:Draft:run")],
+)
+def test_ordered_proofs_refuse_a_bookkeeping_collision(section: str, collision: str) -> None:
+    data: dict[str, Any] = {
+        "places": {"text": {"type": "str"}, "idle": {}},
+        "transitions": {
+            "Draft": {"in": ["userIn"], "out": "text", "node": "draft"},
+            "Reply": {"in": ["text"], "out": "eventOut", "action": "emit"},
+        },
+        "prove": {"claims": [{"unreachable": [collision if section == "places" else "idle"]}]},
+    }
+    data[section][collision] = {} if section == "places" else {"in": ["idle"]}
+    node = PetriNet(name="colliding", nodes=[[_fn("draft")]], **data)
+    assert node.verify(k=1)[0].proven
+    with pytest.raises(BlueprintError, match="the ordered-turn model would add") as err:
+        node.verify(k=2)
+    assert collision in err.value.message
+
+
+@pytest.mark.parametrize("k", [1, 2])
+def test_a_catalog_env_name_alone_does_not_define_ordered_turns(k: int) -> None:
+    node = PetriNet(
+        name="catalog_only",
+        env=["userIn"],
+        places={"work": {"type": "str", "seed": ["go"]}},
+        transitions={"Answer": {"in": ["work"], "out": "eventOut", "action": "emit"}},
+        prove={"claims": [{"unreachable": ["eventOut"]}]},
+    )
+    [proof] = node.verify(k=k)
+    assert proof.violated
+    assert "userIn in any order, not turn by turn" in proof.scope
+    assert proof.result.counterexample_transitions == ["Answer"]
+
+
 @requires_z3
 def test_a_node_runs_deposit_is_not_split_again() -> None:
     # Gate_Start resets what the Gate_Draft node puts down, so VER-004 splits

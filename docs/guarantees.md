@@ -483,6 +483,14 @@ its tests in both ports.
 | The race permit never stacks across turns | Pattern A, two arrivals | `PatternA_SpeculativeRaceDemoTest` | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
 | Every safety claim, deadlock freedom and recovery from an abort on sample DAGs (linear, router, fan-join, retrying, concurrent, budgeted cycle) | compiled workflows | Python: `tests/workflow/test_compile.py` | [Compile a Workflow](../README.md#compile-a-workflow) |
 | Each blueprint's `prove:` claims, including a composed net that mounts the race twice and an `llm_agent` | YAML blueprints | Python: `tests/net`, `demos/patterns/yaml` | [YAML or JSON](../README.md#write-the-net-in-yaml-or-json) |
+| One answer at rest, no stranded reply, and a join only on matching names | Search and recommendations (one turn for count, two for orphan checks) | Python: `tests/net/test_authoring.py` | [Motif](../python/src/adk_libpetri/net/AUTHORING.md#search-and-recommendations-assemble-only-matching-replies) |
+| Rest counts and marked sinks; at most one name; isolated arrival and result contracts | Small blueprint nets with positive and negative cases | Python: `tests/net/test_prove_{count,alignment,contract}.py` | [Authoring guide](../python/src/adk_libpetri/net/AUTHORING.md) |
+
+Rest claims constrain quiescent markings, not eventual quiescence. A count,
+sink or quiescent alignment claim over multiple inputs does not check
+intermediate turn boundaries. Open-net contracts separately require
+termination and check the seeded blueprint under their own arrival and
+output assumptions, without an ordered turn driver.
 
 Structural validators (`AdkNetInvariants`, `adk_libpetri.verify`) need no
 solver: `singleLegacySessionWriter`, `transferDemuxHasUnknownFallback` and

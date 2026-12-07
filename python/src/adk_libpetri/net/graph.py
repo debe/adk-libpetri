@@ -375,16 +375,19 @@ class NetGraph:
 
         A proof's counterexample splits a transition whose action takes time
         into its start and a ``complete:<T>`` step, with an ``inflight:<T>``
-        place between: ``fired`` may name either, and ``inflight:<T>``
-        counts show on ``T`` as runs in flight.
+        place between: ``fired`` may name either, and synthetic ``inflight:<T>``
+        counts show on ``T`` as runs in flight. Names in the graph take precedence.
         """
         c = _PALETTES[theme]
         tokens = {p.name: p.seed for p in self.places} if marking is None else dict(marking)
         names = {t.name for t in self.transitions}
+        place_names = {p.name for p in self.places}
         if fired is not None and fired not in names and ":" in fired:
             fired = fired.split(":", 1)[1]
         in_flight = {
-            k.split(":", 1)[1]: n for k, n in tokens.items() if k.startswith("inflight:") and n
+            k.split(":", 1)[1]: n
+            for k, n in tokens.items()
+            if k.startswith("inflight:") and k not in place_names and n
         }
         subnets = {s.prefix: s for s in self.subnets}
         for t in self.transitions:  # graphs built without SubnetInfo
@@ -426,7 +429,6 @@ class NetGraph:
                     text = _guard(text, r)
             return text
 
-        place_names = {p.name for p in self.places}
         taken = place_names | names
         ids: dict[str, str] = {p.name: p.name for p in self.places}
         for t in self.transitions:

@@ -167,6 +167,60 @@ def test_verify_reports_a_load_error_like_check() -> None:
     assert out.startswith("ERROR ") and "unknown place 'wonn'" in out
 
 
+def test_verify_can_show_a_claim_that_failed_the_load_gate(tmp_path: Path) -> None:
+    path = tmp_path / "park.yaml"
+    text = (
+        "agent_class: adk_libpetri.net.PetriNet\nname: park\n"
+        "places: {work: {seed: 1}, parked: {}}\n"
+        "transitions: {Park: {in: [work], out: parked}}\n"
+        "prove: {on_load: true, claims: [{label: never park work, unreachable: [parked]}]}\n"
+    )
+    path.write_text(text)
+    code, out = run("verify", str(path))
+    assert code == 1 and "claims not proven" in out
+    assert "set prove.on_load: false temporarily" in out
+    path.write_text(text.replace("on_load: true", "on_load: false"))
+    code, out = run("verify", str(path))
+    assert code == 1 and "VIOLATED never park work  [unreachable]" in out
+    assert "fires: Park" in out and "1: {parked: 1}" in out
+
+
+@pytest.mark.parametrize("mounted", [True, False])
+def test_the_load_gate_names_a_failed_inline_claim(tmp_path: Path, mounted: bool) -> None:
+    from adk_libpetri.net.report import load_net
+
+    path = tmp_path / "parent.yaml"
+    text = (
+        "agent_class: adk_libpetri.net.PetriNet\nname: enclosing\n"
+        "nodes:\n"
+        "  - - agent_class: adk_libpetri.net.PetriNet\n"
+        "      name: inline_child\n"
+        "      places: {question: {}, answer: {}}\n"
+        "      ports: {question: {direction: in}, answer: {direction: out}}\n"
+        "      transitions: {Finish: {in: [question], out: answer}}\n"
+        "      prove: {on_load: true, options: {initial_marking: {question: 1}},\n"
+        "              claims: [{label: no answer, unreachable: [answer]}]}\n"
+        "transitions: {Reply: {in: [userIn], out: eventOut, action: emit}}\n"
+    )
+    if mounted:
+        text += "subnets: {steps: {net: inline_child, bind: {question: q, answer: a}}}\n"
+    path.write_text(text)
+    code, out = run("verify", str(path))
+    assert code == 1 and "claims not proven" in out
+    assert "set prove.on_load: false temporarily for 'inline_child'" in out
+    path.write_text(text.replace("on_load: true", "on_load: false"))
+    if mounted:
+        assert "--recursive for a mounted inline net" in out
+        code, out = run("verify", "--recursive", str(path))
+        assert code == 1 and "VIOLATED no answer  [unreachable]" in out
+        assert "fires: Finish" in out
+    else:
+        assert "call verify(include_contracts=True) on that node" in out
+        [child] = load_net(str(path)).nodes[0]
+        [proof] = child.verify(include_contracts=True)
+        assert proof.violated and proof.result.counterexample_transitions == ["Finish"]
+
+
 def test_verify_without_claims_says_so() -> None:
     code, out = run("verify", str(BLUEPRINTS / "bp_basic" / "triage.yaml"))
     assert code == 0
@@ -407,3 +461,350 @@ def test_verify_runs_a_petri_workflows_claims() -> None:
         "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment",
         "userIn: exactly 2 arrival(s)",
     }
+
+
+# -- open-net contracts ---------------------------------------------------------------
+
+_CONTENT = "{type: google.genai.types.Content}"
+_ORDINARY_KEYS = {
+    "net",
+    "label",
+    "kind",
+    "verdict",
+    "scope",
+    "notes",
+    "fires",
+    "markings",
+    "report",
+    "reason",
+    "places",
+    "bound",
+}
+
+
+def _contract_files(tmp_path: Path) -> Path:
+    """A race whose two commits both answer (its contract is violated), with
+    ordinary claims around the contract, and a parent that mounts it."""
+    (tmp_path / "child.yaml").write_text(
+        "agent_class: adk_libpetri.net.PetriNet\n"
+        "name: contract_child\n"
+        "places:\n"
+        + "".join(f"  {p}: {_CONTENT}\n" for p in ("question", "answer", "qa", "qb", "a", "b"))
+        + "  won: {}\n"
+        "ports:\n  question: {direction: in}\n  answer: {direction: out}\n"
+        "transitions:\n"
+        "  Race_Start: {in: [question], out: {and: [qa, qb]}, reset: [won]}\n"
+        "  Race_RunA: {in: [qa], out: a}\n"
+        "  Race_RunB: {in: [qb], out: b}\n"
+        "  Race_CommitA: {in: [a], out: {and: [answer, won]}, inhibit: [won]}\n"
+        "  Race_CommitB: {in: [b], out: {and: [answer, won]}, inhibit: [won]}\n"
+        "prove:\n"
+        "  options:\n    environment: {question: {arrivals: 1}}\n"
+        "  claims:\n"
+        "    - label: at most two answers\n"
+        "      place_bound: {place: answer, bound: 2}\n"
+        "    - label: one answer\n"
+        "      contract: default\n"
+        "    - label: won stays small\n"
+        "      place_bound: {place: won, bound: 2}\n"
+    )
+    (tmp_path / "parent.yaml").write_text(
+        "agent_class: adk_libpetri.net.PetriNet\n"
+        "name: contract_parent\n"
+        "nodes:\n  - [child.yaml]\n"
+        f"places:\n  q: {_CONTENT}\n"
+        "subnets:\n  race: {net: contract_child, bind: {question: q, answer: r}}\n"
+        "transitions:\n"
+        "  Parent_Read: {in: [userIn], out: q}\n"
+        "  Parent_Emit: {in: [r], out: eventOut, action: emit}\n"
+        "prove:\n  claims:\n    - place_bound: {place: eventOut, bound: 2}\n"
+    )
+    return tmp_path
+
+
+@requires_z3
+def test_verify_json_keeps_declaration_order_and_every_native_contract_violation(
+    tmp_path: Path,
+) -> None:
+    from adk_libpetri.net.report import load_net
+
+    path = _contract_files(tmp_path) / "child.yaml"
+    code, out = run("verify", "--json", str(path))
+    assert code == 1
+    report = json.loads(out)
+    claims = report["claims"]
+    assert [(c["label"], c["kind"], c["verdict"]) for c in claims] == [
+        ("at most two answers", "place_bound", "proven"),
+        ("one answer", "contract", "violated"),
+        ("won stays small", "place_bound", "proven"),
+    ]
+    assert (report["proven"], report["violated"], report["unknown"]) == (2, 1, 0)
+    # Format-1 keys on ordinary claims, unchanged; the evidence key only on a contract.
+    assert set(claims[0]) == set(claims[2]) == _ORDINARY_KEYS
+    contract = claims[1]
+    assert set(contract) == _ORDINARY_KEYS | {"contract"}
+    # Every violation as libpetri reports it, in its order, compared with a native call.
+    native = load_net(str(path)).verify(include_contracts=True)[1].result
+    evidence = contract["contract"]
+    assert (evidence["route"], evidence["graph_complete"]) == (native.route, native.graph_complete)
+    assert contract["report"] == native.report
+    assert [
+        (v["kind"], v["subject"], v["detail"], v["transitions"], v["cycle_start"], v["confirmed"])
+        for v in evidence["violations"]
+    ] == [
+        (v.kind, v.subject, v.detail, list(v.transitions), v.cycle_start, v.confirmed)
+        for v in native.violations
+    ]
+    assert [v["markings"] for v in evidence["violations"]] == [
+        [dict(sorted(m.items())) for m in v.markings] for v in native.violations
+    ]
+    assert [
+        [[s["step"], s["transition"], s["environment"], s["changes"]] for s in v["port_trace"]]
+        for v in evidence["violations"]
+    ] == [
+        [[s.step, s.transition, s.environment, [list(c) for c in s.changes]] for s in v.port_trace]
+        for v in native.violations
+    ]
+    assert {"clause"} <= {v["kind"] for v in evidence["violations"]}
+    # The generic sequence is the first confirmed, ordered witness's, never a mix.
+    witness = evidence["violations"][evidence["witness"]]
+    assert witness["confirmed"] and len(witness["markings"]) == len(witness["transitions"]) + 1
+    assert contract["fires"] == witness["transitions"]
+    assert contract["markings"] == witness["markings"]
+
+
+@requires_z3
+def test_verify_text_matches_the_json_of_a_contract(tmp_path: Path) -> None:
+    path = str(_contract_files(tmp_path) / "child.yaml")
+    text_code, text = run("verify", path)
+    json_code, out = run("verify", "--json", path)
+    assert text_code == json_code == 1
+    report = json.loads(out)
+    assert text.rstrip().endswith("2 proven, 1 violated, 0 unknown")
+    lines = [ln for ln in text.splitlines() if ln[:1] not in (" ", "")]
+    assert lines[1:4] == [
+        f"{c['verdict'].upper():<9}{c['label']}  [{c['kind']}]" for c in report["claims"]
+    ]
+    contract = report["claims"][1]
+    w = contract["contract"]["witness"]
+    v = contract["contract"]["violations"][w]
+    n = len(contract["contract"]["violations"])
+    assert f"  witness: [{v['subject']}] {v['kind']}, violation {w + 1} of {n}\n" in text
+    assert "  fires: " + " -> ".join(contract["fires"]) + "\n" in text
+    assert _indent_lines(contract["report"]) in text
+
+
+def _indent_lines(report: str) -> str:
+    return "\n".join("    " + ln if ln else ln for ln in report.rstrip().splitlines())
+
+
+@requires_z3
+def test_a_contract_lasso_is_replayed_as_a_cycle_not_as_a_rest(tmp_path: Path) -> None:
+    from adk_libpetri.net.counterexample import step_lines, steps
+    from adk_libpetri.net.report import verify_file
+
+    path = tmp_path / "loop.yaml"
+    path.write_text(
+        "agent_class: adk_libpetri.net.PetriNet\n"
+        "name: looper\n"
+        "places:\n"
+        + "".join(f"  {p}: {_CONTENT}\n" for p in ("question", "answer", "a", "b"))
+        + "ports:\n  question: {direction: in}\n  answer: {direction: out}\n"
+        "transitions:\n"
+        "  L_Start: {in: [question], out: a}\n"
+        "  L_Ping: {in: [a], out: b}\n"
+        "  L_Pong: {in: [b], out: a}\n"
+        "  L_Done: {in: [a], out: answer}\n"
+        "prove:\n  claims:\n    - contract: default\n"
+    )
+    (claim,) = verify_file(str(path)).claims
+    assert claim.verdict == "violated" and claim.contract is not None
+    w = claim.contract.witnessed
+    assert w is not None and w.kind == "termination" and w.confirmed
+    assert w.cycle_start == 2
+    assert claim.fires == ("env:arrive[0]:question", "L_Start", "L_Ping", "L_Pong")
+    assert claim.markings[w.cycle_start] == claim.markings[-1] == {"a": 1}
+    lines = step_lines(claim)
+    assert lines[-1].endswith(
+        f"<- [termination] termination: {w.detail}; the firings after step 2 repeat forever"
+    )
+    assert "at rest" not in lines[-1]
+    assert not steps(claim)[-1].bad  # a lasso has no rest marking to blame
+    code, text = run("verify", str(path))
+    assert code == 1
+    assert "  witness: [termination] termination, violation 1 of 1\n" in text
+
+
+@requires_z3
+@pytest.mark.parametrize("limit, route", [("", "enumeration"), ("        max_classes: 0\n", "smt")])
+def test_contract_replay_marks_stranded_places_without_parsing_display_names(
+    tmp_path: Path, limit: str, route: str
+) -> None:
+    from adk_libpetri.net.counterexample import counterexample_svg, step_lines, steps
+    from adk_libpetri.net.report import verify_file
+
+    path = tmp_path / "stranded.yaml"
+    path.write_text(
+        "agent_class: adk_libpetri.net.PetriNet\nname: stranded\n"
+        "places: {request: {}, waiting: {}, 'env:a': {}, b: {}, 'env:a, b': {},\n"
+        "         'env:optional[0]': {}, 'inflight:Finish': {}}\n"
+        "ports: {request: {direction: in}, 'env:a': {direction: out}, b: {direction: out}}\n"
+        "transitions:\n"
+        "  'complete:Finish': {in: [request], out: waiting}\n"
+        "  Finish: {in: [waiting], out: {and: ['env:a', b, 'env:a, b',\n"
+        "                                     'env:optional[0]', 'inflight:Finish']}}\n"
+        "prove:\n  claims:\n    - contract:\n"
+        "        expect: {answer: {places: ['env:a', b], min: 2, max: 2}}\n" + limit
+    )
+    report = verify_file(str(path))
+    (claim,) = report.claims
+    assert claim.verdict == "violated" and claim.contract is not None
+    assert claim.contract.route == route
+    assert (witness := claim.contract.witnessed) is not None and witness.kind == "stranded"
+    assert sum(witness.markings[0].values()) == 1  # only the mandatory arrival remains
+    replay = steps(claim)
+    end = replay[-1]
+    assert replay[0].marking == {}
+    assert [(s.transition, s.verb) for s in replay[-2:]] == [
+        ("complete:Finish", "fires"),
+        ("Finish", "fires"),
+    ]
+    assert end.marking == {
+        "env:a": 1,
+        "b": 1,
+        "env:a, b": 1,
+        "env:optional[0]": 1,
+        "inflight:Finish": 1,
+    }
+    assert end.bad == {"env:a, b", "env:optional[0]", "inflight:Finish"}
+    line = step_lines(claim)[-1]
+    assert "+env:a, b" in line and "+inflight:Finish" in line
+    assert "inflight:Finish <tspan" in counterexample_svg(None, claim)
+    dot = report.graphs[claim.net].to_dot(end.marking, fired=end.transition)
+    assert "place:inflight:Finish" in dot and "▶ 1 in flight" not in dot
+    payload = report.to_dict()["claims"][0]
+    assert set(payload) == _ORDINARY_KEYS | {"contract"}
+    assert payload["markings"][-1] == end.marking
+
+
+@requires_z3
+def test_verify_recursive_includes_a_mounted_childs_contract(tmp_path: Path) -> None:
+    path = str(_contract_files(tmp_path) / "parent.yaml")
+    code, out = run("verify", "--json", path)
+    assert code == 0, out
+    assert [c["net"] for c in json.loads(out)["claims"]] == ["contract_parent"]
+    code, out = run("verify", "--json", "--recursive", path)
+    assert code == 1
+    report = json.loads(out)
+    assert report["nets"] == ["contract_parent", "contract_child"]
+    assert [(c["net"], c["kind"]) for c in report["claims"]] == [
+        ("contract_parent", "place_bound"),
+        ("contract_child", "place_bound"),
+        ("contract_child", "contract"),
+        ("contract_child", "place_bound"),
+    ]
+    code, text = run("verify", "--recursive", path)
+    assert code == 1
+    assert "verify contract_child (" in text
+    assert "VIOLATED one answer  [contract]" in text
+    assert text.rstrip().endswith("3 proven, 1 violated, 0 unknown")
+
+
+@requires_z3
+def test_a_contract_the_verifier_refuses_is_a_keyed_error_in_text_and_json(
+    tmp_path: Path,
+) -> None:
+    """A ν layout the open-net binding cannot express: the claim's key and fix, no verdict."""
+    import shutil
+
+    pkg = tmp_path / "bp_nu_join"
+    shutil.copytree(BLUEPRINTS / "bp_nu_join", pkg, ignore=shutil.ignore_patterns("__pycache__"))
+    root = pkg / "root.yaml"
+    root.write_text(
+        root.read_text() + "    - label: one reply\n"
+        "      contract:\n"
+        "        arrive: [{places: [userIn], min: 1, max: 1}]\n"
+        "        expect: {answered: {places: [eventOut], min: 1, max: 1}}\n"
+    )
+    code, text = run("verify", str(root))
+    assert code == 1
+    (error,) = [ln for ln in text.splitlines() if ln.startswith("ERROR ")]
+    assert f"{root}: prove.claims[3].contract: open-net verification" in error
+    assert ". Fix: " in error
+    code, out = run("verify", "--json", str(root))
+    assert code == 1
+    report = json.loads(out)
+    assert report["ok"] is False and report["claims"] == []
+    assert report["key_path"] == "prove.claims[3].contract"
+    assert report["hint"] and report["error"] == error.removeprefix("ERROR ")
+
+
+@requires_z3
+@pytest.mark.parametrize("collision", ["env:arrivals[0]", "env:arrive[0]:request"])
+def test_contract_closure_collision_names_the_claim_in_text_and_json(
+    tmp_path: Path, collision: str
+) -> None:
+    place = f"  '{collision}': {{}}\n" if collision.startswith("env:arrivals") else ""
+    finish = "Finish" if place else collision
+    path = tmp_path / "colliding.yaml"
+    path.write_text(
+        "agent_class: adk_libpetri.net.PetriNet\nname: collisions\n"
+        "places:\n  request: {}\n  answer: {}\n"
+        + place
+        + "ports:\n  request: {direction: in}\n  answer: {direction: out}\n"
+        f"transitions:\n  '{finish}': {{in: [request], out: answer}}\n"
+        "prove:\n  claims:\n    - contract: default\n"
+    )
+    assert run("check", str(path))[0] == 0
+    code, text = run("verify", str(path))
+    assert code == 1
+    assert f"{path}: prove.claims[0].contract:" in text and collision in text
+    assert "Fix: rename the conflicting place or transition" in text
+    code, out = run("verify", "--json", str(path))
+    assert code == 1
+    report = json.loads(out)
+    assert report["key_path"] == "prove.claims[0].contract"
+    assert collision in report["error"] and report["hint"].startswith("rename")
+    assert not report["ok"] and report["claims"] == []
+
+
+@requires_z3
+def test_an_unconfirmed_contract_witness_is_kept_but_never_replayed(tmp_path: Path) -> None:
+    """Two fresh mints cannot meet at a join: libpetri's SMT route finds the
+    violation, but cannot confirm its firing sequence on the net. The JSON keeps
+    it as reported; neither text nor JSON offers it as the claim's counterexample."""
+    path = tmp_path / "two_mints.yaml"
+    path.write_text(
+        "agent_class: adk_libpetri.net.PetriNet\n"
+        "name: two_mints\n"
+        "places:\n"
+        "  request: {}\n  request2: {}\n  answer: {}\n"
+        "  a: {type: str}\n  b: {type: str}\n"
+        "ports:\n"
+        "  input: {direction: in, place: request}\n"
+        "  input2: {direction: in, place: request2}\n"
+        "  output: {direction: out, place: answer}\n"
+        "transitions:\n"
+        "  Fork: {in: [request], out: a, mint: [a]}\n"
+        "  Other: {in: [request2], out: b, mint: [b]}\n"
+        "  Finish: {in: [a, b], match: {a: self, b: self}, out: answer}\n"
+        "prove:\n  claims:\n    - contract: default\n"
+    )
+    code, out = run("verify", "--json", str(path))
+    assert code == 1
+    (claim,) = json.loads(out)["claims"]
+    evidence = claim["contract"]
+    assert claim["verdict"] == "violated" and evidence["route"] == "smt"
+    violations = evidence["violations"]
+    assert violations and not any(v["confirmed"] for v in violations)
+    assert all(v["transitions"] for v in violations)  # the sequences are kept, as reported
+    assert evidence["witness"] is None
+    assert claim["fires"] == [] and claim["markings"] == []
+    code, text = run("verify", str(path))
+    assert code == 1
+    assert (
+        f"  witness: none of the {len(violations)} violation(s) has a confirmed firing "
+        "sequence; see the report\n"
+    ) in text
+    assert "  fires: " not in text and "  markings:" not in text
+    assert "  report:\n" in text

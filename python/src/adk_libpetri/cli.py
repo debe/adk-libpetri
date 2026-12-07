@@ -66,6 +66,18 @@ def _indent(text: str, prefix: str = "    ") -> str:
 
 def _counterexample(claim: ClaimResult) -> str:
     lines: list[str] = []
+    if (c := claim.contract) is not None:
+        if c.witness is None:
+            lines.append(
+                f"  witness: none of the {len(c.violations)} violation(s) has a confirmed "
+                "firing sequence; see the report"
+            )
+        else:
+            w = c.violations[c.witness]
+            lines.append(
+                f"  witness: [{w.subject}] {w.kind}, violation {c.witness + 1} of "
+                f"{len(c.violations)}"
+            )
     if claim.fires:
         lines.append("  fires: " + " -> ".join(claim.fires))
     if claim.markings:
@@ -98,6 +110,9 @@ def _verify_one(node: Any, k: int | None, out: TextIO, path: str) -> tuple[int, 
             print(f"  note: {note}", file=out)
         if claim.verdict == "proven":
             proven += 1
+            if claim.report:
+                print("  report:", file=out)
+                print(_indent(claim.report.rstrip()), file=out)
         elif claim.verdict == "violated":
             violated += 1
             print(_counterexample(claim), file=out)
@@ -124,7 +139,12 @@ def _verify(
         return _EXIT_FAIL
     totals = [0, 0, 0]
     for net in nets_of(node, recursive=recursive):
-        for j, n in enumerate(_verify_one(net, k, out, path)):
+        try:
+            counts = _verify_one(net, k, out, path)
+        except LoadError as err:  # a claim the verifier refuses: key path and fix
+            print(f"ERROR {err}", file=out)
+            return _EXIT_FAIL
+        for j, n in enumerate(counts):
             totals[j] += n
     proven, violated, unknown = totals
     print(f"{proven} proven, {violated} violated, {unknown} unknown", file=out)

@@ -33,6 +33,7 @@ import concurrent.futures as cf
 import difflib
 import inspect
 import logging
+import math
 import os
 import re
 import threading
@@ -726,8 +727,20 @@ class ProofOptions:
 
 
 ClaimKind = Literal[
-    "deadlock_free", "place_bound", "unreachable", "mutual_exclusion", "joined_or_dead_lettered"
+    "deadlock_free",
+    "place_bound",
+    "unreachable",
+    "mutual_exclusion",
+    "joined_or_dead_lettered",
+    "quiescent_count",
+    "terminates_at_sink",
+    "name_aligned",
+    "quiescent_name_aligned",
 ]
+
+_ALIGNMENT_CLAIMS = frozenset({"name_aligned", "quiescent_name_aligned"})
+_FINAL_REST_CLAIMS = frozenset({"quiescent_count", "terminates_at_sink", "quiescent_name_aligned"})
+_AT_REST_CLAIMS = _FINAL_REST_CLAIMS | {"deadlock_free", "joined_or_dead_lettered"}
 
 
 @dataclass(frozen=True)
@@ -737,11 +750,34 @@ class Claim:
     places: tuple[str, ...] = ()
     bound: int = 0
     options: ProofOptions = field(default_factory=ProofOptions)
+    count_range: tuple[int, int | None] | None = None
+    waived_by: tuple[str, ...] = ()
+
+
+ContractArrival = tuple[tuple[str, ...], int, int]
+"""One ``contract.arrive`` group: ``(places, min, max)``; each arrival picks one place."""
+ContractExpectation = tuple[str, tuple[str, ...], int, int | None]
+"""One ``contract.expect`` entry: ``(label, places, min, max)``; ``None`` is unbounded."""
+
+
+@dataclass(frozen=True)
+class ContractClaim:
+    """``contract:``, a native open-net contract proved on the net alone.
+
+    ``arrive``/``expect`` are ``None`` when omitted (inferred from the ports) and ``()``
+    when the author asks for none."""
+
+    label: str
+    arrive: tuple[ContractArrival, ...] | None = None
+    expect: tuple[ContractExpectation, ...] | None = None
+    max_classes: int | None = None
+    smt: bool | None = None
+    kind: Literal["contract"] = field(default="contract", init=False)
 
 
 @dataclass(frozen=True)
 class ProofPlan:
-    claims: tuple[Claim, ...] = ()
+    claims: tuple[Claim | ContractClaim, ...] = ()
     options: ProofOptions = field(default_factory=ProofOptions)
     on_load: bool = False
 
@@ -1138,13 +1174,20 @@ def _parse(
         node_transitions=node_transitions,
         release=release,
     )
-    from .proofs import relay_contract
+    from .proofs import _validate_alignment, relay_contract
 
     contract = relay_contract(bp)
-    if not contract:
-        return bp
-    plans = {t: replace(p, contract=contract.get(t, ())) for t, p in bp.plans.items()}
-    return replace(bp, plans=plans)
+    if contract:
+        plans = {t: replace(p, contract=contract.get(t, ())) for t, p in bp.plans.items()}
+        bp = replace(bp, plans=plans)
+    _validate_alignment(bp)
+    if any(isinstance(c, ContractClaim) for c in bp.proof.claims):
+        from .proofs import _contract_boundary
+
+        for i, c in enumerate(bp.proof.claims):
+            if isinstance(c, ContractClaim):
+                _contract_boundary(bp, c, f"prove.claims[{i}].contract")
+    return bp
 
 
 def _libpetri_builds(spec: NetSpec) -> None:
@@ -2451,12 +2494,17 @@ _OPTION_KEYS = (
     "nu_max_classes",
     "enumeration_max_classes",
 )
-_CLAIMS: tuple[ClaimKind, ...] = (
+_CLAIMS: tuple[str, ...] = (
     "deadlock_free",
     "place_bound",
     "unreachable",
     "mutual_exclusion",
     "joined_or_dead_lettered",
+    "quiescent_count",
+    "terminates_at_sink",
+    "name_aligned",
+    "quiescent_name_aligned",
+    "contract",
 )
 
 
@@ -2486,6 +2534,138 @@ class _Names:
                         + ", ".join(f"{i}/{tail}" for i in insts)
                     )
         return _suggest(name, [p.name for p in self.spec.places])
+
+
+_COUNT_MAX = (1 << 63) - 1  # libpetri's signed count bound (i64).
+
+
+def _count_bound(path: str, raw: Any) -> int:
+    n = _int(path, raw, minimum=0)
+    if n > _COUNT_MAX:
+        raise BlueprintError(path, f"expected an integer <= {_COUNT_MAX}, got {n}")
+    return n
+
+
+def _distinct_places(
+    path: str, raw: Any, names: _Names, *, nonempty: bool = True
+) -> tuple[str, ...]:
+    if not isinstance(raw, list) or (nonempty and not raw):
+        size = "nonempty " if nonempty else ""
+        raise BlueprintError(path, f"expected a {size}list of distinct places")
+    ps: dict[str, None] = {}
+    for i, v in enumerate(raw):
+        item = f"{path}[{i}]"
+        p = names.known(item, v)
+        if p in ps:
+            raise BlueprintError(item, f"duplicate place {p!r}")
+        ps[p] = None
+    return tuple(ps)
+
+
+def _count_range(path: str, d: Mapping[str, Any]) -> tuple[int, int | None]:
+    lo = _count_bound(f"{path}.min", d["min"])
+    if d["max"] == math.inf:
+        raise BlueprintError(f"{path}.max", "write max: inf (the string), not .inf")
+    hi = None if d["max"] == "inf" else _count_bound(f"{path}.max", d["max"])
+    if hi is not None and lo > hi:
+        raise BlueprintError(f"{path}.max", f"max must be at least min ({lo}), got {hi}")
+    return lo, hi
+
+
+def _count_claim(path: str, raw: Any, names: _Names, label: str | None, o: ProofOptions) -> Claim:
+    d = _keys(path, raw, ("places", "min", "max", "waived_by"), "quiescent_count")
+    if not {"places", "min", "max"} <= d.keys():
+        raise BlueprintError(path, "write quiescent_count: {places: [p], min: n, max: n}")
+    ps = _distinct_places(f"{path}.places", d["places"], names)
+    lo, hi = _count_range(path, d)
+    if (lo, hi) == (0, None):
+        raise BlueprintError(path, "quiescent_count 0..inf does not constrain the count")
+    waived = _distinct_places(f"{path}.waived_by", d.get("waived_by", []), names, nonempty=False)
+    bounds = f"{lo}..{'inf' if hi is None else hi}"
+    return Claim(
+        "quiescent_count",
+        label or f"quiescent_count({list(ps)}, {bounds})",
+        ps,
+        options=o,
+        count_range=(lo, hi),
+        waived_by=waived,
+    )
+
+
+_CONTRACT_KEYS = ("arrive", "expect", "max_classes", "smt")
+_CONTRACT_HINT = (
+    "write contract: default, or contract: {arrive: [{places: [p], min: n, max: n}], "
+    "expect: {label: {places: [p], min: n, max: n}}, max_classes: n, smt: true}"
+)
+
+
+def _contract_group(path: str, raw: Any, names: _Names, what: str) -> tuple[str, ...]:
+    d = _keys(path, raw, ("places", "min", "max"), what)
+    if not {"places", "min", "max"} <= d.keys():
+        raise BlueprintError(path, f"write {what}: {{places: [p], min: n, max: n}}")
+    return _distinct_places(f"{path}.places", d["places"], names)
+
+
+def _arrival(path: str, raw: Any, names: _Names) -> ContractArrival:
+    ps = _contract_group(path, raw, names, "an arrival")
+    lo = _count_bound(f"{path}.min", raw["min"])
+    if raw["max"] == "inf" or raw["max"] == math.inf:
+        raise BlueprintError(
+            f"{path}.max",
+            "an arrival's max is finite",
+            "the contract lets at most max tokens arrive; write a number",
+        )
+    hi = _count_bound(f"{path}.max", raw["max"])
+    if hi < 1:
+        raise BlueprintError(
+            f"{path}.max", "an arrival's max must be at least 1, got 0", "drop the group instead"
+        )
+    if lo > hi:
+        raise BlueprintError(f"{path}.max", f"max must be at least min ({lo}), got {hi}")
+    return ps, lo, hi
+
+
+def _expectation(path: str, label: Any, raw: Any, names: _Names) -> ContractExpectation:
+    item = f"{path}.{label}"
+    if not isinstance(label, str) or not label:
+        raise BlueprintError(item, f"an expectation label is a non-empty string, got {label!r}")
+    ps = _contract_group(item, raw, names, "an expectation")
+    lo, hi = _count_range(item, raw)
+    return label, ps, lo, hi
+
+
+def _contract_claim(path: str, raw: Any, names: _Names, label: str | None) -> ContractClaim:
+    if raw == "default":
+        return ContractClaim(label or "contract")
+    if not isinstance(raw, Mapping):
+        raise BlueprintError(
+            path, f"a contract is default or a mapping, got {raw!r}", _CONTRACT_HINT
+        )
+    d = _keys(path, raw, _CONTRACT_KEYS, "contract")
+    arrive = expect = None
+    if "arrive" in d:
+        groups = d["arrive"]
+        if not isinstance(groups, list):
+            raise BlueprintError(
+                f"{path}.arrive",
+                f"arrive is a list of {{places, min, max}} groups, got {groups!r}",
+                "write arrive: [] for no arrivals",
+            )
+        arrive = tuple(_arrival(f"{path}.arrive[{i}]", g, names) for i, g in enumerate(groups))
+    if "expect" in d:
+        e = d["expect"]
+        if not isinstance(e, Mapping):
+            raise BlueprintError(
+                f"{path}.expect",
+                f"expect maps labels to {{places, min, max}}, got {e!r}",
+                "write expect: {} for no expectations",
+            )
+        e = cast(Mapping[Any, Any], e)
+        expect = tuple(_expectation(f"{path}.expect", k, v, names) for k, v in e.items())
+    max_classes = (
+        _count_bound(f"{path}.max_classes", d["max_classes"]) if "max_classes" in d else None
+    )
+    return ContractClaim(label or "contract", arrive, expect, max_classes, _bool(path, d, "smt"))
 
 
 def _mode_yaml(mode: EnvMode) -> str:
@@ -2597,7 +2777,14 @@ def _options(path: str, raw: Any, names: _Names) -> ProofOptions:
     )
 
 
-def _claim(path: str, raw: Any, names: _Names) -> Claim:
+def _label(path: str, raw: Mapping[str, Any]) -> str | None:
+    label = raw.get("label")
+    if label is not None and not isinstance(label, str):
+        raise BlueprintError(f"{path}.label", "a label is a string")
+    return label
+
+
+def _claim(path: str, raw: Any, names: _Names) -> Claim | ContractClaim:
     if raw == "deadlock_free":
         return Claim("deadlock_free", "deadlock_free")
     if not isinstance(raw, Mapping):
@@ -2617,11 +2804,17 @@ def _claim(path: str, raw: Any, names: _Names) -> Claim:
         raise BlueprintError(path, f"a claim names exactly one of {list(_CLAIMS)}, got {kinds}")
     kind = kinds[0]
     body = raw[kind]
-    options = _options(f"{path}.options", raw.get("options"), names)
-    label = raw.get("label")
-    if label is not None and not isinstance(label, str):
-        raise BlueprintError(f"{path}.label", "a label is a string")
     kp = f"{path}.{kind}"
+    if kind == "contract":
+        if "options" in raw:
+            raise BlueprintError(
+                f"{path}.options",
+                "a contract claim takes no options",
+                "an open-net contract states its own arrivals and expectations; drop options",
+            )
+        return _contract_claim(kp, body, names, _label(path, raw))
+    options = _options(f"{path}.options", raw.get("options"), names)
+    label = _label(path, raw)
     if kind == "deadlock_free":
         if body not in (None, {}, True):
             raise BlueprintError(kp, "deadlock_free takes no arguments")
@@ -2642,6 +2835,19 @@ def _claim(path: str, raw: Any, names: _Names) -> Claim:
             )
         p = names.known(kp, body)
         return Claim(kind, label or f"joined_or_dead_lettered({p})", (p,), 0, options)
+    if kind == "quiescent_count":
+        return _count_claim(kp, body, names, label, options)
+    if kind == "terminates_at_sink" or kind in _ALIGNMENT_CLAIMS:
+        ps = _distinct_places(kp, body, names)
+        if kind == "terminates_at_sink" and (
+            options.sinks is not None or options.sinks_when is not None
+        ):
+            raise BlueprintError(
+                f"{path}.options",
+                "terminates_at_sink uses only the places named in the claim",
+                "drop sinks and sinks_when; they are deadlock_free options",
+            )
+        return Claim(cast(ClaimKind, kind), label or f"{kind}({list(ps)})", ps, options=options)
     ps = tuple(names.known(f"{kp}[{i}]", p) for i, p in enumerate(_str_list(kp, body)))
     if not ps or (kind == "mutual_exclusion" and len(ps) < 2):
         need = "two places" if kind == "mutual_exclusion" else "a place"
@@ -2710,8 +2916,15 @@ def _proof(
         _claim(f"prove.claims[{i}]", c, names)
         for i, c in enumerate(_list("prove.claims", d.get("claims")))
     )
+    if claims and options != ProofOptions() and all(isinstance(c, ContractClaim) for c in claims):
+        raise BlueprintError(
+            "prove.options",
+            "prove.options apply to ordinary claims, and every claim here is a contract",
+            "drop prove.options; a contract states its own arrivals and expectations",
+        )
     for i, c in enumerate(claims):
-        _check_claim(i, c, options, env, asynchronous)
+        if isinstance(c, Claim):
+            _check_claim(i, c, options, env, asynchronous)
     on_load = d.get("on_load", False)
     if not isinstance(on_load, bool):
         raise BlueprintError("prove.on_load", "expected true or false")

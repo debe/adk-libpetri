@@ -545,7 +545,7 @@ function home(): void {
     h('p', { class: 'blurb' }, 'Compile an ADK 2 ',
       h('code', null, 'Workflow'), ', write the net in ADK\'s agent-config YAML, or compose stock subnets in code: the ',
       h('a', { href: `${data.repo}#readme` }, 'README'), ' walks through all three, and ',
-      h('a', { href: `${data.repo}/blob/main/docs/guarantees.md` }, 'the guarantees'), ' list what is proved and how far each proof reaches. Python 1.0, Apache 2.0.'),
+      h('a', { href: `${data.repo}/blob/main/docs/guarantees.md` }, 'the guarantees'), ' list what is proved and how far each proof reaches. Apache 2.0.'),
   );
   document.title = 'adk-libpetri nets';
 }

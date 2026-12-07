@@ -10,16 +10,16 @@ stock ADK `Runner`.
 The design, the commitments and the Java port live in the
 [repository README](https://github.com/debe/adk-libpetri/blob/main/README.md). This page covers what is Python-specific.
 
-> **1.x, semver.** The turn-based path, `PetriNet` blueprints with the
-> `adk-libpetri` CLI, and compiled workflows (`from_workflow`) are stable: a
-> breaking change waits for 2.0. SSE, BIDI/live, checkpoints, and
-> `adk-libpetri web` with its `MarkingTraces`, are `@experimental` and may
+> **Semver.** The turn-based path, `PetriNet` blueprints with the
+> `adk-libpetri` CLI, and compiled workflows (`from_workflow`) are stable.
+> A breaking change requires a major release. SSE, BIDI/live, checkpoints,
+> and `adk-libpetri web` with its `MarkingTraces` are `@experimental` and may
 > change in any release.
 
 ## Install
 
 ```bash
-pip install adk-libpetri
+pip install 'adk-libpetri==2.0.0'
 ```
 
 Versioning follows semver from 1.0 (see the
@@ -307,9 +307,13 @@ The format, in short:
   `turnFailed` of the part that failed (a stock agent's
   `first/turnFailed`, which cannot be bound).
 - **`prove:`** `{options, claims, on_load}`: `deadlock_free`, `place_bound`,
-  `unreachable`, `mutual_exclusion` and `joined_or_dead_lettered` (no token
-  left on a place at rest), one `verify()` each, on the composed net. On a
-  net with `match:` the proofs follow each name from its `mint:`.
+  `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered` (no token
+  left on a place at rest), `quiescent_count` (a total across places at rest),
+  `terminates_at_sink` (a listed sink is marked at rest), `name_aligned`
+  and `quiescent_name_aligned` (at most one distinct name across places).
+  These use `verify()` on the composed net. On a net with `match:` the
+  proofs follow each name from its `mint:`. `contract` uses `verify_open_net()`
+  on the raw net, with separate arrival and result assumptions.
   `on_load: true` fails the load when a claim is not proven.
 
 Every load error names the file, the YAML key path and a fix:
@@ -321,7 +325,7 @@ root_agent.yaml: transitions.Triage_Answer.out.xor.default: unknown place 'answe
 The JSON Schema is `adk_libpetri/net/schema.json`, and
 `adk_libpetri/net/AUTHORING.md` is a short guide with the motifs (permit race,
 quorum, budget with an inhibitor fallback, optimistic commit, timed
-escalation, late work) as YAML.
+escalation, late work, search and recommendations) as YAML.
 
 ```bash
 adk-libpetri check root_agent.yaml                     # parse and build, no Z3
@@ -333,29 +337,56 @@ unknown claim;
 `--json` prints the verdicts as data, a violated claim's counterexample
 included, tagged `"format": 1`. Both commands take a `PetriWorkflow` YAML
 too: `check` compiles it, `verify` runs `verify_workflow`.
+If `prove.on_load: true` rejects a file, set `prove.on_load: false` temporarily
+for the named net and run `adk-libpetri verify` (`--recursive` for a mounted
+inline net). For an unmounted inline net, call `verify` on the loaded child.
 `adk-libpetri --version` prints the adk-libpetri, google-adk and libpetri
 versions.
-`PetriNet.verify(k=2)` returns the same verdicts in Python. The proofs are on the net's
+`PetriNet.verify(k=2)` returns ordinary verdicts in Python. The proofs are on the net's
 structure, untimed, with every xor a free choice, so a claim holds whatever
 the nodes return, except that on a net with `match:` a node that takes a name
 must copy it into its output, in the same field: a run that breaks this fails
 as the node's error (`RelayContractError`, or a `NodeError` on its `error:`
 branch), and a mounted child's relay that the child's own names do not cover
-is assumed, with a note. By default the user's inputs come turn by turn, the
-next after the previous answer: a safety claim covers one turn, `deadlock_free`
-and `joined_or_dead_lettered` two, and `--k` sets the number for all of them.
-So `place_bound: {place: eventOut, bound: 1}` proves one answer in each turn
-covered, the first only by default; each verdict prints its scope
+is assumed, with a note. The next turn normally waits for the previous answer
+and the turn's node runs; with `turn.release` it waits for the release instead.
+`deadlock_free` and `joined_or_dead_lettered` cover two turns by default, other
+ordinary claims one; `--k` sets that number. In the answer-gated model,
+`place_bound: {place: eventOut, bound: 1}` bounds answers per turn. With
+`turn.release`, it bounds accumulated answers. Each verdict prints its scope
 (`under: the first turn only`). Safety claims also let every `env:` place and
 every `turnAbort` and `turnFailed` arrive (the net's own and each mount's
 `inst/turnAbort` and `inst/turnFailed`);
-`deadlock_free` and `joined_or_dead_lettered` cover runs where nothing
-fails. The loader refuses the setups that would make a claim hold by
+claims about rest cover runs where nothing fails. Count, sink and quiescent
+alignment claims check the final rest of that modeled run, not every turn
+boundary, and do not prove the net eventually comes to rest.
+The loader refuses the setups that would make a claim hold by
 construction: an `arrivals` or `bounded` maximum of 0, an `initial_marking`
 that closes an `env:` place with 0 tokens, an `environment` that leaves out
 an `env:` place, and `k` below 1. A net whose turn can never start still
 proves every safety claim; `deadlock_free` catches it, since the input stays
 on `userIn`.
+
+`contract: default` derives one arrival per consumed input port (except
+runner abort and failure inputs) and one answer in total across the
+output ports. It also checks for stranded tokens and requires termination.
+It uses the blueprint's seeds but no ordered turn driver. Write `arrive`
+and `expect` groups to override these defaults; `--k` has no effect. See
+`adk-libpetri guide "open-net contracts"`.
+Use `PetriNet.verify(include_contracts=True)` (or
+`verify_blueprint(bp, include_contracts=True)`) for a blueprint declaring
+contracts. Each contract's result is a native `libpetri.OpenNetResult`,
+while ordinary results are still `libpetri.VerificationResult`.
+Ordinary verifier keywords are rejected when every claim is a contract.
+For ordinary claims, declare names with `match:`, `mint:` and `relay:` and
+budgets under `prove.options.budget_places`. The blueprint validates these
+declarations; `mint_transitions`, `fragment_mode`, `carrier_places` and
+`budget_places` are no longer accepted as Python verifier options.
+For a standalone check, use `adk_libpetri.net.verify_contract(bp, contract)`
+with a `libpetri.OpenNetContract` on a net without `match:`. For `match:`
+nets, use a YAML `contract` or omit `contract` to derive the default;
+the native binding does not expose supplied environment transitions for
+name checks. The derived default is independent of the YAML claims.
 
 ### In ADK's web UI
 

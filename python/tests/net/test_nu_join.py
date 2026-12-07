@@ -30,7 +30,6 @@ from adk_libpetri.net.counterexample import step_lines, steps
 from adk_libpetri.net.proofs import (
     TURNS_LEFT,
     Names,
-    _flows,
     claim_options,
     claim_spec,
     names,
@@ -1299,11 +1298,6 @@ MOUNT_MINTS = ("Mount_Ask", "first/Pair_Open", "second/Pair_Open")
 
 def test_a_mounted_mint_is_declared_under_its_prefixed_names() -> None:
     bp = load_mount()
-    assert {t: frozenset(f.mints) for t, f in _flows(bp).items() if f.mints} == {
-        "Mount_Ask": frozenset({"q1", "q2"}),
-        "first/Pair_Open": frozenset({"first/tag", "first/held"}),
-        "second/Pair_Open": frozenset({"second/tag", "second/held"}),
-    }
     # q1 and q2 feed a mint, which puts a fresh name down: they carry none to a key.
     assert names(bp) == Names(MOUNT_MINTS, (), ())
     deadlock = Claim("deadlock_free", "deadlock_free")

@@ -137,7 +137,7 @@ any point, and its re-ask budget never stacks
 ## Quick start
 
 ```bash
-pip install adk-libpetri
+pip install 'adk-libpetri==2.0.0'
 ```
 
 Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.3.1,<9`. Proofs need a `z3`
@@ -332,16 +332,16 @@ Live/BIDI and the two end-to-end demos.
 
 ## Project status
 
-Python is **1.x** and follows semver: the turn-based path (`PetriAgent`, the
-non-streaming subnets, `SessionExecutorRegistry`), blueprints with the
-`adk-libpetri` CLI, and compiled workflows are stable, and a breaking change
-waits for 2.0. Experimental, and marked so in source: SSE, BIDI/live,
-checkpoints, and `adk-libpetri web` with its `MarkingTraces`. Java is **0.x**: a
-minor release may break its API.
+Python follows semver: the turn-based path (`PetriAgent`, the non-streaming
+subnets, `SessionExecutorRegistry`), blueprints with the `adk-libpetri` CLI,
+and compiled workflows are stable. A breaking change requires a major release.
+Experimental, and marked so in source: SSE, BIDI/live, checkpoints, and
+`adk-libpetri web` with its `MarkingTraces`. Java is **0.x**: a minor release
+may break its API.
 
 | Port | ADK | libpetri | Release |
 |---|---|---|---|
-| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 1.1.0 |
+| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.0.0 |
 | **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 

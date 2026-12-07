@@ -219,11 +219,13 @@ instruction providers are rejected.
 
 ### `prove:`
 
-`prove: {options, claims, on_load}`. Claims are `deadlock_free`,
-`place_bound`, `unreachable`, `mutual_exclusion` and
-`joined_or_dead_lettered`, each one libpetri `verify()` call (the caller's verify
-options, such as `total_budget_ms`, apply to each call), each with an
-optional `label` and `options` laid over the shared ones key by key. Options
+`prove: {options, claims, on_load}`. Ordinary claims are `deadlock_free`,
+`place_bound`, `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered`,
+`quiescent_count`, `terminates_at_sink`, `name_aligned` and
+`quiescent_name_aligned`, each one libpetri `verify()` call. The caller's
+verify options, such as `total_budget_ms`, apply to each ordinary call; a
+claim's `options` are laid over the shared ones key by key. Both ordinary
+claims and `contract` take an optional `label`. Ordinary options
 are `initial_marking`, `environment` (`always`, `arrivals`, `bounded`; one
 mode for all places), `sinks`, `sinks_when`, `assume_atomic_firing`,
 `assume_atomic_nodes`, `nu_max_classes` and `enumeration_max_classes`
@@ -234,27 +236,26 @@ token and puts down a name it neither took nor mints as a declared mint (a
 `mint:` verify leaves out over an error branch or timeout counts as none),
 since libpetri reads that name as fresh; a budget place no transition takes is
 still passed (it marks no mint); under an `always` or `bounded` environment
-it is not passed for `deadlock_free` or `joined_or_dead_lettered`; libpetri
-settles a name-blind verdict itself, NU-050, and since 8.3 tries the
-name-aware graph once on a budgeted unknown). With no `environment`, the
+it is not passed for claims at rest; libpetri settles a name-blind verdict
+itself, NU-050, and since 8.3 tries the name-aware graph once on a budgeted
+unknown). With no `environment`, the
 inputs come as a session's turns do: `userIn` holds one input, and the next
 arrives only after an answer is on `eventOut` and no node run is in flight
 (a verification-only `turn:next`; each node transition is split into its
 start and a `complete:T:run` deposit, in the shape of libpetri's own
 completion step, which VER-004 never splits again; each start holds a
 `turn:quiet:T` token of its own, so the runs of different nodes stay
-independent for VER-024's partial-order reduction). A safety claim covers
-one turn, `deadlock_free` and `joined_or_dead_lettered` two, and `k` sets the
-number for both. On a net with `match:`, the mint transitions, the places that
-carry a name to a key and libpetri's extended fragment are derived from
+independent for VER-024's partial-order reduction). `deadlock_free` and
+`joined_or_dead_lettered` cover two turns by default, other ordinary claims
+one, and `k` sets that number. On a net with `match:`, mint transitions,
+places that carry a name to a key and libpetri's extended fragment are derived from
 `match:`, `relay:` and `mint:` (NU-051); a net that breaks the contract
 libpetri's name-aware route rests on declares no names and stays unknown,
 with a note. The `env:` places get
-at most `k` arrivals (exactly `k` for `deadlock_free` and
-`joined_or_dead_lettered`, which also get no `turnAbort`), and a safety claim
-also lets every `turnAbort` arrive (the net's own and each mount's
-`inst/turnAbort`). An `initial_marking` keeps this, except that an
-environment place it seeds is closed. An explicit `environment` drops the
+at most `k` arrivals (exactly `k` for claims about rest). Safety claims also
+let every `turnAbort` and `turnFailed` arrive (the net's own and each mount's
+`inst/turnAbort` and `inst/turnFailed`). `initial_marking` keeps this
+model, except that it closes each environment place it seeds. An explicit `environment` drops the
 turn order and must list every `env:` place. `assume_atomic_firing` on a net
 with nodes or stock subnets needs `assume_atomic_nodes: true` as well. The
 default `deadlock_free` sinks are `eventOut`, `turnPermit` and each mounted
@@ -262,7 +263,37 @@ subnet's unbound `eventOut`, `turnPermit` and `transfer`. Each verdict says
 what it assumed (`NetProof.scope`, `notes`; the CLI's `under:` line). The proofs run from `PetriNet.verify(k=...)`, from the CLI
 (`adk-libpetri verify FILE [--k N] [--recursive]`; `adk-libpetri check FILE`
 validates without Z3), or at load with `on_load: true`, where a claim not
-proven fails the load.
+proven fails the load. Set `prove.on_load: false` temporarily for the named net,
+then run `adk-libpetri verify` on that file (`--recursive` for a mounted inline
+net). For an unmounted inline net, call `verify` on the loaded child.
+
+Python callers cannot set `mint_transitions`, `fragment_mode`, `carrier_places`
+or `budget_places` directly. Their values, including when to omit them, come
+from the validated blueprint. Solver class limits remain overridable.
+
+Count and sink claims are about the final marking at rest: the count is
+across the named places (`waived_by` waives only the lower bound); the
+sink claim needs at least one token on its own listed sinks. Unlike
+`deadlock_free`, the sink claim can fail on a completely drained marking.
+Alignment means at most one distinct name across the places, everywhere
+or only at rest. The loader checks every writer and the name field each
+reader projects; the verifier only decides alignment by name.
+
+`contract` checks an isolated net with native `verify_open_net()` rather
+than adding a turn driver. The default derives one arrival per distinct
+consumed input port (excluding runner abort/failure inputs) and expects a
+total of one token across output ports at rest. It seeds the blueprint,
+checks stranding and requires termination. Explicit `arrive` and `expect`
+replace their respective defaults, not ordinary proof options. Python
+callers can supply a native `OpenNetContract` with its own marking and
+assumptions on nets without `match:`. The binding does not expose the
+supplied contract's environment transitions, so their name fields cannot
+be validated. YAML contracts and `verify_contract(bp)` support base name
+mints but not ν carrier/relay declarations. Mixed `verify` calls require
+`include_contracts=True` to retain both native result types without
+widening ordinary callers.
+The CLI and `on_load` include contracts automatically. Reports retain
+native details even when no confirmed sequence can be replayed.
 
 **Soundness.** The proofs are about the net's structure; no action runs.
 Colours are abstracted to counts, except the names a `match:` joins, which
@@ -286,19 +317,20 @@ loader refuses the option on a net with nodes unless
 - The verifier is untimed: `timing:` and timeout outputs are proof structure,
   not proved latencies. A `delayed` transition is verified as immediate (the
   same untimed claim, which state-space enumeration can then decide).
-- A safety claim covers one turn by default, `deadlock_free` and
-  `joined_or_dead_lettered` two; `--k N` covers N.
-  `place_bound: {place: eventOut, bound: 1}` is a per-turn
-  statement for the turns covered (the first only, by default):
-  `turn:next` takes each answer when the next turn starts, while
-  at run time `eventOut` keeps every turn's answer (hence no arc may test
-  it). The turn model lets the next input arrive once the node runs are
-  done, even if other transitions are still enabled, which over-approximates
-  the runtime.
-- `deadlock_free` and `joined_or_dead_lettered` cover runs where no action
-  fails: they never let `turnAbort` arrive. Safety claims let every
-  `turnAbort` arrive, at any time: the net's own and each mount's
-  `inst/turnAbort`.
+- `deadlock_free` and `joined_or_dead_lettered` cover two turns by default;
+  other ordinary claims cover one. `--k N` covers N for ordinary claims.
+- In the answer-gated model, `place_bound: {place: eventOut, bound: 1}` is
+  a per-turn statement for the turns covered (the first only, by default):
+  `turn:next` moves the earlier answer away while at run time `eventOut`
+  keeps every turn's answer (hence no arc may test it). With `turn.release`,
+  `turn:next` consumes the release instead and `eventOut` can accumulate
+  answers. The answer-gated model lets the next input arrive once the node
+  runs are done, even if other transitions are still enabled, which
+  over-approximates the runtime.
+- Count, sink and quiescent alignment constrain only the rest of the whole
+  modeled run, not earlier turn boundaries or whether it reaches rest.
+  Claims about rest omit implicit abort and failure arrivals; safety
+  claims allow them at any time.
 - Each verdict's scope says how far it reaches ("the first turn only", "the
   first 2 turns only, ..."). Claims over every turn of a session that never
   ends need the verifier to start the next turn only at rest (nothing else
@@ -312,7 +344,7 @@ loader refuses the option on a net with nodes unless
   `initial_marking` that closes an `env:` place with 0 tokens, an explicit
   `environment` that leaves out an `env:` place, and `k` below 1. It does
   not refuse a net whose turn can never start: every safety claim holds
-  there, and only `deadlock_free` catches it (the input stays on `userIn`).
+  there, but `deadlock_free` catches the stranded input on `userIn`.
 - The relay contract the ν proofs assume (NU-051: a `node:` that takes a name
   puts it into each name-carrying place it marks, in the same field) is
   checked at run time for the blueprint's own nodes: a run that breaks it

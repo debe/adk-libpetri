@@ -1,12 +1,13 @@
-"""``prove:``: a blueprint's claims, checked by ``libpetri.verify``.
+"""``prove:``: a blueprint's claims, checked by libpetri.
 
-Each claim is one ``verify()`` call on the blueprint's structure (actions are
+Each ordinary claim is one ``verify()`` call on the blueprint's structure (actions
 never run). The caller's ``verify_options`` (``timeout_ms``, ``total_budget_ms``)
-apply to each call; a ``priority_semantics`` other than the default raises
+apply to each ordinary call; a ``priority_semantics`` other than the default raises
 ``TypeError``. A class limit the caller passes
 (``nu_max_classes``, ``enumeration_max_classes``), other than ``None``, wins over
-the blueprint's; ``None`` keeps the blueprint's. Any other keyword the blueprint
-also sets raises ``TypeError``. A claim's options
+the blueprint's; ``None`` keeps the blueprint's. Name-model inputs are owned by
+the blueprint and cannot be passed by the caller. Any other keyword the
+blueprint also sets raises ``TypeError``. A claim's options
 are the shared ``prove.options`` with the claim's own ``options`` laid over
 them key by key.
 
@@ -20,10 +21,10 @@ them key by key.
   session's turns do, one after another: ``userIn`` starts with one token,
   and each next turn's input arrives only after an answer is on ``eventOut``
   (a verification-only transition ``turn:next`` moves that answer to
-  ``turn:answered`` and puts the next input down). A safety claim covers one
-  turn, ``deadlock_free`` and ``joined_or_dead_lettered`` (the claims about
-  the net at rest) two, so a net whose first turn leaves it unable to
-  answer the next is caught; ``k`` sets the number of turns for both. With
+  ``turn:answered`` and puts the next input down). ``deadlock_free`` and
+  ``joined_or_dead_lettered`` cover two turns; other claims cover one by default.
+  ``k`` sets the number for ordinary claims. Count, sink and quiescent alignment
+  check the final rest of the modeled run, not the earlier turn boundaries.
   ``turn: {release: place}`` the next input waits for the release instead
   (``turn:next`` moves it to ``turn:released``), and node runs of earlier
   turns may still be in flight (ADR 0010). Without a release, a ν relay node
@@ -36,9 +37,9 @@ them key by key.
   ``environment``, which must list every ``env:`` place and then models
   ``userIn`` as one of them (no turn order); ``k`` replaces every
   ``arrivals`` bound. An environment place ``initial_marking`` seeds is
-  closed: its tokens are the seeded ones. Neither of the claims about the
-  net at rest lets ``turnAbort`` arrive: an abort could clear a turn that would otherwise
-  hang, and the claim is about runs where nothing fails.
+  closed: its tokens are the seeded ones. Claims about the net at rest omit
+  implicit ``turnAbort`` and ``turnFailed`` arrivals: an abort could clear a turn
+  that would otherwise hang.
 * **sinks** (deadlock freedom only) -- as written; else where the turn
   protocol leaves its tokens: ``eventOut``, ``turnPermit``, and each mounted
   subnet's unbound ones (a stock ``llm_agent``'s ``inst/turnPermit``, say).
@@ -54,15 +55,22 @@ them key by key.
   node's NodeError, or a transition no blueprint plans; or a mint that takes
   a name and mints into a place that carries one). A single mint that marks
   a name-carrying place it does not mint into is left undeclared, with a note.
+
+Open-net contracts use ``verify_open_net()`` on the raw blueprint, with their own
+initial marking, arrivals and limits. They do not inherit the turn driver, ``k``
+or ordinary proof options.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import math
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal, assert_never
+from typing import Any, Generic, Literal, assert_never, overload
 
 import libpetri as lp
+from typing_extensions import TypeVar
 
 from .. import colours as C
 from .._spec import (
@@ -78,13 +86,21 @@ from .._spec import (
 )
 from ..runner.turn import failure_scope, is_abort_place
 from .blueprint import (
+    _ALIGNMENT_CLAIMS,
+    _AT_REST_CLAIMS,
+    _FINAL_REST_CLAIMS,
+    ActionPlan,
     Blueprint,
     BlueprintError,
     Claim,
     ClaimKind,
+    ContractArrival,
+    ContractClaim,
+    ContractExpectation,
     EnvMode,
     ProofOptions,
     _field_path,
+    _timeout_places,
 )
 
 TURN_NEXT = "turn:next"
@@ -125,13 +141,18 @@ def quiet_place(transition: str) -> str:
     return f"{TURNS_QUIET}:{transition}"
 
 
+_Result = TypeVar(
+    "_Result", bound=lp.VerificationResult | lp.OpenNetResult, default=lp.VerificationResult
+)
+
+
 @dataclass(frozen=True)
-class NetProof:
+class NetProof(Generic[_Result]):
     """One claim's verdict. Read :attr:`proven`: ``unknown`` is not a proof."""
 
     label: str
-    result: lp.VerificationResult
-    kind: ClaimKind
+    result: _Result
+    kind: ClaimKind | Literal["contract"]
     scope: str = ""
     """What the proof assumed arrives from outside, e.g. ``the first turn only;
     turnAbort: at most 1 arrival(s)``: a claim proven over one turn says nothing
@@ -146,6 +167,9 @@ class NetProof:
     @property
     def violated(self) -> bool:
         return self.result.is_violated()
+
+
+_BlueprintProof = NetProof | NetProof[lp.OpenNetResult]
 
 
 def _structural(ctx: Any) -> None:
@@ -164,6 +188,16 @@ def _property(c: Claim) -> lp.SmtProperty:
             return lp.unreachable(list(c.places))
         case "mutual_exclusion":
             return lp.mutual_exclusion(list(c.places))
+        case "quiescent_count":
+            assert c.count_range is not None
+            lo, hi = c.count_range
+            return lp.quiescent_count(c.places, lo, math.inf if hi is None else hi, c.waived_by)
+        case "terminates_at_sink":
+            return lp.terminates_at_sink()
+        case "name_aligned":
+            return lp.name_aligned(c.places)
+        case "quiescent_name_aligned":
+            return lp.quiescent_name_aligned(c.places)
 
 
 def _with_k(mode: EnvMode, k: int | None) -> EnvMode:
@@ -220,6 +254,22 @@ def _describe(
     return "; ".join(parts) or "closed: the initial marking only, nothing arrives"
 
 
+def _final_rest_scope(
+    scope: str, claim: Claim, turns: int | None, mode: EnvMode | None, seeded: int, after: str
+) -> str:
+    if claim.kind not in _FINAL_REST_CLAIMS:
+        return scope
+    scope += "; at rest of the whole modeled run (does not prove rest is reached)"
+    scope += "; no implicit turnAbort or turnFailed arrivals"
+    if max(turns or 0, mode[2] if mode and mode[0] == "arrivals" else 0, seeded) > 1:
+        scope += (
+            "; earlier turn boundaries are not checked independently; leftover tokens can count"
+        )
+    if turns and turns > 1 and after == "answer":
+        scope += "; turn:next moves earlier answers to turn:answered, outside eventOut"
+    return scope
+
+
 @dataclass(frozen=True)
 class Names:
     """How a net with ``match:`` passes its names to libpetri's ν routes."""
@@ -256,45 +306,83 @@ class _Lost:
     why: str
 
 
+@dataclass(frozen=True, slots=True)
+class _Writer:
+    """What an original action output does with a name, before port fusion."""
+
+    mint: _Path | None
+    relay: _Path | None
+    checked: tuple[tuple[str, _Path], ...]
+
+
 @dataclass(frozen=True)
 class _Flow:
     """What a transition does with names, under the root's place names."""
 
     kind: str
-    mints: Mapping[str, _Path]
-    keys: Mapping[str, _Path]
-    relays: Mapping[str, _Path]
-    marks: frozenset[str]
-    """The places its action's branches mark, the error branch left out."""
+    keys: tuple[tuple[str, _Path], ...]
+    writes: Mapping[str, Sequence[_Writer]]
+    """Successful coloured outputs. Keep every source port when outputs fuse."""
     errors: frozenset[str]
     """The places a node's error branch marks (with a ``NodeError``)."""
+
+    @property
+    def minted(self) -> frozenset[str]:
+        return frozenset(
+            p for p, writers in self.writes.items() if any(w.mint is not None for w in writers)
+        )
+
+    def checks(self, output: str, source: str, path: _Path) -> bool:
+        writers = self.writes.get(output, ())
+        required = (source, path)
+        return bool(writers) and all(required in w.checked for w in writers)
+
+
+def _own_flow(plan: ActionPlan) -> _Flow:
+    marks = dict.fromkeys(
+        p.name
+        for i, branch in enumerate(plan.branches)
+        if i != plan.error
+        for p in branch.places
+        if not p.is_unit
+    )
+    mints, relays = dict(plan.mints), dict(plan.relays)
+    checked: dict[str, list[tuple[str, _Path]]] = defaultdict(list)
+    for p, q, path in plan.contract:
+        checked[p].append((q, path))
+    writes = {p: (_Writer(mints.get(p), relays.get(p), tuple(checked.get(p, ()))),) for p in marks}
+    errors = (
+        frozenset(p.name for p in plan.branches[plan.error].places)
+        if plan.error is not None
+        else frozenset()
+    )
+    return _Flow(plan.kind, plan.keys, writes, errors)
+
+
+def _mounted_flow(flow: _Flow, places: Mapping[str, str]) -> _Flow:
+    writes: dict[str, list[_Writer]] = defaultdict(list)
+    for p, writers in flow.writes.items():
+        writes[places[p]].extend(
+            replace(w, checked=tuple((places[q], path) for q, path in w.checked))
+            if w.checked
+            else w
+            for w in writers
+        )
+    return _Flow(
+        flow.kind,
+        tuple((places[p], path) for p, path in flow.keys),
+        writes,
+        frozenset(places[p] for p in flow.errors),
+    )
 
 
 def _flows(bp: Blueprint) -> dict[str, _Flow]:
     """Each blueprint transition's :class:`_Flow`, mounted ones included."""
-    out: dict[str, _Flow] = {}
-    for t, plan in bp.plans.items():
-        error = plan.branches[plan.error] if plan.error is not None else None
-        marks = {p.name for b in plan.branches if b is not error for p in b.places}
-        out[t] = _Flow(
-            plan.kind,
-            dict(plan.mints),
-            dict(plan.keys),
-            dict(plan.relays),
-            frozenset(marks),
-            frozenset(p.name for p in error.places) if error is not None else frozenset(),
-        )
+    out = {t: _own_flow(plan) for t, plan in bp.plans.items()}
     for m in bp.mounts:
-        if m.child is None:
-            continue
-        for t, f in _flows(m.child).items():
-            out[m.transition(t)] = _Flow(
-                f.kind,
-                {m.places[p]: v for p, v in f.mints.items()},
-                {m.places[p]: v for p, v in f.keys.items()},
-                {m.places[p]: v for p, v in f.relays.items()},
-                frozenset(m.places[p] for p in f.marks),
-                frozenset(m.places[p] for p in f.errors),
+        if m.child is not None:
+            out.update(
+                (m.transition(t), _mounted_flow(f, m.places)) for t, f in _flows(m.child).items()
             )
     return out
 
@@ -320,7 +408,7 @@ def _carried(t: str, f: _Flow | None, o: str, got: _Reach) -> _Reach:
         return {_Lost(o, f"{t} marks {o} with a token no blueprint says holds the name"): ""}
     if f.kind == "emit":
         return {_Lost(o, f"{t}'s emit puts a new Event on {o}, which holds no name it took"): ""}
-    out: _Reach = dict(got) if f.kind == "move" or o in f.marks else {}
+    out: _Reach = dict(got) if f.kind == "move" or o in f.writes else {}
     if f.kind == "node" and o in f.errors:
         why = (
             f"{t}'s error branch marks {o} with a NodeError, which holds the node's name, "
@@ -367,7 +455,7 @@ def names(bp: Blueprint) -> Names | None:
     outside = sorted(p for p in bp.env if p in g.coloured)
     notes += [_outside_note(p) for p in outside]
     notes += _missing_mint_notes(g, outside)
-    broken = _key_breaks(g) + mint_breaks
+    broken = _name_breaks(g) + mint_breaks
     relays = _relays(bp, g)
     if broken:
         notes.extend(
@@ -376,8 +464,11 @@ def names(bp: Blueprint) -> Names | None:
         return Names((), (), relays, tuple(notes), declared=False)
     matched = {t.name for t in g.joins}
     contract = [r for r in relays if r not in matched]
-    kept = _kept(bp)
-    checked = [r for r in contract if r in bp.plans or _entries(g, r) <= kept.get(r, set())]
+    checked = [
+        r
+        for r in contract
+        if r in bp.plans or all(g.flows[r].checks(o, p, path) for o, p, path in _entries(g, r))
+    ]
     mounted = [r for r in contract if r not in checked]
     if checked:
         node = "node" if len(checked) == 1 else "nodes"
@@ -406,7 +497,7 @@ def relay_contract(bp: Blueprint) -> dict[str, tuple[tuple[str, str, _Path], ...
     plans, checked against the child's own contract; where that does not cover
     the parent's, the note under the verdict says it is assumed."""
     g = _graph(bp)
-    if g is None or _key_breaks(g) or _mint_check(g)[2]:
+    if g is None or _name_breaks(g) or _mint_check(g)[2]:
         return {}
     matched = {t.name for t in g.joins}
     out: dict[str, tuple[tuple[str, str, _Path], ...]] = {}
@@ -426,18 +517,6 @@ def _entries(g: _Graph, t: str) -> set[tuple[str, str, _Path]]:
         if isinstance(path, tuple)
     }
     return {(o, p, path) for o in g.passed[t] & g.coloured for p, path in held}
-
-
-def _kept(bp: Blueprint) -> dict[str, set[tuple[str, str, _Path]]]:
-    """Per transition, mounted ones under their parent names, the relay contract
-    entries its runs check (each blueprint checks its own plans' contract)."""
-    out = {t: set(plan.contract) for t, plan in bp.plans.items() if plan.contract}
-    for m in bp.mounts:
-        if m.child is None:
-            continue
-        for t, entries in _kept(m.child).items():
-            out[m.transition(t)] = {(m.places[o], m.places[p], path) for o, p, path in entries}
-    return out
 
 
 @dataclass(frozen=True)
@@ -475,7 +554,8 @@ def _nearest_key(g: _Graph, o: str) -> tuple[str, str, _Path | None]:
             if q in g.key_of:
                 j = g.key_of[q]
                 fj = g.flows.get(j)
-                return q, j, fj.keys.get(q) if fj is not None else None
+                keys = fj.keys if fj is not None else ()
+                return q, j, next((path for p, path in keys if p == q), None)
             for s in g.plain:
                 if q in g.ins[s.name]:
                     nxt += sorted(g.passed[s.name] & g.leads - seen)
@@ -493,7 +573,7 @@ def _graph(bp: Blueprint) -> _Graph | None:
     key_of = {p.name: t.name for t in joins if t.match for p, _ in t.match.keys}
     keyed = set(key_of)
     relayed = {p.name for t in joins if t.match for p, _ in t.match.relay_to}
-    minted = {t: frozenset(f.mints) for t, f in flows.items() if f.mints}
+    minted = {t: ps for t, f in flows.items() if (ps := f.minted)}
     plain = [t for t in spec.transitions if t.match is None]
     ins = {
         t.name: {i.place.name for i in t.inputs if not i.place.is_unit} for t in spec.transitions
@@ -534,6 +614,20 @@ def _leads(
         leads |= more
 
 
+def _declared_paths(flows: Mapping[str, _Flow]) -> dict[str, _Reach]:
+    reach: dict[str, _Reach] = {}
+    for t, f in flows.items():
+        for p, path in f.keys:
+            reach.setdefault(p, {}).setdefault(path, f"as {t} keys it")
+        for p, writers in f.writes.items():
+            for w in writers:
+                if w.mint is not None:
+                    reach.setdefault(p, {}).setdefault(w.mint, f"minted by {t}")
+                if w.relay is not None:
+                    reach.setdefault(p, {}).setdefault(w.relay, f"relayed by {t}")
+    return reach
+
+
 def _reach(
     flows: dict[str, _Flow],
     plain: list[TransitionSpec],
@@ -542,15 +636,7 @@ def _reach(
     leads: set[str],
 ) -> dict[str, _Reach]:
     """Where the names reaching each place sit, from the mints, relays and keys on."""
-    reach: dict[str, _Reach] = {}
-    for t, f in flows.items():
-        for how, origin in (
-            (f.mints, f"minted by {t}"),
-            (f.relays, f"relayed by {t}"),
-            (f.keys, f"as {t} keys it"),
-        ):
-            for p, path in how.items():
-                reach.setdefault(p, {}).setdefault(path, origin)
+    reach = _declared_paths(flows)
     changed = True
     while changed:
         changed = False
@@ -582,7 +668,7 @@ def _key_breaks(g: _Graph) -> list[str]:
     broken: list[str] = []
     for t in g.joins:
         f = g.flows.get(t.name)
-        for q, key in f.keys.items() if f is not None else ():
+        for q, key in f.keys if f is not None else ():
             for path, origin in g.reach.get(q, {}).items():
                 if isinstance(path, _Lost):
                     onto = f", and that token reaches {q}" if path.at != q else ""
@@ -593,6 +679,123 @@ def _key_breaks(g: _Graph) -> list[str]:
                         f"{_field(path)} ({origin})"
                     )
     return broken
+
+
+def _name_breaks(g: _Graph) -> list[str]:
+    """Find projection conflicts and declarations that cover only some fused writers."""
+    broken = _key_breaks(g)
+    for t in g.spec.transitions:
+        f = g.flows.get(t.name)
+        if f is None:
+            continue
+        unnamed = f.errors | _timeout_places(t.output)
+        for p in sorted(f.writes.keys() & g.coloured):
+            writers = f.writes[p]
+            first = writers[0]
+            shape = (first.mint, first.relay)
+            if len(writers) > 1 and any((w.mint, w.relay) != shape for w in writers):
+                broken.append(
+                    f"{t.name} writes {p} through fused outputs with different mint: or relay: "
+                    "declarations"
+                )
+            elif shape != (None, None) and p in unnamed:
+                broken.append(
+                    f"{t.name} declares a name on {p}, but its error branch or timeout writes "
+                    "it without one"
+                )
+    return broken
+
+
+def _name_fields(g: _Graph, where: str) -> dict[str, _Path]:
+    """One projection per coloured place, consistent with what each reader keys."""
+    if broken := _name_breaks(g):
+        raise BlueprintError(where, broken[0], "use the same field in match:, mint: and relay:")
+    fields: dict[str, _Path] = {}
+    for p in sorted(g.coloured):
+        reached = g.reach.get(p, {})
+        if len(reached) == 1 and isinstance(key := next(iter(reached)), tuple):
+            fields[p] = key
+            continue
+        candidates = ", ".join(
+            key.why if isinstance(key, _Lost) else f"{_field(key)} ({origin})"
+            for key, origin in reached.items()
+        )
+        raise BlueprintError(
+            where, f"{p!r} needs one unambiguous name field, found {candidates or 'none'}"
+        )
+    return fields
+
+
+def _name_writer_error(
+    g: _Graph,
+    t: TransitionSpec,
+    p: str,
+    fields: Mapping[str, _Path],
+    mints: set[str],
+) -> str | None:
+    f = g.flows.get(t.name)
+    if f is None:
+        return "no blueprint checks its name"
+    if p in f.errors:
+        return "its error branch writes a NodeError, not the correlation name"
+    if p in _timeout_places(t.output):
+        return "its timeout writes a token without the correlation name"
+    key = fields[p]
+    # _name_fields has checked that every successful writer has the same declaration.
+    writer = f.writes[p][0]
+    if t.match is not None:
+        return None if writer.relay == key else f"the join must relay it by {_field(key)}"
+    if writer.mint is not None:
+        if t.name not in mints:
+            return "its mint does not mint every coloured output or takes a name before minting"
+        return None
+    taken = g.ins[t.name] & g.coloured
+    got: _Reach = {fields[q]: q for q in taken}
+    carries = _carried(t.name, f, p, got)
+    if set(carries) != {key}:
+        return f"it does not mint or forward a name at {_field(key)}"
+    if f.kind == "node" and not all(f.checks(p, q, key) for q in taken):
+        return f"its node does not check that it forwards {_field(key)} into {p!r}"
+    return None
+
+
+def _checked_mints(g: _Graph, where: str) -> tuple[str, ...]:
+    """Validate every writer, including on a relay target that leads to no key."""
+    fields = _name_fields(g, where)
+    mints, _, _ = _mint_check(g)
+    declared = set(mints)
+    for t in g.spec.transitions:
+        for p in sorted(_out_names(t) & g.coloured):
+            if problem := _name_writer_error(g, t, p, fields, declared):
+                raise BlueprintError(
+                    where,
+                    f"unchecked name writer {t.name!r} on {p!r}: {problem}",
+                    "use only writers with checked names, or route the output elsewhere",
+                )
+    return tuple(mints)
+
+
+def _validate_alignment(bp: Blueprint) -> None:
+    queries = [
+        (i, c)
+        for i, c in enumerate(bp.proof.claims)
+        if isinstance(c, Claim) and c.kind in _ALIGNMENT_CLAIMS
+    ]
+    if not queries:
+        return
+    g = _graph(bp)
+    for i, claim in queries:
+        where = f"prove.claims[{i}].{claim.kind}"
+        for j, p in enumerate(claim.places):
+            if g is None or p not in g.coloured:
+                raise BlueprintError(
+                    f"{where}[{j}]",
+                    f"{p!r} is not a coloured place of the ν fragment",
+                    "name only match keys, relay targets or carriers that lead to a match key",
+                )
+    assert g is not None
+    i, claim = queries[0]
+    _checked_mints(g, f"prove.claims[{i}].{claim.kind}")
 
 
 # What a broken name chain costs, in words true with or without budget_places: the
@@ -671,8 +874,8 @@ def _mint_verdict(g: _Graph, t: TransitionSpec) -> tuple[_MintKind, str]:
         )
     f = g.flows[t.name]
     rest = _outs(t) & g.coloured - minted - own
-    fixable = sorted(rest & f.marks)
-    fixed = sorted(rest - f.marks)  # the error branch's NodeError, or a timeout's token
+    fixable = sorted(rest & f.writes.keys())
+    fixed = sorted(rest - f.writes.keys())  # the error branch's NodeError, or a timeout's token
     if not (fixable or fixed):
         return ("mint", "")
     parts: list[str] = []
@@ -816,6 +1019,17 @@ def _untested(spec: NetSpec) -> list[Place[Any]]:
     return [p for p in spec.places if p.name not in tested]
 
 
+def _ordered_turn_places(bp: Blueprint) -> tuple[Place[Any], Place[Any]] | None:
+    """Resolve the two places in the net; `env:` can name an unused catalog colour."""
+    if C.USER_IN.name not in bp.env:
+        return None
+    user_in = bp.spec.place_named(C.USER_IN.name)
+    event_out = bp.spec.place_named(C.EVENT_OUT.name)
+    if user_in is None or event_out is None:
+        return None
+    return user_in, event_out
+
+
 def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
     """``bp``'s net as a session runs it turn after turn.
 
@@ -881,49 +1095,66 @@ def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
 
     ``None`` when the net has no ``userIn`` environment place or no ``eventOut``.
     """
-    spec = bp.spec
-    user_in = spec.place_named(C.USER_IN.name)
-    event_out = spec.place_named(C.EVENT_OUT.name)
-    if user_in is None or event_out is None or C.USER_IN.name not in bp.env:
+    ports = _ordered_turn_places(bp)
+    if ports is None:
         return None
-    left: Place[Any] = Place(TURNS_LEFT, VOID)
-    counted = () if session else (one(left),)
+    user_in, event_out = ports
+    spec = bp.spec
+
+    used = set(spec.transition_names)
+
+    def generated(name: str) -> str:
+        if name in used or spec.has_place(name):
+            raise BlueprintError(
+                "prove",
+                f"the ordered-turn model would add {name!r}, which the net already uses",
+                "rename the conflicting place or transition in the blueprint",
+                bp.source,
+            )
+        used.add(name)
+        return name
+
+    next_turn = generated(TURN_NEXT)
+    counted = () if session else (one(Place(generated(TURNS_LEFT), VOID)),)
     if bp.release is not None:
         release = spec.place_named(bp.release)
         assert release is not None
         nxt = TransitionSpec(
-            TURN_NEXT,
+            next_turn,
             (*counted, one(release)),
             OutPlace(user_in)
             if session
-            else And((OutPlace(user_in), OutPlace(Place(TURNS_RELEASED, VOID)))),
+            else And((OutPlace(user_in), OutPlace(Place(generated(TURNS_RELEASED), VOID)))),
             resets=tuple(p for p in _untested(spec) if p.name != user_in.name) if session else (),
         )
         return NetSpec(
             spec.name, (*spec.transitions, nxt), spec.extra_places, spec.ports, spec.membership
         )
-    answered: Place[Any] = Place(TURNS_ANSWERED, event_out.token_type)
+    answered = None if session else Place(generated(TURNS_ANSWERED), event_out.token_type)
     nodes = set(split_nodes(bp))
     ts: list[TransitionSpec] = []
     running: list[Place[Any]] = []
     quiets: list[Place[Any]] = []
-    busy: Place[Any] = Place(TURNS_BUSY, VOID)
+    busy: Place[Any] | None = None
     drained = _drained(spec) if session else set()
     for t in spec.transitions:
         if t.name not in nodes and t.output is not None and _out_names(t) & drained:
             # The session's own in-flight split (VER-004's start and completion),
             # so that turn:next can wait for it: see the docstring.
-            flight: Place[Any] = Place(f"inflight:{t.name}", VOID)
-            ts.append(replace(t, output=And((OutPlace(flight), OutPlace(busy)))))
-            ts.append(TransitionSpec(f"complete:{t.name}", (one(flight), one(busy)), t.output))
-            if busy not in running:
+            flight = Place(generated(f"inflight:{t.name}"), VOID)
+            if busy is None:
+                busy = Place(generated(TURNS_BUSY), VOID)
                 running.append(busy)
+            ts.append(replace(t, output=And((OutPlace(flight), OutPlace(busy)))))
+            ts.append(
+                TransitionSpec(generated(f"complete:{t.name}"), (one(flight), one(busy)), t.output)
+            )
             continue
         if t.name not in nodes:
             ts.append(t)
             continue
-        run: Place[Any] = Place(f"inflight:{t.name}:run", VOID)
-        quiet: Place[Any] = Place(quiet_place(t.name), VOID)
+        run = Place(generated(f"inflight:{t.name}:run"), VOID)
+        quiet = Place(generated(quiet_place(t.name)), VOID)
         running.append(run)
         quiets.append(quiet)
         ts.append(
@@ -933,12 +1164,12 @@ def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
                 output=And((OutPlace(run), OutPlace(quiet))),
             )
         )
-        ts.append(TransitionSpec(f"complete:{t.name}:run", (one(run),), t.output))
+        ts.append(TransitionSpec(generated(f"complete:{t.name}:run"), (one(run),), t.output))
     ts.append(
         TransitionSpec(
-            TURN_NEXT,
+            next_turn,
             (*counted, one(event_out)),
-            OutPlace(user_in) if session else And((OutPlace(user_in), OutPlace(answered))),
+            OutPlace(user_in) if answered is None else And((OutPlace(user_in), OutPlace(answered))),
             reads=tuple(quiets),
             inhibitors=tuple(running),
             resets=tuple(p for p in _untested(spec) if p.name not in (user_in.name, event_out.name))
@@ -984,8 +1215,8 @@ def _nu_kwargs(
         # encoding's reason would replace the graph's.
         notes.append(
             "budget_places is not passed for this claim: under an always or bounded "
-            "environment libpetri's name-coloured encoding does not apply to deadlock_free "
-            "or joined_or_dead_lettered (VER-006), so a budget cannot decide it: the "
+            "environment libpetri's name-coloured encoding does not apply to quiescence "
+            "claims (VER-006), so a budget cannot decide it: the "
             "name-aware graph decides it alone, or keeps its own reason"
         )
     elif o.budget_places:
@@ -1047,7 +1278,7 @@ def _copying(bp: Blueprint, copying: list[str]) -> list[str]:
         "budget_places is not passed: libpetri reads a transition that takes a budget "
         "token, and puts down names without taking one, as minting them (NU-040)"
     )
-    declared = {t for t, f in _flows(bp).items() if f.mints}
+    declared = {t for t, f in _flows(bp).items() if f.minted}
     refused = sorted({t for t in copying if t in declared})
     plain = sorted({t for t in copying if t not in declared})
     notes = []
@@ -1075,13 +1306,12 @@ def _session(bp: Blueprint, claim: Claim, o: ProofOptions, k: int | None) -> boo
     (VER-004), and without the clearing its names are unbounded."""
     return (
         SESSION_PROOFS
-        and claim.kind != "joined_or_dead_lettered"
+        and (claim.kind == "deadlock_free" or claim.kind not in _AT_REST_CLAIMS)
         and names(bp) is None
         and o.environment is None
         and k is None
         and C.USER_IN.name not in (o.initial_marking or {})
-        and C.USER_IN.name in bp.env
-        and turn_spec(bp) is not None
+        and _ordered_turn_places(bp) is not None
     )
 
 
@@ -1158,14 +1388,47 @@ def _common(kwargs: dict[str, Any], o: ProofOptions, bp: Blueprint) -> list[str]
     ]
 
 
-def _run(bp: Blueprint, claim: Claim, k: int | None, *, session: bool = True) -> _Run:
+def _sink_options(
+    kwargs: dict[str, Any], bp: Blueprint, claim: Claim, o: ProofOptions, ordered: bool
+) -> None:
+    if claim.kind == "terminates_at_sink":
+        kwargs["sink_places"] = list(claim.places)
+        return
+    if claim.kind != "deadlock_free":
+        return
+    sinks = list(o.sinks if o.sinks is not None else bp.rest)
+    if bp.release is not None and bp.release not in sinks:
+        sinks.append(bp.release)  # Nothing in the net consumes the release place.
+    if ordered:
+        # turn:next keeps the old answers (or releases) on their own place.
+        # turn:remaining is not a sink: a net that never answers cannot advance.
+        if bp.release is None:
+            sinks += [TURNS_ANSWERED, *(quiet_place(t) for t in split_nodes(bp))]
+        else:
+            sinks.append(TURNS_RELEASED)
+    kwargs["sink_places"] = sinks
+    if o.sinks_when is not None:
+        kwargs["sink_places_when"] = {m: list(ps) for m, ps in o.sinks_when.items()}
+
+
+def _alignment_scope(claim: Claim) -> str:
+    if claim.kind not in _ALIGNMENT_CLAIMS:
+        return ""
+    when = "at every reachable marking" if claim.kind == "name_aligned" else "at rest"
+    return f"; {when}: at most one distinct name across the places (places may be empty)"
+
+
+def _run(
+    bp: Blueprint, claim: Claim | ContractClaim, k: int | None, *, session: bool = True
+) -> _Run:
     """How ``claim`` is checked. ``session=False`` gives the bounded turns even where
     the claim would run on the session (:func:`_session`)."""
+    if isinstance(claim, ContractClaim):
+        raise TypeError("contract claims use the open-net model; use verify_blueprint with opt-in")
     o: ProofOptions = claim.options.over(bp.proof.options)
     if session and _session(bp, claim, o, k):
         return _session_run(bp, claim, o)
-    deadlock = claim.kind == "deadlock_free"
-    quiescent = deadlock or claim.kind == "joined_or_dead_lettered"
+    quiescent = claim.kind in _AT_REST_CLAIMS
     marking = bp.initial_counts()
     if o.initial_marking is not None:
         marking.update(o.initial_marking)
@@ -1179,9 +1442,10 @@ def _run(bp: Blueprint, claim: Claim, k: int | None, *, session: bool = True) ->
         mode = o.mode
     else:
         places = [p for p in bp.env if p not in seeded]
-        n = k if k is not None else (2 if quiescent else 1)
+        default_turns = 2 if quiescent and claim.kind not in _FINAL_REST_CLAIMS else 1
+        n = k if k is not None else default_turns
         mode = ("arrivals", n, n) if quiescent else ("arrivals", 0, n)
-        if C.USER_IN.name in places and turn_spec(bp) is not None:
+        if C.USER_IN.name in places and _ordered_turn_places(bp) is not None:
             # One turn needs no turn:next: the net with one userIn token.
             places.remove(C.USER_IN.name)
             turns = n
@@ -1209,39 +1473,29 @@ def _run(bp: Blueprint, claim: Claim, k: int | None, *, session: bool = True) ->
         mode = _with_k(mode, k)
         kwargs["environment_places"] = places
         kwargs["environment_mode"] = _lp_mode(mode)
-    if deadlock:
-        sinks = list(o.sinks if o.sinks is not None else bp.rest)
-        if bp.release is not None and bp.release not in sinks:
-            # Nothing consumes the release place: its tokens always rest there.
-            sinks.append(bp.release)
-        if turns is not None and turns > 1:
-            # An answer the next turn's input followed. turn:remaining is no sink:
-            # a turn that never answers keeps the next one from coming.
-            if bp.release is None:
-                sinks += [TURNS_ANSWERED, *(quiet_place(t) for t in split_nodes(bp))]
-            else:
-                # The answers stay on eventOut: turn:next takes the release.
-                sinks += [TURNS_RELEASED]
-        kwargs["sink_places"] = sinks
-        if o.sinks_when is not None:
-            kwargs["sink_places_when"] = {m: list(ps) for m, ps in o.sinks_when.items()}
+    ordered = turns is not None and turns > 1
+    _sink_options(kwargs, bp, claim, o, ordered)
     injecting = quiescent and mode is not None and mode[0] != "arrivals"
-    nu_kwargs, nu_notes = _nu_kwargs(bp, o, turns is not None and turns > 1, injecting)
+    nu_kwargs, nu_notes = _nu_kwargs(bp, o, ordered, injecting)
     kwargs.update(nu_kwargs)
     notes.extend(nu_notes)
     notes.extend(_common(kwargs, o, bp))
     seeded_inputs = kwargs["initial_marking"].get(C.USER_IN.name, 0) if turns is None else 0
     after = "answer" if bp.release is None else "release"
     scope = _describe(places, mode, turns, seeded_inputs, after)
+    scope = _final_rest_scope(scope, claim, turns, mode, seeded_inputs, after)
+    scope += _alignment_scope(claim)
     return _Run(kwargs, scope, tuple(notes), turns)
 
 
-def claim_options(bp: Blueprint, claim: Claim, k: int | None = None) -> dict[str, Any]:
+def claim_options(
+    bp: Blueprint, claim: Claim | ContractClaim, k: int | None = None
+) -> dict[str, Any]:
     """The keywords ``claim``'s ``libpetri.verify`` call gets, on :func:`claim_spec`."""
     return _run(bp, claim, k).kwargs
 
 
-def claim_spec(bp: Blueprint, claim: Claim, k: int | None = None) -> NetSpec:
+def claim_spec(bp: Blueprint, claim: Claim | ContractClaim, k: int | None = None) -> NetSpec:
     """The net ``claim`` is checked on: :func:`turn_spec` when its turns are
     ordered, with every ``delayed`` timing read as immediate (:func:`untimed`)."""
     return untimed(_spec_for(bp, _run(bp, claim, k).model))
@@ -1277,11 +1531,257 @@ def _built(spec: NetSpec) -> lp.BuiltNet:
     return spec.build({t: _structural for t in spec.transition_names})
 
 
-def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any) -> list[NetProof]:
-    """One ``verify()`` per ``prove:`` claim, in order; ``verify_options`` apply to
-    each call (see the module docstring)."""
+@dataclass(frozen=True, slots=True)
+class _ContractBoundary:
+    initial: dict[str, int]
+    arrive: tuple[ContractArrival, ...]
+    expect: tuple[ContractExpectation, ...]
+    rest: tuple[str, ...]
+    omitted: tuple[str, ...]
+
+
+def _contract_arrivals(
+    bp: Blueprint, ins: tuple[str, ...], initial: Mapping[str, int], where: str
+) -> tuple[ContractArrival, ...]:
+    consumed = {i.place.name for t in bp.spec.transitions for i in t.inputs}
+    inferred = tuple(p for p in ins if p in consumed and not _turn_end(p))
+    covered = set(inferred) | initial.keys()
+    missing = [p for p in dict.fromkeys((*ins, *bp.env)) if p not in covered and not _turn_end(p)]
+    if missing:
+        raise BlueprintError(
+            f"{where}.arrive",
+            f"no inferred arrival or seed for external input(s) {missing}",
+            "write arrive: groups for the input assumptions, or seed those places",
+        )
+    if not inferred:
+        raise BlueprintError(
+            f"{where}.arrive",
+            "no consumed in-port from which to infer an arrival",
+            "declare an in-port or write arrive: [] for no arrivals",
+        )
+    return tuple(((p,), 1, 1) for p in inferred)
+
+
+def _contract_expectations(
+    outs: tuple[str, ...], initial: Mapping[str, int], where: str
+) -> tuple[ContractExpectation, ...]:
+    if not outs:
+        raise BlueprintError(
+            f"{where}.expect",
+            "no out-port from which to infer an expectation",
+            "declare an out-port or write an explicit expect: mapping",
+        )
+    if seeded := [p for p in outs if p in initial]:
+        raise BlueprintError(
+            f"{where}.expect",
+            f"cannot infer an output count on seeded out-port place(s) {seeded}",
+            "write an explicit expect: count or remove the seed",
+        )
+    return (("exactly one output", outs, 1, 1),)
+
+
+def _contract_boundary(bp: Blueprint, c: ContractClaim, where: str) -> _ContractBoundary:
+    """Resolve assumptions without a verifier; the loader checks the same boundary."""
+    ins = tuple(dict.fromkeys(p.place.name for p in bp.spec.ports if p.direction != "out"))
+    outs = tuple(dict.fromkeys(p.place.name for p in bp.spec.ports if p.direction != "in"))
+    if (c.arrive is None or c.expect is None) and (shared := set(ins).intersection(outs)):
+        raise BlueprintError(
+            where,
+            f"place(s) {sorted(shared)} have both in and out port roles",
+            "write both arrive: and expect: explicitly for inout or overlapping ports",
+        )
+    initial = bp.initial_counts()
+    arrive = c.arrive if c.arrive is not None else _contract_arrivals(bp, ins, initial, where)
+    expect = c.expect if c.expect is not None else _contract_expectations(outs, initial, where)
+    arriving = {p for ps, _, _ in arrive for p in ps}
+    ports = arriving.union(ins, outs)
+    rest = tuple(p for p in bp.rest if p not in ports)
+    omitted = tuple(p for p in dict.fromkeys((*ins, *bp.env)) if p not in arriving)
+    return _ContractBoundary(initial, arrive, expect, rest, omitted)
+
+
+def _native_contract(boundary: _ContractBoundary) -> lp.OpenNetContract:
+    builder = lp.OpenNetContract.builder().initial_marking(boundary.initial)
+    for ps, lo, hi in boundary.arrive:
+        builder.arrive_between(lo, hi, *ps)
+    for label, ps, lo, hi in boundary.expect:
+        builder.expect_between(label, lo, math.inf if hi is None else hi, *ps)
+    if boundary.rest:
+        builder.rest(*boundary.rest)
+    return builder.require_termination(True).build()
+
+
+def _contract_mints(bp: Blueprint, where: str) -> tuple[str, ...]:
+    g = _graph(bp)
+    if g is None:
+        return ()
+    hint = "use ordinary name-aware prove: claims for this blueprint"
+    if g.carriers:
+        raise BlueprintError(
+            where,
+            f"open-net verification cannot declare ν carrier places {sorted(g.carriers)}",
+            hint,
+        )
+    for t in g.spec.transitions:
+        extended = t.match.relay_to if t.match is not None else g.ins[t.name] & g.coloured
+        if extended:
+            raise BlueprintError(
+                where, f"open-net verification cannot model ν relay or drain {t.name!r}", hint
+            )
+    return tuple(t for t in _checked_mints(g, where) if g.minted[t] & g.coloured)
+
+
+def _verify_contract(
+    bp: Blueprint,
+    net: lp.BuiltNet,
+    c: ContractClaim,
+    where: str,
+    options: dict[str, Any],
+    *,
+    contract: lp.OpenNetContract | None = None,
+    k: int | None = None,
+) -> NetProof[lp.OpenNetResult]:
+    if not lp.HAS_Z3:
+        raise BlueprintError(
+            where,
+            "open-net verification requires the libpetri Z3 feature",
+            "install a libpetri wheel built with Z3 support",
+            bp.source,
+        )
+    if contract is not None and any(t.match is not None for t in bp.spec.transitions):
+        raise BlueprintError(
+            where,
+            "a native contract on a match: blueprint may add unchecked environment joins",
+            "use a YAML contract claim or verify_contract(bp) so name projections can be checked",
+            bp.source,
+        )
+    mints = _contract_mints(bp, where) if contract is None else ()
+    scope = "open-net contract on the raw net (no ordered turn driver)"
+    if contract is None:
+        boundary = _contract_boundary(bp, c, where)
+        contract = _native_contract(boundary)
+        if boundary.omitted:
+            scope += "; no arrivals on " + ", ".join(boundary.omitted)
+        scope += "; no implicit turnAbort or turnFailed arrivals"
+    try:
+        result = lp.verify_open_net(net, contract, mint_transitions=mints, **options)
+    except lp.StructureError as err:
+        hint = (
+            "rename the conflicting place or transition in the blueprint"
+            if str(err).startswith("VER-022: closing the net would add ")
+            else None
+        )
+        raise BlueprintError(where, str(err), hint, bp.source) from err
+    scope += "; " + "; ".join(part.strip() for part in contract.describe())
+    notes = ("k has no effect: a contract states its own arrivals",) if k is not None else ()
+    return NetProof(c.label, result, c.kind, scope, notes)
+
+
+def verify_contract(
+    bp: Blueprint, contract: lp.OpenNetContract | None = None, **options: Any
+) -> NetProof[lp.OpenNetResult]:
+    """Verify an isolated blueprint against a native open-net contract.
+
+    ``None`` derives the default from seeds and ports, regardless of the YAML claims.
+    An explicit contract supplies all its own assumptions, including the initial marking.
+    It is not accepted on a blueprint with ``match:``: the binding does not expose its
+    environment transitions, so their name projections cannot be checked.
+
+    ``options`` are native :func:`libpetri.verify_open_net` options; mint declarations come
+    from the blueprint's checked name writers, not from the caller.
+    """
+    if "mint_transitions" in options:
+        raise TypeError("verify_contract derives mint_transitions from the blueprint")
+    return _verify_contract(
+        bp,
+        _built(untimed(bp.spec)),
+        ContractClaim("contract"),
+        "contract",
+        options,
+        contract=contract,
+    )
+
+
+# The native verifier trusts these declarations; only the blueprint can check them.
+_NAME_MODEL_OPTIONS = frozenset(
+    {"mint_transitions", "fragment_mode", "carrier_places", "budget_places"}
+)
+
+
+def _plain_keywords(options: dict[str, Any]) -> dict[str, Any]:
+    """Validate and forward the same names, independent of a str subclass's hash."""
+    if all(type(key) is str for key in options):
+        return options
+    plain: dict[str, Any] = {}
+    for key, value in options.items():
+        name = str.__str__(key)
+        if name in plain:
+            raise TypeError(f"verifier option {name!r} passed more than once")
+        plain[name] = value
+    return plain
+
+
+@overload
+def verify_blueprint(
+    bp: Blueprint,
+    k: int | None = None,
+    *,
+    include_contracts: Literal[False] = False,
+    **verify_options: Any,
+) -> list[NetProof]: ...
+
+
+@overload
+def verify_blueprint(
+    bp: Blueprint,
+    k: int | None = None,
+    *,
+    include_contracts: Literal[True],
+    **verify_options: Any,
+) -> list[_BlueprintProof]: ...
+
+
+@overload
+def verify_blueprint(
+    bp: Blueprint,
+    k: int | None = None,
+    *,
+    include_contracts: bool,
+    **verify_options: Any,
+) -> list[NetProof] | list[_BlueprintProof]: ...
+
+
+def verify_blueprint(
+    bp: Blueprint,
+    k: int | None = None,
+    *,
+    include_contracts: bool = False,
+    **verify_options: Any,
+) -> list[NetProof] | list[_BlueprintProof]:
+    """Check each ``prove:`` claim in declaration order.
+
+    ``verify_options`` go only to ordinary calls and are rejected if every claim is a contract.
+    Contracts use their own assumptions and options and require ``include_contracts=True``;
+    they are never silently skipped.
+    Name-model inputs come only from the validated blueprint.
+    """
+    claims = bp.proof.claims
+    if not include_contracts and any(isinstance(c, ContractClaim) for c in claims):
+        raise ValueError("blueprint has contract claims; pass include_contracts=True")
     if k is not None and k < 1:
         raise ValueError(f"k must be at least 1, got {k}: with no input arriving every claim holds")
+    if verify_options and claims and all(isinstance(c, ContractClaim) for c in claims):
+        raise TypeError(
+            "verifier options apply only to ordinary claims; use YAML contract settings "
+            "or verify_contract()"
+        )
+    verify_options = _plain_keywords(verify_options)
+    if owned := _NAME_MODEL_OPTIONS & verify_options.keys():
+        raise TypeError(
+            f"{', '.join(sorted(owned))} cannot be passed as verifier options: "
+            "declare names with match:, mint: and relay:, and budgets with "
+            "prove.options.budget_places"
+        )
     nets: dict[str, lp.BuiltNet] = {}
 
     def net(model: str) -> lp.BuiltNet:
@@ -1290,8 +1790,18 @@ def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any)
             nets[model] = _built(untimed(_spec_for(bp, model)))
         return nets[model]
 
-    proofs: list[NetProof] = []
-    for c in bp.proof.claims:
+    proofs: list[_BlueprintProof] = []
+    for i, c in enumerate(claims):
+        if isinstance(c, ContractClaim):
+            options = {
+                key: v
+                for key, v in (("max_classes", c.max_classes), ("smt", c.smt))
+                if v is not None
+            }
+            proofs.append(
+                _verify_contract(bp, net("net"), c, f"prove.claims[{i}].contract", options, k=k)
+            )
+            continue
         run = _run(bp, c, k)
         result, notes = _verify(net(run.model), c, run, verify_options)
         if run.session and not (result.is_proven() or result.is_violated()):
@@ -1336,6 +1846,8 @@ def _verify(
             "priority_semantics is not supported: verify() reads delays as immediate "
             "(untimed), and conflict priority over that net could prune runs the net has"
         )
+    if c.kind == "terminates_at_sink" and {"sink_places", "sink_places_when"} & caller.keys():
+        raise TypeError("terminates_at_sink uses only the sink places named in the claim")
     yielded = _LIMITS & caller.keys()
     own = {key: v for key, v in run.kwargs.items() if key not in yielded}
     return lp.verify(net, _property(c), **own, **caller), run.notes

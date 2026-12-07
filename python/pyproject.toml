@@ -25,6 +25,7 @@ dependencies = [
     "libpetri>=8.3.1,<9",
     "google-adk~=2.15.1",
     "opentelemetry-api>=1.30",
+    "typing_extensions>=4.12",
 ]
 
 [project.optional-dependencies]

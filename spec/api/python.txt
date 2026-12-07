@@ -156,7 +156,7 @@ class Blueprint(name: str, spec: NetSpec, seeds: Mapping[str, tuple[Any, ...]], 
     def initial_marking(self) -> dict[str, list[Any]]
 class BlueprintError(Exception)
     def with_source(self, source: str | None) -> BlueprintError
-class NetProof(label: str, result: lp.VerificationResult, kind: ClaimKind, scope: str = '', notes: tuple[str, ...] = ()) -> None
+class NetProof(label: str, result: _Result, kind: ClaimKind | Literal['contract'], scope: str = '', notes: tuple[str, ...] = ()) -> None
     property proven: bool
     property violated: bool
 class NetRunError(RuntimeError)
@@ -185,12 +185,13 @@ class PetriNet
     def session_scope(self) -> str
     def set_event_store(self, store: NodeEventStore | None) -> None
     property spec: NetSpec
-    def verify(self, k: int | None = None, **verify_options: Any) -> list[NetProof]
+    def verify(self, k: int | None = None, *, include_contracts: bool = False, **verify_options: Any) -> list[NetProof] | list[_BlueprintProof]
 RELEASED: <dict>
 class RelayContractError(Exception)
 def is_released(event: Any) -> bool
 def parse_blueprint(name: str, data: Mapping[str, Any], *, nodes: Mapping[str, Any] | None = None, package: str | None = None, source: str | None = None) -> Blueprint
-def verify_blueprint(bp: Blueprint, k: int | None = None, **verify_options: Any) -> list[NetProof]
+def verify_blueprint(bp: Blueprint, k: int | None = None, *, include_contracts: bool = False, **verify_options: Any) -> list[NetProof] | list[_BlueprintProof]
+def verify_contract(bp: Blueprint, contract: lp.OpenNetContract | None = None, **options: Any) -> NetProof[lp.OpenNetResult]
 
 [adk_libpetri.runner]
 class Builder(net: lp.BuiltNet, spec: NetSpec | None, actions: dict[str, Any] | None) -> None

@@ -65,7 +65,7 @@ import contextlib
 import os
 import sys
 from collections.abc import AsyncGenerator, Mapping
-from typing import Any, ClassVar, cast
+from typing import Any, ClassVar, Literal, cast, overload
 
 from google.adk.events.event import Event
 from google.adk.workflow import BaseNode
@@ -94,7 +94,7 @@ from .blueprint import (
     parse_blueprint,
 )
 from .graph import blueprint_graph
-from .proofs import NetProof, verify_blueprint
+from .proofs import NetProof, _BlueprintProof, verify_blueprint
 
 _LOADER = "google.adk.agents.config_agent_utils"
 
@@ -506,13 +506,16 @@ class PetriNet(NetNodeBase):
         )
         self.graph = blueprint_graph(self._blueprint)
         if self._blueprint.proof.on_load:
-            failed = [p for p in self.verify() if not p.proven]
+            failed = [p for p in self.verify(include_contracts=True) if not p.proven]
             if failed:
                 raise BlueprintError(
                     "prove",
                     "claims not proven: "
                     + "; ".join(f"{p.label}: {p.result.verdict}" for p in failed),
-                    "fix the net, or read each claim's counterexample with PetriNet.verify()",
+                    f"set prove.on_load: false temporarily for {self.name!r}, then run "
+                    "adk-libpetri verify on this file (--recursive for a mounted inline net). "
+                    "For an unmounted inline net, call verify(include_contracts=True) "
+                    "on that node instead",
                     source,
                 )
 
@@ -544,21 +547,58 @@ class PetriNet(NetNodeBase):
     def spec(self) -> NetSpec:
         return self._blueprint.spec
 
-    def verify(self, k: int | None = None, **verify_options: Any) -> list[NetProof]:
-        """Check the ``prove:`` claims, one ``libpetri.verify`` each.
-        ``verify_options`` go to every call, so ``total_budget_ms`` caps each
-        call, not the claim. A class limit (``nu_max_classes``,
-        ``enumeration_max_classes``) other than ``None`` wins over the
-        blueprint's own, and ``None`` keeps the blueprint's; any other option
-        the blueprint also sets raises ``TypeError``, and so does a
-        ``priority_semantics`` other than the default.
+    @overload
+    def verify(
+        self,
+        k: int | None = None,
+        *,
+        include_contracts: Literal[False] = False,
+        **verify_options: Any,
+    ) -> list[NetProof]: ...
+
+    @overload
+    def verify(
+        self,
+        k: int | None = None,
+        *,
+        include_contracts: Literal[True],
+        **verify_options: Any,
+    ) -> list[_BlueprintProof]: ...
+
+    @overload
+    def verify(
+        self,
+        k: int | None = None,
+        *,
+        include_contracts: bool,
+        **verify_options: Any,
+    ) -> list[NetProof] | list[_BlueprintProof]: ...
+
+    def verify(
+        self,
+        k: int | None = None,
+        *,
+        include_contracts: bool = False,
+        **verify_options: Any,
+    ) -> list[NetProof] | list[_BlueprintProof]:
+        """Check ``prove:`` in order. With ``include_contracts=True``, contract claims
+        yield the native open-net result; without it, a blueprint with contracts is refused.
+
+        ``verify_options`` go to ordinary claims only and are rejected if every claim
+        is a contract. A class limit (``nu_max_classes``, ``enumeration_max_classes``)
+        other than ``None`` wins over the blueprint's own, and ``None`` keeps it.
+        ``mint_transitions``, ``fragment_mode``, ``carrier_places`` and ``budget_places``
+        are derived from the blueprint and cannot be passed here. Any other option the
+        blueprint also sets raises ``TypeError``, as does a non-default ``priority_semantics``.
 
         ``k`` (at least 1, else ``ValueError``) replaces the number of turns
         and every ``arrivals`` bound; ``None`` keeps the claims' own (one turn
         for a safety claim, two for ``deadlock_free`` and
-        ``joined_or_dead_lettered``).
+        ``joined_or_dead_lettered``). It does not change a contract's arrivals.
         """
-        return verify_blueprint(self._blueprint, k, **verify_options)
+        return verify_blueprint(
+            self._blueprint, k, include_contracts=include_contracts, **verify_options
+        )
 
     # -- serving -------------------------------------------------------------
 

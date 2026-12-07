@@ -71,19 +71,25 @@ config; ADK's loader builds it and the node serves it under the stock
   started, and its runners when the node is collected.
 - **NET-010** An unknown port, an unbound in-port, a type conflict across a
   binding and a ref cycle are load errors; a cycle error names its chain.
-- **NET-011** `prove:` runs one `verify()` per claim (`deadlock_free`,
-  `place_bound`, `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered`)
-  on the composed net, with shared options and per-claim options laid over
-  them. The caller's verify options apply to each call, and win over the
-  blueprint's own `nu_max_classes` and `enumeration_max_classes` (a caller's
+- **NET-011** `prove:` runs one `verify()` per ordinary claim (`deadlock_free`,
+  `place_bound`, `unreachable`, `mutual_exclusion`, `joined_or_dead_lettered`,
+  `quiescent_count`, `terminates_at_sink`, `name_aligned`,
+  `quiescent_name_aligned`) on the composed net, with shared options and
+  per-claim options laid over them. The caller's verify options apply to
+  ordinary claims and win over the blueprint's own `nu_max_classes` and
+  `enumeration_max_classes` (a caller's
   `None` keeps the blueprint's), which go to libpetri as they are. `verify(k=N)`
   replaces the `arrivals` bounds and the number of turns; `k` below 1 is a
   `ValueError`, and a `priority_semantics` verify option other than the
-  default a `TypeError`.
+  default a `TypeError`. The caller cannot supply `mint_transitions`,
+  `fragment_mode`, `carrier_places` or `budget_places`: only the validated
+  blueprint determines those inputs to libpetri.
   With no `environment` the inputs come turn by turn (the next after an answer
-  and the turn's node runs): the first turn for a safety claim, the first two
-  for `deadlock_free` and `joined_or_dead_lettered`, and each verdict's scope
-  says so ("the first turn only"). Every `env:` place, and for a safety claim
+  and the turn's node runs, or after `turn.release` when set): the first two
+  turns for `deadlock_free` and `joined_or_dead_lettered`, the first for
+  other ordinary claims. The ordered-turn proof refuses to reuse an authored
+  name for its generated bookkeeping. Each verdict states its scope. Every
+  `env:` place, and for a safety claim
   every `turnAbort` and `turnFailed` (the net's own and each mount's
   `inst/turnAbort` and `inst/turnFailed`), arrives; the claims about the net
   at rest leave them out.
@@ -104,19 +110,44 @@ config; ADK's loader builds it and the node serves it under the stock
   only on a net with `match:` whose names are declared, and only when every
   transition with an input arc on a budget place that puts down a name
   without taking one is a declared mint. Under an `always` or `bounded`
-  environment it is not passed for `deadlock_free` or
-  `joined_or_dead_lettered`, with a note. A budget place no transition takes
-  is still passed, with a note. A budgeted proven or violated is kept as
+  environment it is not passed for claims about rest, with a note.
+  A budget place no transition takes is still passed, with a note.
+  A budgeted proven or violated is kept as
   libpetri returns it (libpetri's NU-050 settles a name-blind one), and so is
   a budgeted unknown (since libpetri 8.3 it tries the name-aware graph once
-  itself). `on_load: true` fails the load on a claim not proven. A violated
-  claim is reported as violated, not as an error.
+  itself). `on_load: true` fails the load on a claim not proven and tells the
+  author to disable the gate temporarily to inspect the verdict. Without the
+  gate a violated claim is reported as violated, not as a load error.
+  `quiescent_count` constrains the total on its listed places at rest;
+  `max: inf` is unbounded and a token on a `waived_by` place waives only the
+  minimum. `terminates_at_sink` uses only its own sinks and requires one
+  of them to be marked at rest. Name alignment requires at most one
+  distinct name across places: at every marking for `name_aligned`, at
+  rest for `quiescent_name_aligned`. The loader checks fields and name
+  writers, and alignment is decided only on the name-aware route. Count,
+  sink and quiescent alignment constrain the final rest of the modeled
+  run, not intermediate boundaries or whether the run ever rests.
+  `contract` runs one `verify_open_net()` on the raw net, without turn
+  ordering or implicit arrivals. The default uses the blueprint's seeds,
+  one arrival per consumed in-port place (excluding abort and failure
+  inputs), and one token in total across the out-port places at rest.
+  Explicit `arrive` and `expect` replace their own sides. Contracts also
+  check stranding and termination; ordinary options and `k` do not change
+  them. Contract-only proofs reject ordinary verifier keywords. The
+  standalone `verify_contract` also accepts a native contract with its own
+  assumptions on nets without `match:`. On `match:` nets, name projections
+  must be checked and supplied native contracts do not expose their
+  environment's joins. `verify_blueprint` and `PetriNet.verify` need
+  `include_contracts=True` when any claim is a contract; `on_load` opts in.
 - **NET-012** The CLI: `adk-libpetri check FILE` validates and builds a
-  blueprint without Z3; `adk-libpetri verify FILE [--k N] [--recursive]`
-  prints each claim's verdict, exits nonzero on a violated claim, and with
-  `--recursive` also checks each mounted child's own `prove:`. Both take a
-  `PetriWorkflow` YAML too (`check` compiles it, `verify` runs
-  `verify_workflow`). Every `--json` payload carries `"format": 1`;
+  blueprint without a solver unless `on_load` requests one;
+  `adk-libpetri verify FILE [--k N] [--recursive]`
+  prints each claim's verdict in declaration order, exits nonzero on a
+  violated or unknown claim, and with `--recursive` also checks each
+  mounted child's own `prove:`. Both take a `PetriWorkflow` YAML too
+  (`check` compiles it, `verify` runs `verify_workflow`). JSON retains native
+  contract evidence; only a confirmed ordered witness is a replay.
+  Every `--json` payload carries `"format": 1`;
   `--version` prints the adk-libpetri, google-adk and libpetri versions.
 - **NET-013** `adk_libpetri/net/schema.json` is a JSON Schema for the format,
   and every sample blueprint validates against it. `AUTHORING.md` is
