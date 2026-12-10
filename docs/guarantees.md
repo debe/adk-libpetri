@@ -171,7 +171,7 @@ and in Python a workflow back edge the caller budgets
 name and `transferToAgent` records it unvalidated; the failure surfaces later,
 untyped or as a silent no-op
 ([`TransferUnknownTargetAdkFoilTest`](../java/src/test/java/org/libpetri/adk/demos/TransferUnknownTargetAdkFoilTest.java)).
-ADK Python 2.15 raises a bare `ValueError` and ends the invocation with no
+ADK Python 2.16 raises a bare `ValueError` and ends the invocation with no
 error `Event`
 ([foil](../python/tests/demos/test_transfer_unknown_target_adk_foil.py)).
 
@@ -197,7 +197,7 @@ error through `InMemoryRunner`.
 `Flowable.merge(branches).takeUntil(escalate)`: first escalation wins, with no
 preference order, no K-of-N and no provable at-most-once commit
 ([detail](../java/README.md#adk-java-1150-behaviour-the-argument-relies-on)).
-ADK Python 2.15's `Workflow`: `JoinNode` waits for every predecessor, a plain
+ADK Python 2.16's `Workflow`: `JoinNode` waits for every predecessor, a plain
 successor fires once per branch, and losers are not cancelled
 ([foils](../python/tests/demos/patterns/)).
 
@@ -283,7 +283,7 @@ rest).
 **ADK side.** ADK Java 1.15.0's `GeminiLlmConnection` maps a VAD-only frame to
 an "Unknown server message" error
 ([`VoiceVadEdgeAdkFoilTest`](../java/src/test/java/org/libpetri/adk/demos/VoiceVadEdgeAdkFoilTest.java)).
-ADK Python 2.15 keeps the edges on `Event.voice_activity`.
+ADK Python 2.16 keeps the edges on `Event.voice_activity`.
 
 **Net.** Each failure mode is a small motif:
 
@@ -313,7 +313,7 @@ and no safety property is proved on it.
 
 ADK Java 1.15.0 drops the voice-activity edges, so Java recovers them with
 `VadTapGemini` (wraps ADK's live transport through the `connectLiveTransport`
-seam) or `SyncGeminiLiveConnection` (reads genai directly). ADK Python 2.15
+seam) or `SyncGeminiLiveConnection` (reads genai directly). ADK Python 2.16
 keeps them. Never shadow ADK's classes on the classpath to fix this: that is a
 fork. Details are in [java/README.md](../java/README.md#live-bidi).
 

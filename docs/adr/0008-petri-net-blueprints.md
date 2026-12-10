@@ -3,7 +3,9 @@
 - **Status:** Accepted
 - **Date:** 2026-10-06
 - **Scope:** Python `0.1.0`, `adk_libpetri.net` (stable since `1.0.0`).
-  google-adk `~=2.13.0` (first written against `2.11.0`), libpetri-py `>=7.3,<8`.
+  At the decision: google-adk `~=2.13.0` (first written against `2.11.0`),
+  libpetri-py `>=7.3,<8`. See [`python/pyproject.toml`](../../python/pyproject.toml)
+  for current support.
 
 ## Context
 
@@ -12,8 +14,8 @@
 permit, an inhibitor fallback, a timed transition. Until now the only way to
 write such a net was Python (`NetSpec`, `PetriAgent`).
 
-People and agents both write ADK's YAML agent config today; ADK ships an
-Agent Builder Assistant that writes `root_agent.yaml`. If a net can be
+People and agents both write ADK's YAML agent config. At the decision, ADK
+shipped an Agent Builder Assistant that wrote `root_agent.yaml`. If a net can be
 written in that format, an agent can propose a net, have Z3 check it, and
 read a counterexample or a key-path error to fix it, before anything runs.
 
@@ -149,7 +151,10 @@ over unchanged:
 The per-session runner, the registry and the mapping of a turn's result onto
 ADK's context are shared with `PetriWorkflow` (`adk_libpetri/_net_node.py`).
 Runners are keyed by the node's name and a digest of its net, so two nodes
-of one name in one registry keep their own. A node with its own registry
+of one name in one registry keep their own. A `PetriWorkflow` with a retry
+policy, its own or one ADK 2.16 hands down from a parent, is keyed by that
+policy too: a policy only a nested `Workflow` takes leaves the net, and so
+its digest, as it was. A node with its own registry
 (the default, and every node ADK's loader builds) closes its runners when it
 is collected, and since Python 1.1.0 closes a session idle for 15 minutes
 once its net rests at the marking it started from (one that holds state is
@@ -265,7 +270,8 @@ what it assumed (`NetProof.scope`, `notes`; the CLI's `under:` line). The proofs
 validates without Z3), or at load with `on_load: true`, where a claim not
 proven fails the load. Set `prove.on_load: false` temporarily for the named net,
 then run `adk-libpetri verify` on that file (`--recursive` for a mounted inline
-net). For an unmounted inline net, call `verify` on the loaded child.
+net). For an unmounted inline net, call `verify()` on the loaded child, or
+`verify(include_contracts=True)` if it declares a contract.
 
 Python callers cannot set `mint_transitions`, `fragment_mode`, `carrier_places`
 or `budget_places` directly. Their values, including when to omit them, come
@@ -396,12 +402,10 @@ loader refuses the option on a net with nodes unless
 - Node runs share the invocation's branch, as sequential `Workflow` nodes do,
   so two concurrent `LlmAgent` nodes in one net see each other's events. A
   per-transition sub-branch option may be needed.
-- **Resolved in libpetri-py 7.3.1 (floor 8.0): timeout outputs did not run.** When a timeout output fires,
-  libpetri-py writes a unit `()` token, and `MarkingView` fails to decode it
-  ("Expected python.object token, found ()"). Parsing, fingerprints and
-  proofs handle timeout outputs; running them waits on a libpetri fix.
-  Present up to libpetri-py 7.3.0; `tests/net/test_timeout_marking.py` now
-  pins the fix.
+- **Resolved in libpetri-py 7.3.1 (the floor then moved to 8.0): timeout
+  outputs did not run.** Through 7.3.0, a timeout output put down a unit
+  `()` token, which `MarkingView` could not decode ("Expected python.object
+  token, found ()"). `tests/net/test_timeout_marking.py` pins the fix.
 
 ## Next steps
 

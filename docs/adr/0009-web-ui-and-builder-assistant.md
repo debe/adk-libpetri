@@ -6,7 +6,7 @@
 - **Scope:** Python `0.1.0`, `adk_libpetri.web`, `net.graph`, `net.report`,
   `net.counterexample`, `bridge.marking_trace` (`web` and `marking_trace`
   `@experimental`; the `net` modules stable since `1.0.0`).
-  google-adk `~=2.15.1` (first written against `2.11.0`; the builder parts,
+  google-adk `~=2.16.0` (first written against `2.11.0`; the builder parts,
   now removed, against `2.13.0`).
 
 ## Amendment: google-adk 2.15 removed the builder
@@ -53,10 +53,9 @@ points at `adk-libpetri guide [section]` (the assistant's
 `adk-libpetri schema` instead of copying `AUTHORING.md`.
 
 The graph panel, the loader's helper-package filter and traces, and the
-answer's node path (Layer 1, Layer 2's graph view, Traces) are unchanged and
-work on 2.15. The sections below on the guard, the drafts, the canvas, the
-staged copies, the pictures and the assistant are removed from this ADR;
-git history has them.
+answer's node path survived the removal. The 2.16.0 wheel keeps the graph
+route and the same browser bundle as 2.15.1; re-check the adapters and the
+rendered UI as described below. Git history has the removed builder design.
 
 ## Context
 
@@ -113,8 +112,12 @@ Spikes in a browser found what the UI cannot do:
 
 - `net/report.py` returns the CLI's results as data:
   - `check_file` gives `CheckReport` (the error's YAML key path and hint);
-  - `verify_file` gives `VerifyReport`, with a `ClaimResult` per claim
-    (`places`, `bound`) and, for a violated claim, `fires` and `markings`.
+  - `verify_file` gives `VerifyReport`, with a `ClaimResult` per claim.
+    An ordinary violation populates `fires` and `markings` when a
+    counterexample is available. A contract retains the native route,
+    graph status and all violations; its claim-level `fires` and `markings`
+    are empty unless `contract.witness` selects a confirmed ordered
+    violation. See [format-1 proof reports](../../python/README.md#proof-reports).
 - `adk-libpetri check|verify --json` prints those results. The text output
   is unchanged.
 - `net/graph.py` builds a `NetGraph` from a `NetSpec`: places (type, seeds,

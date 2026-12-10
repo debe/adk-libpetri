@@ -25,8 +25,10 @@ pip install 'adk-libpetri==2.0.0'
 Versioning follows semver from 1.0 (see the
 [CHANGELOG](https://github.com/debe/adk-libpetri/blob/main/CHANGELOG.md)).
 
-Python 3.11+. Pulls `google-adk~=2.15.1` and `libpetri`. Proofs need a `z3`
-binary (4.8+) on `PATH` or named by `LIBPETRI_Z3`; the runtime does not.
+Python 3.11+. The published 2.0.0 wheel uses `google-adk~=2.15.1`. This source
+tree (`pip install .` from `python/`) uses `google-adk~=2.16.0` and
+`libpetri>=8.3.1,<9`. Proofs need a `z3` binary (4.8+) on `PATH` or named by
+`LIBPETRI_Z3`; the runtime does not.
 
 ## Three ways in
 
@@ -120,13 +122,16 @@ Translation, in short:
 - **Routes** become XOR branches, with `DEFAULT_ROUTE` as the no-match branch.
 - **`JoinNode`** becomes one place per predecessor. Each firing consumes the
   arrivals, except START's and, for a join on a cycle, the arrival of a
-  predecessor the loop cannot reach again, which it reads, as ADK 2.14 keeps
-  them.
+  predecessor the loop cannot reach again, which it reads (matching ADK's
+  kept arrivals on cycles, introduced in 2.14).
 - **Terminal nodes** run with `use_as_output`; each keeps its last output on
   its own place, and two with output fail the run as ADK does.
-- **`retry_config`** becomes a retry loop in the net: a failed attempt `i`
-  lands on `wf/<node>/retry<i>`, a `delayed` backoff transition with ADK's
-  delay for attempt `i` moves it to `wf/<node>/again`, and `Wf_<node>_Retry`
+- **`retry_config`** on a `Workflow` applies to static children without
+  their own policy. A child's policy replaces the inherited one. Both YAML
+  spellings and programmatic compilation use ADK's effective graph. For an
+  ordinary static child the retry loop is in the net: a failed attempt `i`
+  lands on `wf/<node>/retry<i>`. A `delayed` backoff transition moves it to
+  `wf/<node>/again` after ADK's delay for attempt `i`, and `Wf_<node>_Retry`
   runs the next attempt as the same ADK run (same node path, the next
   `ctx.attempt_count`). Whether to retry is ADK's own `_should_retry_node`.
   The node stays busy through the backoff, as under ADK's retry loop. Jitter
@@ -136,14 +141,36 @@ Translation, in short:
   (`CompiledWorkflow.verification_spec`): a retry token stands for the run
   still in flight, and the loop never strands a token, so the verdicts hold
   on the executed net (`test_folding_the_retry_loop_keeps_the_verdicts`
-  checks one against the other). A parallel worker is the exception: ADK
-  retries each of its items in place and never the worker for an item's
-  failure, so its retries stay inside its transition, with no retry loop in
-  the net.
-- **`timeout`** stays on the node: ADK's node runner enforces it per attempt.
+  and, for resumed runs,
+  `test_folding_keeps_the_verdicts_for_a_resumed_run_that_retries` check one
+  against the other). When a dynamic child's error (`ctx.run_node`)
+  propagates out of the node, a retry rewinds the children's run counters,
+  as ADK's does for its `DynamicNodeFailError`: the next attempt replays the
+  children the failed one completed and runs the failed child again under
+  the same path. After an error the node raises itself, also one it raises
+  on catching a child's, the counters stay and its children run anew, also
+  as in ADK. Native nested workflows and parallel workers keep
+  their policies with ADK: their static children or items retry within the
+  transition. A nested `PetriWorkflow` or `PetriNet` also leaves retries of
+  its own raised errors to ADK. A nested `PetriWorkflow` without a policy of
+  its own takes its parent's, as a nested `Workflow` does: ADK hands it down
+  by copying the node with the policy, and that copy compiles its net anew
+  so its static children inherit it (`node(petri_workflow,
+  retry_config=...)` works the same way). `from_compiled` puts the source
+  workflow's policy on the wrapper, so it counts as the wrapper's own.
+  Agents that can transfer leave retries with ADK too: the target's failure
+  cannot spend a source agent's policy. An exhausted or non-matching child
+  error fails the workflow without restarting it. Assigning `retry_config`
+  to a wrapper in place does not rebuild its net. This matches static-child
+  retries, not ADK event replay.
+- **`timeout`** stays on each child, including native nested workflows:
+  ADK's node runner enforces it per attempt. `from_compiled` does not copy a
+  source root `Workflow`'s timeout onto the compiled wrapper.
 - **`max_concurrency`** becomes a permit place.
 - **`RequestInput`** parks the node until the next turn's function response
-  (pass `interruptible=["node"]`); the resumed run keeps its run id. Nodes
+  (pass `interruptible=["node"]`); the resumed run keeps its run id. If it
+  fails, it retries under its policy like any other run: same run id, same
+  answer, attempts counting from 1 again, as ADK does on a resume. Nodes
   that interrupt by construction (`auth_config`, a tool with
   `require_confirmation`) are compiled interruptible without being named.
 - **Run ids** restart at `@1` with each workflow run, as ADK allocates them.
@@ -332,14 +359,27 @@ adk-libpetri check root_agent.yaml                     # parse and build, no Z3
 adk-libpetri verify root_agent.yaml --k 2 --recursive  # run prove:, children's too
 ```
 
+#### Proof reports
+
 `verify` prints each claim's verdict and exits nonzero on a violated or
-unknown claim;
-`--json` prints the verdicts as data, a violated claim's counterexample
-included, tagged `"format": 1`. Both commands take a `PetriWorkflow` YAML
-too: `check` compiles it, `verify` runs `verify_workflow`.
-If `prove.on_load: true` rejects a file, set `prove.on_load: false` temporarily
-for the named net and run `adk-libpetri verify` (`--recursive` for a mounted
-inline net). For an unmounted inline net, call `verify` on the loaded child.
+unknown claim. `verify --json` uses `"format": 1`: each claim includes its
+verdict, scope and notes. `report` and `reason` are empty when unavailable.
+For ordinary claims, `fires` and `markings` hold the counterexample, or are
+empty arrays if there is none. Two claim kinds add fields:
+
+- Only `quiescent_count` has `count_range: [min, max]` (`null` maximum for
+  infinity) and `waived_by` (waivers affect the minimum only).
+- Only a contract claim has `contract`, preserving the native verification
+  route, graph status and all violations. `contract.witness` is the zero-based
+  index of the first confirmed ordered violation, or `null`. The claim's
+  `fires` and `markings` are empty when there is no such witness.
+
+Both commands take a `PetriWorkflow` YAML too: `check` compiles it, `verify`
+runs `verify_workflow`. If `prove.on_load: true` rejects a file, set
+`prove.on_load: false` temporarily for the named net and run
+`adk-libpetri verify` (`--recursive` for a mounted inline net). For an
+unmounted inline net, call `verify(include_contracts=True)` on the loaded
+child if it has a contract; call `verify()` for ordinary claims only.
 `adk-libpetri --version` prints the adk-libpetri, google-adk and libpetri
 versions.
 `PetriNet.verify(k=2)` returns ordinary verdicts in Python. The proofs are on the net's
@@ -507,9 +547,9 @@ session's next turn.
 See [ADR 0006](https://github.com/debe/adk-libpetri/blob/main/docs/adr/0006-python-port-and-adk-python-compat.md) for
 the spikes behind these points, and for the procedure for bumping ADK.
 
-## ADK Python 2.15 behaviour the foils lock in
+## ADK Python 2.16 behaviour the foils lock in
 
-The ADK-only foils (`pytest -k foil`) run stock google-adk 2.15 with no net
+The ADK-only foils (`pytest -k foil`) run stock google-adk 2.16 with no net
 and assert what it does today. If an ADK release changes one of these, its
 foil goes red and the claim here gets updated. Where the Java foil does not
 carry over, the Python foil says so and asserts the Python behaviour.
@@ -548,7 +588,7 @@ the same input into a typed error `Event` and ends the turn normally.
 **Voice-activity edges**
 (`tests/demos/test_voice_vad_edge_adk_foil.py`). The verdict is the reverse of
 Java's. ADK Java 1.15.0's `GeminiLlmConnection` drops the VAD speech-activity
-edges; ADK Python 2.15's `GeminiLlmConnection.receive` yields
+edges; ADK Python 2.16's `GeminiLlmConnection.receive` yields
 `LlmResponse(voice_activity=...)` for a VAD frame, and the live flow copies it
 onto `Event.voice_activity` for the `Runner.run_live` caller. The foil runs
 ADK's real `GeminiLlmConnection` over a fake genai session. Python therefore

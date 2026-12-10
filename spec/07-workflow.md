@@ -15,14 +15,32 @@ transitions run the ADK nodes through ADK's own node runner.
   branch; `DEFAULT_ROUTE` is the no-match branch; a node with routed edges and
   no match reaches a named `unmatched` place.
 - **WF-004** A `JoinNode` consumes one output per predecessor.
-- **WF-005** `retry_config` is a retry loop in the net: each attempt of one
-  ADK run (same node path, `ctx.attempt_count` counting up), ADK's backoff as
-  a timed transition, ADK's retry decision; the node stays busy through the
-  backoff. Proofs fold the loop into the run. `timeout` stays on the node.
+- **WF-005** The compiler uses ADK's effective static graph in code and both
+  YAML forms: children inherit the `Workflow`'s `retry_config` unless they
+  declare their own. For an ordinary child, the net retries the same ADK run
+  (same path, `ctx.attempt_count` counting up), with ADK's retry decision and
+  a timed backoff while the node stays busy. Proofs fold the loop into the run.
+  When a dynamic child's error propagates out of the node, a retry rewinds
+  the node's dynamic-child run counters, as ADK's does: the next attempt
+  replays the dynamic children the failed one completed. After an error the
+  node raises itself (also on catching a child's) they run anew.
+  Native nested workflows and parallel workers keep retries with ADK for
+  their static children and items, respectively. Nested net nodes also leave
+  raised errors to ADK, and transfer-capable agents leave each hop's retries
+  to ADK. A nested `PetriWorkflow` without its own policy takes its parent's
+  as a nested `Workflow` does: the copy ADK makes with the policy compiles
+  anew, so its static children inherit it. A child's final error fails the
+  workflow without restarting it. This does not translate event replay or
+  rebuild the net when `retry_config` is assigned in place.
+  Child `timeout` stays with ADK;
+  `from_compiled` does not translate a source root `Workflow`'s timeout.
 - **WF-006** A `RequestInput` parks the node; the turn ends with the pending
-  interrupt ids; the next turn's function response resumes the node. Nodes
-  that interrupt by construction (`auth_config`, tools requiring
-  confirmation) are compiled interruptible without being named.
+  interrupt ids; the next turn's function response resumes the node. A
+  resumed run that fails retries under its effective policy (WF-005) as the
+  same run with the same answer, its attempts counting from 1 again, as ADK's
+  node runner does on a resume. Nodes that interrupt by construction
+  (`auth_config`, tools requiring confirmation) are compiled interruptible
+  without being named.
 - **WF-007** A budgeted back edge consumes one permit per traversal and fails
   the run with `LoopBudgetExhausted` when none is left (ADR 0007).
 - **WF-008** Proved for every compiled workflow: one turn at a time, the

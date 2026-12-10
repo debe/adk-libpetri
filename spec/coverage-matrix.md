@@ -29,19 +29,20 @@ Requirement -> the tests that cover it in each port. Paths are relative to
 | REG-007 | (Python only) | `runner/test_session_idle.py` |
 | VER-001..006, 008 | `verify/StockSubnetProofsTest` | `verify/test_stock_subnet_proofs.py` |
 | VER-007 | `verify/AdkNetInvariantsTest` | `verify/test_adk_net_invariants.py` |
-| WF-001 | (Python only) | `workflow/test_runtime_parity.py`, `workflow/adk_samples/*` (ADK's own samples) |
-| WF-002..005, 007..009 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
+| WF-001 | (Python only) | `workflow/test_runtime_parity.py`, `workflow/adk_samples/*` (ADK's own samples), `workflow/test_adk_2_16_parity.py` |
+| WF-002..004, 007..009 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
+| WF-005 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` (with `test_a_retry_rewinds_dynamic_children_only_after_a_childs_failure`), `workflow/test_adk_2_16_parity.py` (inherited and overridden retries in code and YAML, nested `PetriWorkflow` against nested `Workflow`, `node(..., retry_config=...)`) |
 | WF-011 | (Python only) | `workflow/test_turns_live.py`, `workflow/test_abort_queued_resume.py` |
 | WF-010 | (Python only) | `workflow/adk_samples/loop_config/test_petri_yaml.py` |
-| WF-006 | (Python only) | `workflow/test_runtime_parity.py::test_request_input_interrupts_and_resumes_like_adk` |
+| WF-006 | (Python only) | `workflow/test_runtime_parity.py::test_request_input_interrupts_and_resumes_like_adk`, the `test_*resumed_run*` cases there (retries after a resume), `workflow/test_adk_2_16_parity.py::test_a_resumed_child_retries_under_the_inherited_policy` |
 | NET-001 | (Python only) | `net/test_yaml_nets.py` |
 | NET-002..003 | (Python only) | `net/test_blueprint_parse.py`, `net/test_composition.py` (leading-dot types per file), `net/test_nu_join.py` (`match` and `relay` keys) |
 | NET-004 | (Python only) | `net/test_yaml_nets.py`, `demos/patterns/yaml/*` |
 | NET-005..007 | (Python only) | `net/test_yaml_nets.py`, `net/test_blueprint_parse.py` (action plans), `net/test_turns.py` (turns, inputs, node outputs), `net/test_nu_join.py` (`mint:`, the witness rule, late replies dropped by name) |
 | NET-008 | (Python only) | `net/test_blueprint_parse.py`, `net/test_yaml_nets.py`, `net/test_loader_edges.py` |
 | NET-009..010 | (Python only) | `net/test_composition.py`, `net/test_turns.py` (turnAbort, runner keys and teardown) |
-| NET-011 | (Python only) | `net/test_prove.py`, `net/test_prove_scope.py`, `net/test_nu_join.py` (joins and relays), `net/test_honesty.py` (vacuity and scope), `net/test_prove_count.py`, `net/test_prove_alignment.py`, `net/test_prove_contract.py`, [native solver-input parity](../python/tests/conformance/test_smt_proof_parity.py), `demos/patterns/yaml/*` |
-| NET-012 | (Python only) | `net/test_cli.py`, `net/test_prove_count.py` and `net/test_prove_contract.py` (native witnesses and contract scopes) |
+| NET-011 | (Python only) | `net/test_prove.py`, `net/test_prove_scope.py`, `net/test_nu_join.py` (joins and relays), `net/test_honesty.py` (vacuity and scope), `net/test_prove_count.py`, `net/test_release.py` (total `eventOut` count at rest after 1–3 release-ordered turns; a drop violates the count but not deadlock freedom), `net/test_prove_alignment.py`, `net/test_prove_contract.py`, [native solver-input parity](../python/tests/conformance/test_smt_proof_parity.py), `demos/patterns/yaml/*` |
+| NET-012 | (Python only) | `net/test_cli.py`, `net/test_prove_count.py` and `net/test_prove_contract.py` (format-1 claim fields, contract scopes and confirmed native witnesses) |
 | NET-013 | (Python only) | `net/test_schema.py`, `net/test_authoring.py` |
 | NET-014 | (Python only) | `demos/patterns/yaml/*` |
 | NET-015 | (Python only) | `net/test_blueprint_parse.py`, `net/test_schema.py` |

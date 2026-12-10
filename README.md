@@ -140,9 +140,10 @@ any point, and its re-ask budget never stacks
 pip install 'adk-libpetri==2.0.0'
 ```
 
-Python 3.11+, `google-adk~=2.15.1`, `libpetri>=8.3.1,<9`. Proofs need a `z3`
-binary (4.8+) on `PATH`; the runtime does not. From a clone, verify the
-figure's naive race:
+Python 3.11+. The published 2.0.0 wheel above uses `google-adk~=2.15.1`.
+This source checkout (`pip install ./python`) uses `google-adk~=2.16.0` and
+`libpetri>=8.3.1,<9`. Proofs need a `z3` binary (4.8+) on `PATH`; the runtime
+does not. From a clone, verify the figure's naive race:
 
 ```console
 $ cd python/tests/readme_diagrams && adk-libpetri verify hero/race_naive.yaml
@@ -339,9 +340,9 @@ Experimental, and marked so in source: SSE, BIDI/live, checkpoints, and
 `adk-libpetri web` with its `MarkingTraces`. Java is **0.x**: a minor release
 may break its API.
 
-| Port | ADK | libpetri | Release |
+| Port | ADK (source) | libpetri (source) | Release |
 |---|---|---|---|
-| **Python** ([`python/`](python/)) | ADK Python 2.15 (`google-adk~=2.15.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.0.0 |
+| **Python** ([`python/`](python/)) | ADK Python 2.16 (`google-adk~=2.16.0`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.0.0 |
 | **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 

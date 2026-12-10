@@ -51,7 +51,7 @@ PUBLICAPI_WRITE=1 pytest tests/test_public_api.py   # regenerate spec/api/python
 adk-libpetri skill                       # print the coding-agent skill (net/SKILL.md)
 ```
 
-Python 3.11+, google-adk `~=2.15.1`, libpetri-py `>=8.3.1,<9`. `REQUIRE_Z3=1`
+Python 3.11+, google-adk `~=2.16.0`, libpetri-py `>=8.3.1,<9`. `REQUIRE_Z3=1`
 makes `tests/test_z3_gate.py` fail without the `z3` binary. Never name a test
 directory `docs/` (the TypeDoc rule in `.gitignore` would hide it).
 `tests/test_public_api.py` golden-checks the public API in
@@ -327,7 +327,7 @@ structural changes. Python-specific rules:
 - **`_net_node.py`** (`NetNodeBase`) holds the turn and per-session runner
   logic both `PetriWorkflow` and `PetriNet` subclass; change it once.
 - **A compiled workflow is a `BaseNode`** (`PetriWorkflow`), not a
-  `BaseAgent`: ADK 2.15 runs a `BaseAgent` root on its legacy path, which has
+  `BaseAgent`: ADK 2.16 runs a `BaseAgent` root on its legacy path, which has
   no node `Context` to run child nodes with.
 - **Timed tests run on `lp.SteppedClock`** (Java's `ManualClock`):
   `.clock(c).deadline_tolerance(timedelta(0))` on the runner builder, then

@@ -5,7 +5,7 @@ Drop-in for ``Runner(node=workflow)``::
     node = PetriWorkflow.from_workflow(workflow, orchestrator=OrchestratorLoop.shared())
     runner = InMemoryRunner(node=node, app_name="app")
 
-It is a ``BaseNode``, not a ``BaseAgent``, on purpose: ADK 2.15 still runs a
+It is a ``BaseNode``, not a ``BaseAgent``, on purpose: ADK runs a
 ``BaseAgent`` root on its legacy path, which has no node ``Context`` to run
 child nodes with. As a node it also nests inside another ``Workflow``.
 
@@ -43,10 +43,12 @@ answers as ``ctx.resume_inputs``) is a *resume*: they go to the net's
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import AsyncGenerator, Iterable, Iterator, Mapping
-from typing import Any
+from typing import Any, Self
 
 from google.adk.workflow import START, BaseNode, Workflow
+from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler, DynamicNodeState
 from google.adk.workflow._graph import EdgeItem
 from libpetri import EventStoreProtocol
 from pydantic import Field, PrivateAttr
@@ -131,12 +133,57 @@ class PetriWorkflow(NetNodeBase):
         node = cls(
             name=compiled.name,
             description=wf.description,
+            # The workflow's own policy, as a Workflow node shows it: a parent
+            # workflow's policy then does not replace it (ADK 2.16).
+            retry_config=wf.retry_config,
             input_schema=wf.input_schema,
             output_schema=wf.output_schema,
         )
         node._compiled = compiled
         node.graph = _graph(compiled)
         return node.serve_on(orchestrator, registry, event_store)
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        """Copies the node; a copy with another ``retry_config`` compiles its net anew.
+
+        ADK 2.16 hands a parent ``Workflow``'s policy to a child without one by
+        copying it with ``update={"retry_config": ...}`` (``node(wf,
+        retry_config=...)`` does the same). As for a nested ``Workflow``, the
+        static children without a policy of their own then inherit it: the copy
+        compiles ``Workflow.model_copy`` of the source with the new policy. A
+        caller's registry stays the copy's, its runners kept apart by
+        :meth:`session_scope`; a node's private registry, closed when that node
+        is collected, is not shared: the copy gets one of its own.
+        """
+        copied = super().model_copy(update=update, deep=deep)
+        compiled = getattr(self, "_compiled", None)
+        if (
+            update
+            and "retry_config" in update
+            and compiled is not None
+            and update["retry_config"] != compiled.workflow.retry_config
+        ):
+            source = compiled.workflow.model_copy(update={"retry_config": update["retry_config"]})
+            copied._compiled = compiled._recompiled(source)
+            copied.graph = _graph(copied._compiled)
+            if copied._finalizer is not None:
+                copied._finalizer = None
+                copied._use_registry(None)
+        return copied
+
+    def session_scope(self) -> str:
+        """As a net node's, plus a digest of the workflow's ``retry_config``, if any.
+
+        The policy can change what the net runs without changing the net: a
+        nested ``Workflow`` takes it and retries in place. Two nodes of one name
+        and net but different policies must not share a runner.
+        """
+        scope = super().session_scope()
+        policy = self._compiled.workflow.retry_config
+        if policy is None:
+            return scope
+        digest = hashlib.sha256(policy.model_dump_json().encode()).hexdigest()
+        return f"{scope}+retry#{digest[:12]}"
 
     def _net_spec(self) -> Any:
         compiled = getattr(self, "_compiled", None)
@@ -169,6 +216,7 @@ class PetriWorkflow(NetNodeBase):
             description=self.description,
             edges=self.edges,
             max_concurrency=self.max_concurrency,
+            retry_config=self.retry_config,
             input_schema=self.input_schema,
             output_schema=self.output_schema,
         )
@@ -243,8 +291,20 @@ class PetriWorkflow(NetNodeBase):
         return builder
 
     async def _run_impl(self, *, ctx: Any, node_input: Any) -> AsyncGenerator[Any, None]:
-        async with self._open_turn(ctx) as (runner, scope):
-            await self._serve(ctx, node_input, runner, scope)
+        # As Workflow._run_impl does, the nodes' dynamic children (ctx.run_node)
+        # run under a replaying scheduler: a retry rewinds its run counters, and
+        # the next attempt replays the children the failed one completed. A
+        # parent Workflow's is used as it is; with none (a workflow run as an
+        # agent's tool), this turn installs its own.
+        own = ctx._workflow_scheduler is None
+        if own:
+            ctx._workflow_scheduler = DynamicNodeScheduler(state=DynamicNodeState())
+        try:
+            async with self._open_turn(ctx) as (runner, scope):
+                await self._serve(ctx, node_input, runner, scope)
+        finally:
+            if own:
+                ctx._workflow_scheduler = None
         return
         yield  # an async generator, as BaseNode._run_impl must be
 

@@ -22,6 +22,8 @@ class Retry:
     trigger: WfToken
     run_id: str
     attempt: int
+    resume_inputs: dict[str, Any] | None = None
+    """A resumed run's answers: ADK gives every attempt of a resumed run the same ones."""
 
 
 @dataclass(frozen=True, slots=True)

@@ -58,6 +58,13 @@ CANNED_RESPONSE = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _genai_on_httpx(monkeypatch: pytest.MonkeyPatch) -> None:
+    # google-genai 3 defaults to httpx2, which respx does not mock: the calls
+    # would leave for the real API. Older google-genai ignores the variable.
+    monkeypatch.setenv("GOOGLE_GENAI_HTTP_CLIENT", "httpx")
+
+
 @pytest.fixture(scope="module")
 def orch() -> Iterator[OrchestratorLoop]:
     loop = OrchestratorLoop("direct-genai-demo")

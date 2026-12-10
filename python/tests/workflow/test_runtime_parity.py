@@ -11,13 +11,17 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from google.adk.agents import Context
+from google.adk.events.request_input import RequestInput
 from google.adk.runners import InMemoryRunner
-from google.adk.workflow import Workflow
+from google.adk.workflow import START, JoinNode, RetryConfig, Workflow, node
 from google.genai import types
 
+from adk_libpetri import OrchestratorLoop
 from adk_libpetri.workflow import LoopBudgetExhausted, PetriWorkflow
 
 from . import samples
+from .adk_samples._harness import Run, function_response, run
 
 
 def _msg(text: str) -> types.Content:
@@ -141,3 +145,287 @@ async def test_request_input_interrupts_and_resumes_like_adk(orchestrator) -> No
     _, compiled = await _hitl_round_trip(InMemoryRunner(node=agent, app_name="c"))
     assert _final_output(compiled) == _final_output(native)
     assert _final_output(compiled) is not None
+
+
+_RESUME_RETRY = RetryConfig(max_attempts=2, initial_delay=0.01, jitter=0.0)
+
+
+def _answer(answers: dict[str, str]) -> Callable[[list[Any]], types.Content]:
+    """Answer every pending ``RequestInput`` of the last turn, by interrupt id."""
+
+    def turn(events: list[Any]) -> types.Content:
+        calls = [
+            call
+            for e in events
+            for call in e.get_function_calls()
+            if call.name == "adk_request_input"
+        ]
+        assert sorted(c.id for c in calls) == sorted(answers), calls
+        return types.Content(
+            role="user",
+            parts=[
+                part
+                for c in calls
+                for part in function_response(c.id, c.name, {"result": answers[c.id]}).parts  # type: ignore[union-attr]
+            ],
+        )
+
+    return turn
+
+
+def _reviewer(name: str, attempts: list[tuple[str, int, str]], *, recover: bool) -> Any:
+    """A node that asks for input, then fails its first resumed attempt (or every one)."""
+
+    def review(ctx: Context) -> Any:
+        if name not in ctx.resume_inputs:
+            yield RequestInput(interrupt_id=name, message="approve?")
+            return
+        response = ctx.resume_inputs[name]
+        attempts.append((ctx.node_path, ctx.attempt_count, response))
+        if ctx.attempt_count == 1 or not recover:
+            raise ValueError(f"{name}: resume failure")
+        yield f"{name}: {response}"
+
+    review.__name__ = name
+    return node(review, rerun_on_resume=True, retry_config=_RESUME_RETRY)
+
+
+async def _native_and_compiled(
+    orchestrator: OrchestratorLoop,
+    make: Callable[[list[tuple[str, int, str]]], Workflow],
+    interruptible: list[str],
+    answers: dict[str, str],
+) -> tuple[tuple[Run, list[Any]], tuple[Run, list[Any]]]:
+    out = []
+    for compiled in (False, True):
+        attempts: list[tuple[str, int, str]] = []
+        wf = make(attempts)
+        root: Any = (
+            PetriWorkflow.from_workflow(wf, orchestrator=orchestrator, interruptible=interruptible)
+            if compiled
+            else wf
+        )
+        out.append((await run(root, ["go", _answer(answers)]), attempts))
+    return out[0], out[1]
+
+
+async def test_a_resumed_run_retries_with_its_answer_like_adk(
+    orchestrator: OrchestratorLoop,
+) -> None:
+    def make(attempts: list[tuple[str, int, str]]) -> Workflow:
+        return Workflow(name="root", edges=[(START, _reviewer("review", attempts, recover=True))])
+
+    (native, n_attempts), (petri, p_attempts) = await _native_and_compiled(
+        orchestrator, make, ["review"], {"review": "approve"}
+    )
+    assert native.final_output == petri.final_output == "review: approve"
+    expected = [("root@1/review@1", attempt, "approve") for attempt in (1, 2)]
+    assert n_attempts == p_attempts == expected
+
+
+async def test_a_resumed_run_stops_retrying_at_its_policy_like_adk(
+    orchestrator: OrchestratorLoop,
+) -> None:
+    for compiled in (False, True):
+        attempts: list[tuple[str, int, str]] = []
+        wf = Workflow(name="root", edges=[(START, _reviewer("review", attempts, recover=False))])
+        root: Any = (
+            PetriWorkflow.from_workflow(wf, orchestrator=orchestrator, interruptible=["review"])
+            if compiled
+            else wf
+        )
+        with pytest.raises(ValueError, match=r"^review: resume failure$"):
+            await run(root, ["go", _answer({"review": "approve"})])
+        assert attempts == [("root@1/review@1", attempt, "approve") for attempt in (1, 2)]
+
+
+async def test_two_resumed_runs_each_retry_with_their_own_answer_like_adk(
+    orchestrator: OrchestratorLoop,
+) -> None:
+    def make(attempts: list[tuple[str, int, str]]) -> Workflow:
+        join = JoinNode(name="join")
+        return Workflow(
+            name="root",
+            edges=[
+                (START, _reviewer("left", attempts, recover=True), join),
+                (START, _reviewer("right", attempts, recover=True), join),
+            ],
+        )
+
+    (native, n_attempts), (petri, p_attempts) = await _native_and_compiled(
+        orchestrator, make, ["left", "right"], {"left": "a", "right": "b"}
+    )
+    assert native.final_output == petri.final_output == {"left": "left: a", "right": "right: b"}
+    expected = sorted(
+        (f"root@1/{name}@1", attempt, answer)
+        for name, answer in (("left", "a"), ("right", "b"))
+        for attempt in (1, 2)
+    )
+    assert sorted(n_attempts) == sorted(p_attempts) == expected
+
+
+async def _charge_then_notify(
+    orchestrator: OrchestratorLoop, *, compiled: bool, resumed: bool, failure: str
+) -> tuple[Any, list[str], list[str]]:
+    """A retrying node that runs two dynamic children and fails once.
+
+    ``failure``: ``child`` (the second child raises, uncaught), ``own`` (the
+    node raises after the first child) or ``caught`` (the node catches the
+    second child's error and raises its own).
+    """
+    charges: list[str] = []
+    notices: list[str] = []
+    failed: list[bool] = []
+
+    def charge(ctx: Context, node_input: Any) -> str:
+        charges.append(ctx.node_path)
+        return "charged"
+
+    def notify(ctx: Context, node_input: Any) -> str:
+        notices.append(ctx.node_path)
+        if failure != "own" and len(notices) == 1:
+            raise ValueError("notify failure")
+        return "notified"
+
+    @node(rerun_on_resume=True, retry_config=_RESUME_RETRY)
+    async def parent(ctx: Context) -> Any:
+        if resumed and "approval" not in ctx.resume_inputs:
+            yield RequestInput(interrupt_id="approval", message="approve?")
+            return
+        charged = await ctx.run_node(charge, node_input="x")
+        if failure == "own" and not failed:
+            failed.append(True)
+            raise ValueError("parent failure")
+        try:
+            notified = await ctx.run_node(notify, node_input="y")
+        except Exception:  # ADK raises the child's error wrapped (DynamicNodeFailError)
+            if failure != "caught":
+                raise
+            raise ValueError("parent failure") from None
+        yield f"{charged} {notified}"
+
+    wf = Workflow(name="root", edges=[(START, parent)])
+    root: Any = (
+        PetriWorkflow.from_workflow(wf, orchestrator=orchestrator, interruptible=["parent"])
+        if compiled
+        else wf
+    )
+    turns: list[Any] = ["go", _answer({"approval": "yes"})] if resumed else ["go"]
+    result = await run(root, turns)
+    return result.final_output, charges, notices
+
+
+_P = "root@1/parent@1"
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+@pytest.mark.parametrize(
+    ("failure", "charges", "notices"),
+    [
+        # A dynamic child's failure: ADK rewinds the children's run counters,
+        # so the finished child is replayed and the failed one runs again
+        # under the same path.
+        ("child", [f"{_P}/charge@1"], [f"{_P}/notify@1"] * 2),
+        # The node's own error: no rewind, the children run anew.
+        ("own", [f"{_P}/charge@1", f"{_P}/charge@2"], [f"{_P}/notify@1"]),
+        ("caught", [f"{_P}/charge@1", f"{_P}/charge@2"], [f"{_P}/notify@1", f"{_P}/notify@2"]),
+    ],
+)
+async def test_a_retry_rewinds_dynamic_children_only_after_a_childs_failure(
+    orchestrator: OrchestratorLoop,
+    resumed: bool,
+    failure: str,
+    charges: list[str],
+    notices: list[str],
+) -> None:
+    expected = ("charged notified", charges, notices)
+    for compiled in (False, True):
+        got = await _charge_then_notify(
+            orchestrator, compiled=compiled, resumed=resumed, failure=failure
+        )
+        assert got == expected, compiled
+
+
+async def _charge_then_notify_as_a_tool(
+    orchestrator: OrchestratorLoop, *, compiled: bool, failure: str
+) -> tuple[list[str], list[str]]:
+    """``_charge_then_notify`` run as an agent's tool: no parent workflow, so no
+    scheduler but the one the workflow installs."""
+    from google.adk import Agent
+    from pydantic import BaseModel
+
+    from support.fake_llm import ScriptedLlm, call, text
+
+    from .adk_samples._harness import msg
+
+    class Args(BaseModel):
+        x: str
+
+    charges: list[str] = []
+    notices: list[str] = []
+    failed: list[bool] = []
+
+    def tail(path: str) -> str:  # the tool call's id is in the path; keep the end
+        return "/".join(path.split("/")[-2:])
+
+    def charge(ctx: Context, node_input: Any) -> str:
+        charges.append(tail(ctx.node_path))
+        return "charged"
+
+    def notify(ctx: Context, node_input: Any) -> str:
+        notices.append(tail(ctx.node_path))
+        if failure != "own" and len(notices) == 1:
+            raise ValueError("notify failure")
+        return "notified"
+
+    async def parent(ctx: Context, node_input: Any) -> Any:
+        charged = await ctx.run_node(charge, node_input="x")
+        if failure == "own" and not failed:
+            failed.append(True)
+            raise ValueError("parent failure")
+        try:
+            notified = await ctx.run_node(notify, node_input="y")
+        except Exception:  # ADK raises the child's error wrapped (DynamicNodeFailError)
+            if failure != "caught":
+                raise
+            raise ValueError("parent failure") from None
+        yield f"{charged} {notified}"
+
+    wf = Workflow(
+        name="wf",
+        description="Charges, then notifies.",
+        input_schema=Args,
+        edges=[(START, node(parent, rerun_on_resume=True, retry_config=_RESUME_RETRY))],
+    )
+    tool: Any = PetriWorkflow.from_workflow(wf, orchestrator=orchestrator) if compiled else wf
+    agent = Agent(
+        name="assistant",
+        model=ScriptedLlm.of(call("wf", {"x": "1"}), text("done")),
+        instruction="Use the tool.",
+        tools=[tool],
+    )
+    runner = InMemoryRunner(agent=agent, app_name="app")
+    session = await runner.session_service.create_session(app_name="app", user_id="u")
+    async for _ in runner.run_async(user_id="u", session_id=session.id, new_message=msg("go")):
+        pass
+    return charges, notices
+
+
+@pytest.mark.parametrize(
+    ("failure", "charges", "notices"),
+    [
+        ("child", ["parent@1/charge@1"], ["parent@1/notify@1"] * 2),
+        ("own", ["parent@1/charge@1", "parent@1/charge@2"], ["parent@1/notify@1"]),
+        (
+            "caught",
+            ["parent@1/charge@1", "parent@1/charge@2"],
+            ["parent@1/notify@1", "parent@1/notify@2"],
+        ),
+    ],
+)
+async def test_a_workflow_run_as_a_tool_rewinds_like_one_nested_in_a_workflow(
+    orchestrator: OrchestratorLoop, failure: str, charges: list[str], notices: list[str]
+) -> None:
+    for compiled in (False, True):
+        got = await _charge_then_notify_as_a_tool(orchestrator, compiled=compiled, failure=failure)
+        assert got == (charges, notices), compiled

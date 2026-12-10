@@ -17,6 +17,7 @@ from google.adk.agents.invocation_context import InvocationContext
 from google.adk.cli.utils._nested_agent_loader import NestedAgentLoader
 from google.adk.tools.function_tool import FunctionTool
 from google.adk.workflow import BaseNode, FunctionNode, Node
+from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler, DynamicNodeState
 from google.adk.workflow._parallel_worker import _ParallelWorker
 
 # (module, name): private modules or names imported by src/adk_libpetri.
@@ -31,6 +32,10 @@ IMPORTED = [
     ("google.adk.workflow._tool_node", "_ToolNode"),  # compiler.py, interrupts
     ("google.adk.workflow._tool_node", "_get_tool_auth_config"),
     ("google.adk.workflow._parallel_worker", "_ParallelWorker"),  # compiler.py
+    # compiler.py: a retry rewinds the dynamic children's run counters;
+    # workflow/agent.py: a turn without a scheduler installs one
+    ("google.adk.workflow._dynamic_node_scheduler", "DynamicNodeScheduler"),
+    ("google.adk.workflow._dynamic_node_scheduler", "DynamicNodeState"),
     ("google.adk.flows.llm_flows.prompt._instructions_utils", "_TEMPLATE_VAR_PATTERN"),
     ("google.adk.flows.llm_flows.prompt._instructions_utils", "_is_valid_state_name"),
     ("google.adk.cli.utils._nested_agent_loader", "NestedAgentLoader"),  # web/loader.py
@@ -49,6 +54,8 @@ MEMBERS = [
     (BaseNode, "_requires_all_predecessors"),  # compiler.py: JoinNode
     (BaseNode, "_iter_static_children"),  # NetNodeBase override: Runner.close() toolsets
     (BaseNode, "_run_impl"),  # compiler.py: retry attempts
+    (DynamicNodeState, "snapshot_counters"),  # compiler.py: retry rewind
+    (DynamicNodeState, "reset_for_retry"),
     (NestedAgentLoader, "_perform_load"),  # web/loader.py override: traces
     (NestedAgentLoader, "_is_valid_agent_dir"),
 ]
@@ -74,6 +81,25 @@ def test_run_node_internal_takes_the_arguments_the_port_passes() -> None:
         assert p in params, f"Context._run_node_internal lost {p}"
 
 
+def test_a_scheduler_is_built_from_a_fresh_state() -> None:
+    """``PetriWorkflow`` installs one as ``Workflow._run_impl`` does, when its
+    context has none (run as an agent's tool)."""
+    scheduler = DynamicNodeScheduler(state=DynamicNodeState())
+    assert isinstance(scheduler._state, DynamicNodeState)
+
+
+def test_the_retry_rewind_takes_a_parent_path_and_a_snapshot() -> None:
+    assert list(inspect.signature(DynamicNodeState.snapshot_counters).parameters) == [
+        "self",
+        "parent_path",
+    ]
+    assert list(inspect.signature(DynamicNodeState.reset_for_retry).parameters) == [
+        "self",
+        "parent_path",
+        "snapshot",
+    ]
+
+
 def test_should_retry_node_takes_error_config_and_state() -> None:
     from google.adk.workflow.utils._retry_utils import _should_retry_node
 
@@ -96,6 +122,8 @@ INSTANCE_ATTRIBUTES = [
     (Node, "_inner_node"),  # compiler.py: a parallel-worker Node's item retries
     (_ParallelWorker, "_node"),  # compiler.py: a parallel worker's item node
     (Context, "_invocation_context"),  # compiler.py: a child run's branch
+    (Context, "_workflow_scheduler"),  # compiler.py: the retry rewind's counters
+    (DynamicNodeScheduler, "_state"),
     (NestedAgentLoader, "_is_single_agent"),  # web/loader.py: list_agents
 ]
 

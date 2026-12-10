@@ -3,8 +3,9 @@
 - **Status:** Accepted
 - **Date:** 2026-10-08
 - **Scope:** Python, `adk_libpetri.net` (`PetriNet`, stable since `1.0.0`).
-  google-adk `~=2.13.0` (first written against `2.11.0`), libpetri-py
-  `>=7.3,<8`. Java and `from_workflow` are unchanged.
+  At the decision: google-adk `~=2.13.0` (first written against `2.11.0`),
+  libpetri-py `>=7.3,<8`. See [`python/pyproject.toml`](../../python/pyproject.toml)
+  for current support. Java and `from_workflow` are unchanged by this decision.
 
 ## Context
 
@@ -101,6 +102,15 @@ VER-024's partial-order reduction.
 - Safety claims cover overlapping turns. `place_bound: {place: eventOut,
   bound: 1}` no longer holds per turn (two answers may be pending); state the
   bound over the turns the claim covers.
+- On the release fixture `bp_turns/release.yaml`, strict `deadlock_free` and
+  exact `quiescent_count` of `k` on `eventOut` are proven for `k=1,2,3`.
+  `Rel_Fork` returns the permit and releases before the delivery tail, and
+  `turn:next` does not remove earlier answers from `eventOut`. The count is
+  a total at rest of the whole modeled success run, not a claim about each
+  turn boundary, delivery timing, action behavior, or which invocation got
+  which answer. Adding only a drain that competes for `guarded` leaves strict
+  deadlock freedom proven at `k=2` but violates the count with a confirmed
+  drop witness (`tests/net/test_release.py`).
 - A failed or aborted turn admits the next input without a release. The
   model does not cover that, as ADR 0008's turn model does not cover the
   next input after a failed turn: the claims are about turns that do not
@@ -108,9 +118,9 @@ VER-024's partial-order reduction.
 
 ### Deployment (Vertex AI and the session services)
 
-Release mode runs two `run_async` calls on one session at once. ADK 2.11
-allows that: `Runner.run_async` documents that later queries "can be started
-concurrently". The session services, read in the 2.11 source:
+Release mode runs two `run_async` calls on one session at once. At the
+decision, ADK 2.11's `Runner.run_async` documented that later queries
+"can be started concurrently". The session services, read in the 2.11 source:
 
 - `InMemorySessionService.append_event` writes through a stale copy to the
   stored session ("Update the storage session if the caller holds a stale

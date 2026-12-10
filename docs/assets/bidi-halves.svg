@@ -131,7 +131,7 @@
   <rect class="card" x="578" y="470" width="266" height="182" rx="8"/>
   <text class="mb" x="592" y="492">Python · stock ADK</text>
   <text class="c" x="592" y="509">or GenaiLiveConnection for full control</text>
-  <text class="t" x="592" y="532">ADK Python 2.11 keeps the edges: its</text>
+  <text class="t" x="592" y="532">ADK Python keeps the edges: its</text>
   <text class="t" x="592" y="549">live flow yields them on</text>
   <text class="m" x="592" y="566">Event.voice_activity</text>
   <text class="t" x="592" y="583">to the run_live caller (a foil test</text>

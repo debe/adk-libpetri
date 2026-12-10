@@ -77,6 +77,52 @@ def test_folding_the_retry_loop_keeps_the_verdicts() -> None:
     assert set(folded.values()) == {"proven"}
 
 
+@requires_z3
+@pytest.mark.parametrize("inherited", [False, True], ids=["own", "inherited"])
+def test_folding_keeps_the_verdicts_for_a_resumed_run_that_retries(inherited: bool) -> None:
+    """``Wf_N_ResumeRun`` feeds the retry loop too; folded, the verdicts still agree."""
+    from dataclasses import replace
+
+    import libpetri as lp
+    from google.adk.agents import Context
+    from google.adk.events.request_input import RequestInput
+    from google.adk.workflow import START, RetryConfig, node
+
+    from adk_libpetri._spec import NetSpec
+    from adk_libpetri.workflow import proofs as P
+
+    policy = RetryConfig(max_attempts=3, initial_delay=0.01, jitter=0.0)
+
+    def review(ctx: Context):  # type: ignore[no-untyped-def]
+        if "approval" not in ctx.resume_inputs:
+            yield RequestInput(interrupt_id="approval", message="approve?")
+            return
+        yield "ok"
+
+    child = node(review, rerun_on_resume=True, retry_config=None if inherited else policy)
+    wf = Workflow(name="w", edges=[(START, child)], retry_config=policy if inherited else None)
+    cw = compile_workflow(wf, interruptible=["review"])
+    assert {"Wf_review_ResumeRun", "Wf_review_Retry"} <= set(cw.spec.transition_names)
+    folded = {p.label: p.result.verdict for p in verify_workflow(cw, k=1)}
+    # As verify_workflow does for interrupts: safety on the match-free net.
+    spec = cw.spec
+    spec = NetSpec(
+        spec.name,
+        tuple(replace(t, match=None) for t in spec.transitions),
+        spec.extra_places,
+        spec.ports,
+        spec.membership,
+    )
+    net = spec.build(cw.actions(P._StructuralScope()))
+    suffix = " [on the match-free over-approximation]"
+    unfolded = {
+        label + suffix: lp.verify(net, prop, **P._options(cw, 1, False, True)).verdict
+        for label, prop in {**P.workflow_properties(cw), **P.route_coverage(cw)}.items()
+    }
+    assert unfolded == folded
+    assert set(folded.values()) == {"proven"}
+
+
 def test_terminal_nodes_keep_their_last_output_and_two_with_output_conflict() -> None:
     cw = compile_workflow(samples.fan_join())
     (end,) = cw.terminal_nodes

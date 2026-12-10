@@ -128,6 +128,42 @@ def test_the_release_net_proves_over_two_overlapping_turns() -> None:
     )
 
 
+def _release_with_count(k: int) -> dict[str, Any]:
+    data = yaml.safe_load(RELEASE.read_text())
+    data["prove"]["claims"] = [
+        "deadlock_free",
+        {"quiescent_count": {"places": ["eventOut"], "min": k, "max": k}},
+    ]
+    return data
+
+
+@pytest.mark.parametrize("k", (1, 2, 3))
+def test_release_counts_all_answers_at_rest(k: int) -> None:
+    data = _release_with_count(k)
+    bp = parse_blueprint(data["name"], body(data), nodes=nodes_of(data))
+    deadlock, count = verify_blueprint(bp, k=k)
+    assert deadlock.proven, deadlock.result.report
+    assert count.proven, count.result.report
+    order = "the first turn only" if k == 1 else "each input after the previous release"
+    assert order in count.scope, count.scope
+    assert "at rest of the whole modeled run" in count.scope, count.scope
+
+
+def test_release_with_a_dropped_answer_is_deadlock_free_but_undercounts() -> None:
+    data = _release_with_count(2)
+    data["transitions"]["Rel_Drop"] = {"in": ["guarded"]}
+    bp = parse_blueprint(data["name"], body(data), nodes=nodes_of(data))
+    deadlock, count = verify_blueprint(bp, k=2)
+    assert deadlock.proven, deadlock.result.report
+    result = count.result
+    assert count.violated, result.report
+    fires, markings = result.counterexample_transitions, result.counterexample_trace
+    assert result.counterexample_confirmed and fires and markings, result.report
+    assert len(markings) == len(fires) + 1, result.report
+    assert "Rel_Drop" in fires, result.report
+    assert markings[-1].get("eventOut", 0) < 2, result.report
+
+
 def test_a_turn_that_may_never_release_keeps_the_next_from_coming() -> None:
     data = yaml.safe_load(RELEASE.read_text())
     # A second way to fork the response, with no release: the free choice

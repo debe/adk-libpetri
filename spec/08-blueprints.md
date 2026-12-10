@@ -145,9 +145,13 @@ config; ADK's loader builds it and the node serves it under the stock
   prints each claim's verdict in declaration order, exits nonzero on a
   violated or unknown claim, and with `--recursive` also checks each
   mounted child's own `prove:`. Both take a `PetriWorkflow` YAML too
-  (`check` compiles it, `verify` runs `verify_workflow`). JSON retains native
-  contract evidence; only a confirmed ordered witness is a replay.
-  Every `--json` payload carries `"format": 1`;
+  (`check` compiles it, `verify` runs `verify_workflow`). Every `--json`
+  payload carries `"format": 1`. `verify` adds `count_range` and `waived_by`
+  only for `quiescent_count` (`null` max means infinity), and `contract`
+  only for a contract claim (native route, graph status and all violations).
+  `contract.witness` indexes the first confirmed ordered violation, or is
+  `null`; a contract claim's `fires` and `markings` are empty without that
+  witness. See [CLI proof reports](../python/README.md#proof-reports).
   `--version` prints the adk-libpetri, google-adk and libpetri versions.
 - **NET-013** `adk_libpetri/net/schema.json` is a JSON Schema for the format,
   and every sample blueprint validates against it. `AUTHORING.md` is

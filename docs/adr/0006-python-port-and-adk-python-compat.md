@@ -2,14 +2,12 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-06
-- **Scope:** Python `0.1.0`. google-adk `2.15.1` (pinned `~=2.15.1`; first
-  written against `2.11.0`), google-genai
-  `>=2.19` (resolved transitively, `2.28.0` at the time of writing), libpetri-py
-  `>=8.2,<9` (7.2 was the first release with the Python event-store protocol, token
-  capture, the stepped clock and `action_on_loop`, see below; 8.2 is the floor
-  because `verify` relies on its name-blind fallback (NU-050) for
-  `budget_places`: an unknown for a name-blind proven on a net with a key-place
-  drain, and a name-aware check of a name-blind violated).
+- **Scope:** Python port (introduced in `0.1.0`, first written against ADK
+  `2.11.0`). Current: `google-adk~=2.16.0` and `libpetri>=8.3.1,<9`.
+  ADK allows `google-genai>=2.34,<4` (transitive; `3.9.0` resolved in the
+  2.16.0 re-check). google-genai 3 defaults to `httpx2`, which respx does not
+  mock; `tests/demos/test_direct_genai_llm.py` sets
+  `GOOGLE_GENAI_HTTP_CLIENT=httpx`.
 
 ## Context
 
@@ -61,7 +59,7 @@ transitions therefore hop to the caller's loop and use exactly this, so every
 ADK node keeps ADK's session, plugin and tracing behaviour.
 
 **S5, PetriAgent as a pydantic `BaseAgent`.** Non-field state goes in
-`PrivateAttr`s. A `BaseAgent` root still runs on ADK 2.12's legacy agent path
+`PrivateAttr`s. A `BaseAgent` root still runs on ADK 2.16's legacy agent path
 (`run_async(InvocationContext)`), which has no node `Context` and no event
 queue. That is fine for `PetriAgent`, whose net emits its own events, but not
 for a compiled workflow, which needs to run child nodes. So the compiled
@@ -105,6 +103,10 @@ interim egress shim (an appended `Runner_EgressPublish` transition) stood in
 for item 1; it was removed when the floor moved to 7.2, and with it the
 real-time stand-ins for the stepped-clock tests.
 
+The later 8.2 minimum was for the NU-050 name-blind fallback that `verify`
+uses with `budget_places`: an unknown for a name-blind proven on a net with
+a key-place drain, and a name-aware check of a name-blind violated.
+
 ## The touched ADK surface
 
 - `google.adk.agents`: `BaseAgent`, `InvocationContext`, `RunConfig`,
@@ -117,7 +119,7 @@ real-time stand-ins for the stepped-clock tests.
 - `google.adk.workflow`: `Workflow`, `BaseNode`, `FunctionNode`, `JoinNode`,
   `DEFAULT_ROUTE`, `RetryConfig`, `NodeTimeoutError`, `START`
   (`_base_node`), `Workflow.graph` (`nodes`, `edges`, `Edge.route`)
-- **Private, pinned by the `~=2.15.1` range**, each listed and checked by
+- **Private, pinned by the `~=2.16.0` range**, each listed and checked by
   `python/tests/test_adk_seams.py` (the authoritative list; the port reads
   them directly, never through `getattr` with a default, so a rename fails
   loudly): `Context._run_node_internal`,
@@ -126,7 +128,10 @@ real-time stand-ins for the stepped-clock tests.
   `BaseNode._requires_all_predecessors`, `FunctionNode._sig`, (2.12)
   `workflow._tool_node._ToolNode` and `_get_tool_auth_config`, and (2.13)
   `BaseNode._iter_static_children`, which `NetNodeBase` overrides so that
-  `Runner.close()` closes the toolsets of the agents a net runs.
+  `Runner.close()` closes the toolsets of the agents a net runs, and (2.16)
+  `Context._workflow_scheduler`, `_dynamic_node_scheduler.DynamicNodeScheduler`
+  (`_state`), `DynamicNodeState` and its `snapshot_counters` /
+  `reset_for_retry`, for the retry rewind of dynamic children.
 
 ## Behaviour claims to re-check on every bump
 
@@ -178,6 +183,34 @@ compiled) and must be re-read in `workflow/_workflow.py` and `_graph.py`:
   exception matching by class name over the MRO; since 2.14
   `WorkflowConfigurationError` and `WorkflowInvariantError` are never
   retried, which the net inherits by calling `_should_retry_node`;
+- in 2.16, `Workflow.retry_config` is frozen and static children inherit
+  the workflow's policy unless they declare their own. ADK copies the
+  inheriting nodes into `Workflow.graph`; the compiler uses that graph, not
+  `edges`. Explicit `PetriWorkflow` YAML passes its authored policy when
+  constructing the native workflow. The net owns ordinary static-child
+  retries. Nested workflows and net nodes keep their own timeouts and retries
+  of raised errors with ADK. `NodeRunner` returns a child failure set on
+  `ctx.error` without restarting the workflow. Transfer-capable agents also
+  leave retries with ADK: a transfer target runs with its own policy, not the
+  source's. `NodeRunner.run` restarts `attempt_count` at 1 on a resume and
+  passes the same `resume_inputs` to every attempt; `Wf_<node>_ResumeRun`
+  retries the same way. Before retrying a node whose dynamic child failed
+  (`DynamicNodeFailError`), `NodeRunner` rewinds the node's dynamic-child
+  counters (`DynamicNodeState.snapshot_counters` and `reset_for_retry`,
+  reached through `Context._workflow_scheduler`); after the node's own error
+  it keeps them. The compiled `_run_node` does the same on the invocation's
+  loop, telling the two apart by the reported `error_node_path`. The
+  counters, and the replay that serves a finished child again, belong to the
+  context's `DynamicNodeScheduler`: a parent `Workflow`'s, or, as
+  `Workflow._run_impl` installs one, one `PetriWorkflow._run_impl` installs
+  for the turn when there is none (a workflow run as an agent's tool). A parent hands
+  its policy to a nested node through `model_copy(update={"retry_config":
+  ...})` (`Workflow._graph_with_retry_config`, `_with_retry_config`);
+  `PetriWorkflow.model_copy` compiles such a copy anew from
+  `Workflow.model_copy` of its source. This is static-child retry parity,
+  not event replay, a net rebuild on assignment in place, or translation of
+  the source root timeout by `from_compiled`
+  (`tests/workflow/test_adk_2_16_parity.py`);
 - a node interrupts by construction when it is a `FunctionNode` with
   `auth_config` or (2.12) `require_confirmation`, a `_ToolNode` whose tool
   requires confirmation or carries an auth config, or an `LlmAgent` with a
@@ -190,6 +223,9 @@ compiled) and must be re-read in `workflow/_workflow.py` and `_graph.py`:
   node path (`runners.py`, `run_async`);
 - `Runner.run` (sync) creates a loop per call;
 - `GeminiLlmConnection.receive` forwards voice activity;
+- ADK 2.16 isolates the request config and tools passed to the stock live
+  `before_model_callback`. The independent BIDI bridge pumps frames through
+  its own `LiveConnection`; it does not run ADK's live callback path.
 - ADK's transfer resolution falls back to `root_agent.find_agent`;
 - the web UI seams `adk-libpetri web` uses (the duck-typed `graph` field,
   `NestedAgentLoader`'s listing and load hooks,
@@ -200,8 +236,9 @@ compiled) and must be re-read in `workflow/_workflow.py` and `_graph.py`:
 
 ## Re-check procedure
 
-1. `pip download google-adk==<old> google-adk==<new> --no-deps -d /tmp/adk`,
-   unzip both and `diff -rq` the two `google/adk` trees.
+1. Run `python -m pip download --only-binary=:all: --no-deps 'google-adk==VERSION' -d /tmp/adk`
+   separately for the old and new releases. Extract each wheel to its own
+   directory and `diff -rq` the two `google/adk` trees.
 2. Intersect the diff with the touched surface above; read every hit for
    behaviour, not only for signatures.
 3. `pytest -k foil` (the ADK-only foils green-lock ADK's current behaviour; a

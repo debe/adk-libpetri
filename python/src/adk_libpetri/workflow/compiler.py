@@ -32,20 +32,32 @@ Translation (``N`` a node, places named ``wf/N/...``):
   "multiple terminal outputs" error), which a proof can show unreachable.
 * **parallel worker** -- one transition, retry policy included: ADK retries
   each failed item in place, and never the worker for an item's failure (ADK
-  2.14), so the net compiles no retry loop for it.
-* **retry_config** -- a retry loop: a failed attempt ``i`` lands on
+  2.14), so the net compiles no retry loop for it. A nested ``Workflow``, a
+  nested net node (``PetriWorkflow``, ``PetriNet``) and an agent that can
+  transfer also keep their policy with ADK (reported ``opaque``): ADK
+  retries a nested workflow's static children in place, a net node's own
+  raised errors, and each transfer hop under that agent's own policy.
+* **retry_config** -- a node's own policy, or for a static child without one
+  the workflow's (ADK's effective graph), becomes a retry loop on any node
+  not kept with ADK above: a failed attempt ``i`` lands on
   ``wf/N/retryI``, whose timed ``Wf_N_BackoffI`` (ADK's delay for attempt
   ``i``, without its random jitter) moves it to ``wf/N/again``, where
   ``Wf_N_Retry`` runs the next attempt. The node stays busy through the
   backoff, as under ADK's retry loop. One retry transition, not one per
-  attempt, keeps the proofs flat in the number of attempts. Every attempt is the same ADK run (same
-  node path) and sees its ``ctx.attempt_count``; whether to retry is ADK's
-  own ``_should_retry_node``.
+  attempt, keeps the proofs flat in the number of attempts. Every attempt is
+  the same ADK run (same node path) and sees its ``ctx.attempt_count``;
+  whether to retry is ADK's
+  own ``_should_retry_node``. A resumed run retries the same way: its
+  attempts count from 1 again and each gets the same answers, as ADK's node
+  runner does on a resume. When a dynamic child's error propagates out of
+  the node, the retry first rewinds the node's dynamic-child run counters,
+  as ADK does, so finished children are replayed.
 * **timeout** -- left on the node: ADK's node runner enforces it per attempt.
 * **max_concurrency** -- a seeded ``wf/concurrency`` permit place.
 * **RequestInput** (opt-in per node: ``interruptible``) -- the run parks on
   ``wf/parked``; the next turn's function response arrives on ``wf/resumeIn``
-  and a ν-join on the interrupt id resumes the node.
+  and a ν-join on the interrupt id resumes the node (``Wf_N_ResumeRun``, which
+  retries like ``Wf_N_Run``).
 * **conditional cycles** -- kept; ``back_edge_budget={(a, b): K}`` routes the
   edge through a budget place with the reask-budget motif (ADR 0007), which
   makes termination provable.
@@ -67,16 +79,18 @@ import inspect
 import itertools
 import textwrap
 import threading
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
+from google.adk.agents import BaseAgent
 from google.adk.events.event import Event
 from google.adk.workflow import DEFAULT_ROUTE, Workflow
 from google.adk.workflow._base_node import START, BaseNode
 
 from .. import colours as C
 from .._aio import on_future
+from .._net_node import NetNodeBase
 from .._spec import (
     Action,
     Ctx,
@@ -317,6 +331,18 @@ class CompiledWorkflow:
     budgets: dict[tuple[str, str], int]
     _plans: dict[str, _NodePlan] = field(init=False, repr=False)
     _multi_route: MultiRoute = field(init=False, repr=False)
+    _state: StateMode = field(init=False, repr=False)
+
+    def _recompiled(self, workflow: Workflow) -> CompiledWorkflow:
+        """``workflow`` (a copy of :attr:`workflow`, say with another
+        ``retry_config``) compiled with the options this one was compiled with."""
+        return compile_workflow(
+            workflow,
+            interruptible=self.interruptible_nodes,
+            back_edge_budget=self.budgets,
+            multi_route=self._multi_route,
+            state=self._state,
+        )
 
     @property
     def name(self) -> str:
@@ -480,6 +506,7 @@ def compile_workflow(
     )
     compiled._plans = plans
     compiled._multi_route = multi_route
+    compiled._state = state
     return compiled
 
 
@@ -494,6 +521,10 @@ def _retry_plan(node: BaseNode, report: TranslationReport) -> tuple[int, list[in
         _item_retries(node, report)
         return 1, []
     if rc is None:
+        return 1, []
+    reason = _adk_retry_boundary(node)
+    if reason is not None:
+        report.add("opaque", node.name, reason)
         return 1, []
     attempts = _attempts(rc)
     initial = rc.initial_delay if rc.initial_delay is not None else 1.0
@@ -521,6 +552,18 @@ def _retry_plan(node: BaseNode, report: TranslationReport) -> tuple[int, list[in
             f"retry jitter {jitter} dropped: each backoff waits ADK's undrawn delay",
         )
     return attempts, delays
+
+
+def _adk_retry_boundary(node: BaseNode) -> str | None:
+    if isinstance(node, Workflow):
+        return "retry_config left on the nested Workflow: ADK retries its static children in place"
+    if isinstance(node, NetNodeBase):
+        # Its NodeRunner distinguishes raised errors from a child's returned context error.
+        return "retry_config left on the nested net: ADK does not retry propagated child errors"
+    if isinstance(node, BaseAgent) and (node.sub_agents or node.parent_agent is not None):
+        # ADK may return the context of a later hop, not the agent the net scheduled.
+        return "retry_config left on the transfer-capable agent: ADK applies each hop's own policy"
+    return None
 
 
 def _delegates_item_retry(node: BaseNode) -> bool:
@@ -568,14 +611,18 @@ def _with_attempt(node: BaseNode, attempt: int) -> BaseNode:
 
     ADK's dynamic node runner always starts a run at attempt 1; the net owns
     the retry, so the copy sets the attempt on its context before the node's
-    own body runs (``ctx.attempt_count``, as under ADK's own retry loop). A
-    parallel worker keeps its retry policy (:func:`_delegates_item_retry`):
-    since ADK 2.14 even a ``retry_config=None`` update moves onto its item
-    node and clears the per-item policy.
+    own body runs (``ctx.attempt_count``, as under ADK's own retry loop).
+    Nested workflows, net nodes, transfer-capable agents and parallel workers
+    keep their policies with ADK. Clearing a ``Workflow`` or worker's policy
+    would clear it on inheriting static children or on the item node, too.
     """
     from google.adk.utils.context_utils import Aclosing
 
-    if node.retry_config is None or _delegates_item_retry(node):
+    if (
+        node.retry_config is None
+        or _adk_retry_boundary(node) is not None
+        or _delegates_item_retry(node)
+    ):
         copy = node.model_copy()
     else:
         copy = node.model_copy(update={"retry_config": None})
@@ -1120,7 +1167,7 @@ def _build_spec(
                 TransitionSpec(
                     f"Wf_{n}_ResumeRun",
                     (one(_resume(n)), *common_in),
-                    _node_output(n, p, plans, budgets, give_back),
+                    _node_output(n, p, plans, budgets, give_back, first_retry),
                     inhibitors=(FAILED,),
                     resets=own,
                 )
@@ -1394,6 +1441,16 @@ class _Outcome:
     error: BaseException | None = None
     error_node_path: str = ""
     branch: str | None = None
+    retry: bool = False
+    """The error is to be retried by the net."""
+
+
+def _dynamic_state(ctx: Any) -> Any:
+    """The invocation's dynamic-node state (ADK's run counters), if any."""
+    from google.adk.workflow._dynamic_node_scheduler import DynamicNodeScheduler
+
+    scheduler = ctx._workflow_scheduler
+    return scheduler._state if isinstance(scheduler, DynamicNodeScheduler) else None
 
 
 def _error_code(err: BaseException) -> str:
@@ -1408,7 +1465,19 @@ async def _run_node(
     run_id: str,
     use_as_output: bool,
     resume_inputs: dict[str, Any] | None = None,
+    retry_if: Callable[[BaseException], bool] | None = None,
 ) -> _Outcome:
+    """Run ``node`` once, as ADK's node runner runs one attempt.
+
+    With ``retry_if``, an attempt that fails with an error it accepts is
+    retried by the net. When the error came from one of the node's dynamic
+    children (``ctx.run_node``), the children's run counters go back to where
+    this attempt began, as ADK's ``NodeRunner`` does for a
+    ``DynamicNodeFailError``: the next attempt replays the children this one
+    completed and runs the failed one again under the same path. An error the
+    node raised itself keeps the counters, as in ADK, so the next attempt runs
+    its children anew. This runs on the invocation's loop, which owns them.
+    """
     ctx = scope.ctx
     if ctx is None:
         raise RuntimeError("compiled workflow node ran outside a turn (no TurnScope)")
@@ -1416,6 +1485,27 @@ async def _run_node(
         # ADK allows one delegate per non-Workflow parent; a terminal node can
         # run several times in one run, and its last output is the one kept.
         ctx._output_delegated = False
+    path = f"{ctx.node_path}/{node.name}@{run_id}"
+    state = _dynamic_state(ctx) if retry_if is not None else None
+    snapshot = state.snapshot_counters(path) if state is not None else None
+    outcome = await _run_attempt(ctx, node, token, run_id, use_as_output, resume_inputs, path)
+    if retry_if is not None and outcome.error is not None and retry_if(outcome.error):
+        # The node runner reports a dynamic child's failure under the child's path.
+        if state is not None and snapshot is not None and outcome.error_node_path != path:
+            state.reset_for_retry(path, snapshot)
+        outcome = replace(outcome, retry=True)
+    return outcome
+
+
+async def _run_attempt(
+    ctx: Any,
+    node: BaseNode,
+    token: WfToken,
+    run_id: str,
+    use_as_output: bool,
+    resume_inputs: dict[str, Any] | None,
+    path: str,
+) -> _Outcome:
     try:
         child = await ctx._run_node_internal(
             node,
@@ -1429,7 +1519,7 @@ async def _run_node(
             skip_run_id_validation=True,
         )
     except Exception as err:
-        return _Outcome(error=err, error_node_path=f"{ctx.node_path}/{node.name}@{run_id}")
+        return _Outcome(error=err, error_node_path=path)
     return _Outcome(
         output=child.output,
         route=child.route,
@@ -1505,6 +1595,7 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                     r = ctx.input(_again(n))
                     token, run_id = r.trigger, r.run_id  # the same ADK run, one attempt on
                     attempt = r.attempt + 1
+                    resume_inputs = r.resume_inputs  # a resumed run retries with its answers
                 elif resume:
                     rt = ctx.input(_resume(n))
                     token = rt.parked.trigger
@@ -1538,8 +1629,21 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                 if resume and not p.node.rerun_on_resume:
                     outcome = _Outcome(output=next(iter(resume_inputs.values())))  # type: ignore[union-attr]
                 else:
+                    retry_if = (
+                        (lambda err, a=attempt: _should_retry(p.node, err, a))
+                        if attempt < p.attempts
+                        else None
+                    )
                     run = scope.run(
-                        _run_node(scope, execs[attempt], token, run_id, p.terminal, resume_inputs)
+                        _run_node(
+                            scope,
+                            execs[attempt],
+                            token,
+                            run_id,
+                            p.terminal,
+                            resume_inputs,
+                            retry_if,
+                        )
                     )
                     try:
                         outcome = await on_future(run)
@@ -1549,13 +1653,8 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                 if turn != scope.live:
                     give_back()  # its turn was aborted meanwhile: no output
                     return
-                if (
-                    not resume
-                    and attempt < p.attempts
-                    and outcome.error is not None
-                    and _should_retry(p.node, outcome.error, attempt)
-                ):
-                    ctx.output(_retry(n, attempt), Retry(token, run_id, attempt))
+                if outcome.retry:
+                    ctx.output(_retry(n, attempt), Retry(token, run_id, attempt, resume_inputs))
                     return
                 give_back()
                 _route_outcome(ctx, n, p, plans, budgets, token, run_id, outcome, cw._multi_route)

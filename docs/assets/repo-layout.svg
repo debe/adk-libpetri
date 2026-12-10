@@ -3,10 +3,9 @@
   <desc id="layout-desc">The python and java ports sit beside the language-neutral spec directory. Java's SpecFixturesTest writes spec/fixtures/nets with -Dspec.fixtures.write=true and golden-checks it otherwise; Python's tests/conformance golden-checks the same nine stock-subnet fixtures. typescript and rust are planned ports with no directory yet. Change a stock subnet in both ports, regenerate, commit.</desc>
   <!-- Intended display width: 860 px (1:1). Styles follow docs/assets/diagram-legend.svg
        (component boxes: grey = port, yellow = spec; solid = writes, dashed = golden check).
-       Facts: java/pom.xml (0.4.0, release 25, google-adk 1.10.1, libpetri 8.0.0),
-       python/pyproject.toml (0.1.0, >=3.11, google-adk~=2.11.0, libpetri>=7.2,<8),
+       Manifests: java/pom.xml and python/pyproject.toml.
        java/src/test/.../spec/SpecFixturesTest.java, python/tests/conformance/test_net_fixtures.py,
-       spec/fixtures/nets/*.json. Neither artifact is published yet and no tag exists. -->
+       spec/fixtures/nets/*.json. -->
   <style>
     svg { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
     .bg { fill: #ffffff; stroke: #d0d7de; }
@@ -37,8 +36,8 @@
   <text class="dir" x="34" y="66">python/</text>
   <rect class="badge" x="270" y="52" width="128" height="20" rx="10"/>
   <text class="name" x="334" y="66" text-anchor="middle">tag python/v…</text>
-  <text class="btext" x="34" y="88"><tspan class="name">adk-libpetri</tspan> 0.1.0 (not yet on PyPI)</text>
-  <text class="btext" x="34" y="106">Python 3.11+ · ADK Python 2.11 · libpetri-py ≥7.2,&lt;8</text>
+  <text class="btext" x="34" y="88"><tspan class="name">adk-libpetri</tspan> (PyPI)</text>
+  <text class="btext" x="34" y="106">Python 3.11+ · Google ADK · libpetri (Rust runtime)</text>
   <text class="btext" x="34" y="126">same packages, plus <tspan class="name">workflow/</tspan> and <tspan class="name">net/</tspan></text>
 
   <!-- java/ -->
@@ -46,8 +45,8 @@
   <text class="dir" x="464" y="66">java/</text>
   <rect class="badge" x="714" y="52" width="114" height="20" rx="10"/>
   <text class="name" x="771" y="66" text-anchor="middle">tag java/v…</text>
-  <text class="btext" x="464" y="88"><tspan class="name">org.libpetri:adk-libpetri</tspan> 0.4.0 (not yet published)</text>
-  <text class="btext" x="464" y="106">Java 25 · ADK Java 1.10.1 · libpetri 8.0.0</text>
+  <text class="btext" x="464" y="88"><tspan class="name">org.libpetri:adk-libpetri</tspan></text>
+  <text class="btext" x="464" y="106">Java 25 · Google ADK · libpetri</text>
   <text class="name" x="464" y="126">colours · bridge · subnet · runner · verify</text>
 
   <!-- arrows between the ports and spec/ -->
