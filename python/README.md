@@ -19,16 +19,14 @@ The design, the commitments and the Java port live in the
 ## Install
 
 ```bash
-pip install 'adk-libpetri==2.0.0'
+pip install 'adk-libpetri==2.1.0'
 ```
 
 Versioning follows semver from 1.0 (see the
 [CHANGELOG](https://github.com/debe/adk-libpetri/blob/main/CHANGELOG.md)).
 
-Python 3.11+. The published 2.0.0 wheel uses `google-adk~=2.15.1`. This source
-tree (`pip install .` from `python/`) uses `google-adk~=2.16.0` and
-`libpetri>=8.3.1,<9`. Proofs need a `z3` binary (4.8+) on `PATH` or named by
-`LIBPETRI_Z3`; the runtime does not.
+Python 3.11+. Pulls `google-adk~=2.16.0` and `libpetri>=8.3.1,<9`. Proofs need
+a `z3` binary (4.8+) on `PATH` or named by `LIBPETRI_Z3`; the runtime does not.
 
 ## Three ways in
 
