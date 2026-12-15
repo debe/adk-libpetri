@@ -338,6 +338,23 @@ native 40.9 ± 1.3 µs / 437 ± 12 µs; compiled 118 ± 11 µs / 655 ± 27 µs
 to 2.5 ms on a busy machine). Per later turn +16 µs (10 to 21), +14 KB.
 Numbers and readings in ADR 0014. Raw: scratchpad bench6-wf, bench7-wf.
 
+## CI on 2f7046d: red, two timing classes
+- java: `PetriWorkflowParityTest` read the net's marking as the turn
+  ended; `PetriRunner_DrainEventOut` takes the end marker in a firing of
+  its own, so the snapshot could still hold `eventOut` (reproduced on one
+  CPU: old test failed 3 of 4 runs). `isQuiescent` is an unsynchronised
+  hint and was not enough (the quiescence-only fix still failed 3 of 4).
+  Every marking read in the class now goes through `restingMarking`, which
+  waits for the drain itself (an empty `EVENT_OUT`, nothing in flight);
+  any other leftover stays visible. 6 of 6 on one CPU. The PetriAgent
+  tests already poll and leave out `EVENT_OUT`.
+- python 3.14: the Pattern A foil's "fast wins" had a 100 ms margin (20 ms
+  against 120 ms) that a loaded runner overran. Not this push's change (the
+  pin resolved to 2.16.1 on the previous green run too). The race triple
+  is now 0.02 / 0.40 / 0.80 in the foil, the demo and the YAML race agent.
+- The one-carrier surefire run moved into a profile active when `test` is
+  unset, so `-Dtest=X` runs only X again.
+
 ## Checklist
 - [x] Memory updated (working mode)
 - [x] PRs #2-#8 closed (as `debe`, with the engineer's permission; gh switched back)

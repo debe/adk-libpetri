@@ -30,6 +30,8 @@ import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.libpetri.adk.colours.AdkColours;
+import org.libpetri.adk.runner.PetriRunner;
 import org.libpetri.adk.runner.SessionKey;
 
 /**
@@ -156,11 +158,33 @@ class PetriWorkflowParityTest {
         }
         assertThat(petri.runner(key).orElseThrow()).isSameInstanceAs(runner);
         // At rest after three turns: the permit home, every node idle, nothing else.
-        var marking = runner.snapshot().marking();
+        var marking = restingMarking(runner);
         assertThat(marking.keySet()).containsExactly(
                 "turnPermit", "wf/quiet", "wf/greet/idle", "wf/shout/idle");
         petri.close(key);
         assertThat(petri.runner(key)).isEmpty();
+    }
+
+    /**
+     * The runner's marking once the turn's end has settled. A turn ends on
+     * its end marker, which {@code PetriRunner_DrainEventOut} takes off
+     * {@code EVENT_OUT} in a firing of its own, so a snapshot taken as the
+     * turn ends may still hold it (and {@code isQuiescent}, an unsynchronised
+     * hint, may already say so). Waits for that firing only: any other token
+     * left over stays in the marking returned.
+     */
+    private static Map<String, ?> restingMarking(PetriRunner runner) {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (true) {
+            var snapshot = runner.snapshot();
+            var marking = snapshot.marking();
+            boolean drained = marking.getOrDefault(AdkColours.EVENT_OUT.name(), List.of()).isEmpty();
+            if (drained && !snapshot.actionInFlight()) return marking;
+            if (System.nanoTime() > deadline) {
+                throw new AssertionError("the end marker was never drained: " + marking.keySet());
+            }
+            Thread.onSpinWait();
+        }
     }
 
     /** One turn's events and its error, if it failed. */
@@ -214,7 +238,7 @@ class PetriWorkflowParityTest {
         assertThat(petriError).hasMessageThat().isEqualTo(nativeError.getMessage());
         assertThat(petriTurns.get(1).error()).isNull();
         assertThat(petriTurns.get(1).traces().get(1).output()).isEqualTo("HELLO BOB");
-        var marking = petri.runner(new SessionKey("app", "u", "s")).orElseThrow().snapshot().marking();
+        var marking = restingMarking(petri.runner(new SessionKey("app", "u", "s")).orElseThrow());
         assertThat(marking.keySet()).containsExactly(
                 "turnPermit", "wf/quiet", "wf/greet/idle", "wf/shout/idle");
     }
@@ -375,7 +399,7 @@ class PetriWorkflowParityTest {
         assertThat(next.stream().map(e -> e.output().orElse(null)).toList())
                 .containsExactly("hello bob", "HELLO BOB").inOrder();
         assertThat(interrupted.get(5, TimeUnit.SECONDS)).isTrue();
-        var marking = petri.runner(new SessionKey("app", "u", "s")).orElseThrow().snapshot().marking();
+        var marking = restingMarking(petri.runner(new SessionKey("app", "u", "s")).orElseThrow());
         assertThat(marking.keySet()).containsExactly(
                 "turnPermit", "wf/quiet", "wf/greet/idle", "wf/shout/idle");
     }
@@ -405,7 +429,7 @@ class PetriWorkflowParityTest {
         assertThrows(WorkflowCompiler.NotInterruptibleException.class,
                 () -> r.runAsync("u", "s", user("ada"), RunConfig.builder().build()).toList().timeout(10, TimeUnit.SECONDS).blockingGet());
         var key = new SessionKey("app", "u", "s");
-        var before = petri.runner(key).orElseThrow().snapshot().marking();
+        var before = restingMarking(petri.runner(key).orElseThrow());
 
         var answer = Content.builder().role("user").parts(List.of(Part.builder()
                 .functionResponse(com.google.genai.types.FunctionResponse.builder()
@@ -415,7 +439,7 @@ class PetriWorkflowParityTest {
                 () -> r.runAsync("u", "s", answer, RunConfig.builder().build()).toList().timeout(10, TimeUnit.SECONDS).blockingGet());
         assertThat(error).isInstanceOf(UnsupportedOperationException.class);
         assertThat(error).hasMessageThat().contains("cannot be resumed");
-        assertThat(petri.runner(key).orElseThrow().snapshot().marking()).isEqualTo(before);
+        assertThat(restingMarking(petri.runner(key).orElseThrow())).isEqualTo(before);
     }
 
     /** The events of a turn, then of a resume of its invocation by id, and the session's events after. */

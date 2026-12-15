@@ -205,29 +205,46 @@
                         <exclude>**/jmh_generated/**</exclude>
                     </excludes>
                 </configuration>
-                <executions>
-                    <!--
-                      NetNodeBase's failure handling again on one carrier
-                      thread: there the race between a failure and the open
-                      turn's own end resolves the same way every time, which
-                      pins the handler's ordering.
-                    -->
-                    <execution>
-                        <id>one-carrier</id>
-                        <goals>
-                            <goal>test</goal>
-                        </goals>
-                        <configuration>
-                            <test>NetNodeBaseTest</test>
-                            <argLine>-Djdk.virtualThreadScheduler.parallelism=1</argLine>
-                        </configuration>
-                    </execution>
-                </executions>
             </plugin>
         </plugins>
     </build>
 
     <profiles>
+        <!--
+          NetNodeBase's failure handling again on one carrier thread: there
+          the race between a failure and the open turn's own end resolves the
+          same way every time, which pins the handler's ordering. Off when
+          -Dtest picks the tests, which this execution would override.
+        -->
+        <profile>
+            <id>one-carrier</id>
+            <activation>
+                <property>
+                    <name>!test</name>
+                </property>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>one-carrier</id>
+                                <goals>
+                                    <goal>test</goal>
+                                </goals>
+                                <configuration>
+                                    <test>NetNodeBaseTest</test>
+                                    <argLine>-Djdk.virtualThreadScheduler.parallelism=1</argLine>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
         <!--
           Release profile: source JAR, javadoc JAR, GPG signing, Central
           publishing. Mirrors libpetri's release profile (minus libpetri's

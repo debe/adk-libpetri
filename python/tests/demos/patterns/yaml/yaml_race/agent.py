@@ -6,7 +6,10 @@ import asyncio
 from dataclasses import dataclass
 from typing import Any
 
-FAST, MEDIUM, SLOW = 0.02, 0.12, 0.30
+# Wide gaps: "fast wins" must hold on a loaded CI runner, where a 20 ms
+# sleep can overrun by 100 ms; the losers are cancelled, so a passing run
+# still takes about FAST.
+FAST, MEDIUM, SLOW = 0.02, 0.40, 0.80
 FINISHED: list[str] = []
 """Branch names in completion order; a test clears it before its turn."""
 
