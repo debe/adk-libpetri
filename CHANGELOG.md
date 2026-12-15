@@ -16,6 +16,25 @@ existed.
 
 ### Java
 
+- **`PetriWorkflow` (`@Experimental`, new `workflow` package): a linear ADK
+  `Workflow` compiled into a net.** The first slice of Java's move to the
+  Python port's architecture (ADR 0014). `WorkflowCompiler.compile` turns a
+  chain of function nodes into the Python compiler's net (same place and
+  transition names); every other construct is refused with a
+  `WorkflowTranslationException` naming it. `PetriWorkflow` runs the net as
+  an ADK node (`App.rootNode`, or a child node), one long-lived net per
+  session, and gives the native run's events. Two known differences: an
+  input a node's port rejects records its error event at the workflow's
+  path, and resuming a finished invocation by id writes the workflow's
+  output once more, as an event at the workflow's path (natively ADK writes
+  nothing). Resuming a failed invocation by id reruns the net and matches
+  the native resume event for event. A run with resume inputs (answering
+  an earlier turn's input request) and an app with a `ResumabilityConfig`
+  are refused. A transition failure, during a turn or between turns,
+  discards the session's net and fails the turn open when it comes; the
+  next turn runs on a new net. `verify(k)` proves the net with Z3.
+  `runner/NetNodeBase` holds the turn logic (turn gate, end marker,
+  failure teardown) a later net node reuses.
 - **A session's turns wait for each other.** `PetriAgent` admits one turn
   per session at a time, in subscription order. ADK's `Runner` sequences a
   session's runs only per `Runner` instance and lets the next one go as soon

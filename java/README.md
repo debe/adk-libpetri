@@ -475,6 +475,14 @@ to ADK 1.10, [ADR 0011](../docs/adr/0011-adk-java-1.13.md) the move to
 move to 1.15, and [ADR 0013](../docs/adr/0013-adk-java-2.0.md) the move to
 2.0.
 
+ADK 2.0's graph API also carries the first, experimental slice of Java's
+move to the Python port's architecture: `PetriWorkflow` (package
+`workflow`, `@Experimental`) compiles a linear `Workflow` of function nodes
+into a net, runs it as an ADK node (`App.rootNode`, or a child node) and
+proves it with Z3 (`verify(k)`); every other construct is refused with a
+`WorkflowTranslationException`. See
+[ADR 0014](../docs/adr/0014-java-node-architecture.md).
+
 ## Source layout
 
 ```
@@ -501,10 +509,18 @@ src/main/java/org/libpetri/adk/
 │   ├── PetriRunner.java                   # per-session NetExecutor handle
 │   ├── PetriAgent.java                    # normal, SSE, and live BaseAgent adapter
 │   ├── BidiPetriAgent.java                # Live/BIDI pump behind PetriAgent.Builder.live
+│   ├── CallerContent.java                 # package-private caller-content checks (PetriAgent, live bridge)
+│   ├── NetNodeBase.java                   # turn logic of a net run as an ADK node (experimental)
 │   ├── LiveConnection.java                # genai Live server-message boundary
 │   ├── SessionExecutorRegistry.java       # lazy Map<SessionKey, PetriRunner>
 │   ├── SessionCheckpointStore.java        # drain-then-save checkpoints for resumeFrom (experimental)
 │   └── SessionKey.java                    # (appName, userId, sessionId)
+├── workflow/                              # compiled linear Workflows (experimental, ADR 0014)
+│   ├── WorkflowCompiler.java              # linear Workflow to net; refuses every other construct
+│   ├── CompiledWorkflow.java              # source, node chain, net structure
+│   ├── PetriWorkflow.java                 # the net as an ADK node, plus verify(k)
+│   ├── TurnScope.java                     # package-private link from a session's net to the turn
+│   └── WorkflowTranslationException.java  # names each refused construct
 └── verify/AdkNetInvariants.java           # 3 structural checks + 2 SMT property factories
 ```
 

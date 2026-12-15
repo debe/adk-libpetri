@@ -29,10 +29,12 @@ Requirement -> the tests that cover it in each port. Paths are relative to
 | REG-007 | (Python only) | `runner/test_session_idle.py` |
 | VER-001..006, 008 | `verify/StockSubnetProofsTest` | `verify/test_stock_subnet_proofs.py` |
 | VER-007 | `verify/AdkNetInvariantsTest` | `verify/test_adk_net_invariants.py` |
-| WF-001 | (Python only) | `workflow/test_runtime_parity.py`, `workflow/adk_samples/*` (ADK's own samples), `workflow/test_adk_2_16_parity.py` |
-| WF-002..004, 007..009 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
+| WF-001 | linear graphs only: `workflow/PetriWorkflowParityTest` (events, errors, null inputs, a child workflow, a failed turn resumed by id; two known differences: a rejected input's error event sits at the workflow's path, and resuming a finished turn by id writes one more output event at the workflow's path) | `workflow/test_runtime_parity.py`, `workflow/adk_samples/*` (ADK's own samples), `workflow/test_adk_2_16_parity.py` |
+| WF-002, 008 | linear graphs only: `workflow/WorkflowCompilerTest`: arcs; every claim proven; four mutants (a second idle token, a minted permit, a start without the permit, an empty end that does not wait for idle nodes) each violate the claim their guard upholds; no run-id, resume or abort coverage yet | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
+| WF-003, 004, 007 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
+| WF-009 | partial: `workflow/WorkflowCompilerTest` refuses every non-linear construct and option, but the compiler cannot see into a node's body, so it does not detect (or refuse) a node that reads session state | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` |
 | WF-005 | (Python only) | `workflow/test_compile.py`, `workflow/test_runtime_parity.py` (with `test_a_retry_rewinds_dynamic_children_only_after_a_childs_failure`), `workflow/test_adk_2_16_parity.py` (inherited and overridden retries in code and YAML, nested `PetriWorkflow` against nested `Workflow`, `node(..., retry_config=...)`) |
-| WF-011 | (Python only) | `workflow/test_turns_live.py`, `workflow/test_abort_queued_resume.py` |
+| WF-011 | partial (turn gate, a disposed turn drains, a failing net is discarded, also on a failure between turns, a failure fails the turn open when it comes, a turn waiting behind a close fails and starts no net, also when a transition fails during the close or comes between a discard and the rerun): `runner/NetNodeBaseTest`, `workflow/PetriWorkflowParityTest` | `workflow/test_turns_live.py`, `workflow/test_abort_queued_resume.py` |
 | WF-010 | (Python only) | `workflow/adk_samples/loop_config/test_petri_yaml.py` |
 | WF-006 | (Python only) | `workflow/test_runtime_parity.py::test_request_input_interrupts_and_resumes_like_adk`, the `test_*resumed_run*` cases there (retries after a resume), `workflow/test_adk_2_16_parity.py::test_a_resumed_child_retries_under_the_inherited_policy` |
 | NET-001 | (Python only) | `net/test_yaml_nets.py` |

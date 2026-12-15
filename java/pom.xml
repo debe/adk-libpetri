@@ -205,6 +205,24 @@
                         <exclude>**/jmh_generated/**</exclude>
                     </excludes>
                 </configuration>
+                <executions>
+                    <!--
+                      NetNodeBase's failure handling again on one carrier
+                      thread: there the race between a failure and the open
+                      turn's own end resolves the same way every time, which
+                      pins the handler's ordering.
+                    -->
+                    <execution>
+                        <id>one-carrier</id>
+                        <goals>
+                            <goal>test</goal>
+                        </goals>
+                        <configuration>
+                            <test>NetNodeBaseTest</test>
+                            <argLine>-Djdk.virtualThreadScheduler.parallelism=1</argLine>
+                        </configuration>
+                    </execution>
+                </executions>
             </plugin>
         </plugins>
     </build>

@@ -3,6 +3,10 @@
 `from_workflow` compiles an ADK 2 graph `Workflow` into a net whose node
 transitions run the ADK nodes through ADK's own node runner.
 
+The Java port (`PetriWorkflow`, ADR 0014) covers a linear subset so far:
+function nodes in a chain, no routes, joins, retries, interrupts or aborts.
+`coverage-matrix.md` lists what each Java test covers.
+
 - **WF-001** A compiled workflow and the native `Workflow` give the same
   final output, event authors and node paths for the same input, checked on
   ADK's own workflow samples (`tests/workflow/adk_samples`). The compiled

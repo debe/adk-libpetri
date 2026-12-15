@@ -17,7 +17,8 @@ over `LiveConnection`. There is no ADK source fork.
 The repo follows libpetri's multi-language layout: `java/` and `python/`
 (ADK Python 2.x, `adk_libpetri`), eventually `typescript/` and `rust/`. The
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
-an ADK 2 graph `Workflow` into a net. Shared contracts and the subnet
+an ADK 2 graph `Workflow` into a net; Java has its first, linear slice of
+that (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet
 structure fixtures both ports golden-check live in `spec/`.
 
 ## Build and test commands
@@ -146,10 +147,19 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   takes libpetri's `restore`, `executionScope`, `executionEnvironment`
   and `deadlineTolerance` options through `ExecutorSpec`),
   `PetriAgent` (ADK `BaseAgent` adapter, built with
-  `PetriAgent.builder(...)`), `SessionExecutorRegistry` (lazy
+  `PetriAgent.builder(...)`), `NetNodeBase` (`@Experimental`, the turn
+  logic of a net run as an ADK 2 node: turn gate, end marker, failure
+  teardown), `CallerContent` (package-private: the caller-content checks
+  `PetriAgent` and the live bridge share), `SessionExecutorRegistry` (lazy
   per-session executor map), `SessionCheckpointStore`
   (`@Experimental` drain-then-save on teardown / `resumeFrom`
   checkpoints) and `SessionKey`.
+- **`workflow/`** (`@Experimental`, linear graphs only, ADR 0014):
+  `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
+  compiler's names; every other construct refused with a
+  `WorkflowTranslationException` naming it), `CompiledWorkflow`,
+  `PetriWorkflow` (a `NetNodeBase` that runs the net as an ADK node, plus
+  `verify(k)`) and the package-private `TurnScope`.
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
   Which property is proved on which net is listed in

@@ -177,7 +177,9 @@ ADK Java's graph API mirrors ADK Python 2's: `Workflow.edges()` lists public
 child nodes through `Context.runNode`. [ADR 0011](0011-adk-java-1.13.md)
 already judged the 1.13 API enough for a Java `from_workflow` and left it as
 future work; 2.0 makes that API non-experimental, so a compiler can depend on
-it under semver.
+it under semver. [ADR 0014](0014-java-node-architecture.md) starts that
+port: the Java node architecture and its first slice, a compiled linear
+workflow.
 
 ## Next-bump procedure
 

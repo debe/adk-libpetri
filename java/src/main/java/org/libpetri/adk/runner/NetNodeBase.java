@@ -1,0 +1,399 @@
+package org.libpetri.adk.runner;
+
+import com.google.adk.agents.Context;
+import com.google.adk.events.Event;
+import com.google.adk.workflow.BaseNode;
+import com.google.adk.workflow.NodeConfig;
+import com.google.genai.types.Schema;
+import io.reactivex.rxjava3.core.Completable;
+import io.reactivex.rxjava3.core.Flowable;
+import io.reactivex.rxjava3.core.Single;
+import io.reactivex.rxjava3.disposables.CompositeDisposable;
+import java.util.Collections;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import javax.annotation.Nullable;
+import org.libpetri.adk.Experimental;
+
+/**
+ * A libpetri net that runs as an ADK 2 workflow node: one long-lived net per
+ * session, one turn per invocation (ADR 0014). The Java counterpart of the
+ * Python port's {@code NetNodeBase}.
+ *
+ * <p>A node, not a {@code BaseAgent}: ADK runs a {@code BaseAgent} root that is
+ * not an {@code LlmAgent} on its legacy path, with no node {@link Context}, and
+ * only a node context can run child nodes ({@link Context#runNode}).
+ *
+ * <p>Each session gets its own {@link PetriRunner} from {@link #newRunner}, kept
+ * in this node's own {@link SessionExecutorRegistry#strongOwned() strong-owned}
+ * registry until {@link #close(SessionKey)} or {@link #close()}: call one from a
+ * session-end hook, as with {@link PetriAgent}. A turn:
+ * <ol>
+ *   <li>waits for the session's earlier turns (the runner's turn gate);</li>
+ *   <li>sets this node as the author of the events its children send and
+ *       hands the turn's {@link Context} to the session's scope
+ *       ({@link #bind});</li>
+ *   <li>listens on the net's egress, then hands the node input, which may be
+ *       null, to {@link #inject};</li>
+ *   <li>ends on the net's end marker, the first {@link Event} on
+ *       {@code EVENT_OUT}: it completes, or fails with {@link #outcome}'s
+ *       error. An input the runner no longer accepts (a session-end hook
+ *       closed the session) fails the turn.</li>
+ * </ol>
+ *
+ * <p>A transition that fails discards the session's runner, whose marking can
+ * no longer be trusted, whenever it fails: during a turn or after its end
+ * marker. The turn open when it comes fails with it, once the session's
+ * slot is free; the runner's shutdown goes on in the background, and
+ * {@link #close()} waits for it. A turn that opens after the failure runs
+ * on the session's next runner, behind any turn that reached that runner
+ * first, unless a session-end hook was closing the session: then it fails
+ * as on a closed session.
+ *
+ * <p>The node's {@code Flowable} emits nothing: whatever the turn produces, ADK
+ * records through the children the net ran (their events, and a child run
+ * with {@code useAsOutput} gives this node its output).
+ *
+ * <p>A turn's end is observed on the orchestrator thread, inside the firing
+ * that emitted the marker, so its completion is handed on to the
+ * invocation's scheduler before ADK's own completion work runs, and the
+ * session's next turn is admitted on a thread of its own. A turn disposed
+ * before its end (a client gone, a timeout) admits the next turn only once
+ * the net has ended the disposed one, so the next turn never takes its
+ * marker; its {@link #outcome} is read all the same.
+ *
+ * <p>A net keeps its own state in its marking and does not take part in
+ * ADK's resume protocol yet, so an app with a {@code ResumabilityConfig} is
+ * refused, and so is a rerun with resume inputs (answering an earlier turn's
+ * input request; ADK resumes node roots on any app). A resume by invocation
+ * id carries no resume inputs: it reruns the node, and the net serves it as
+ * a turn.
+ *
+ * @param <S> the per-session state a subclass binds to each turn
+ */
+@Experimental
+public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
+
+    private final SessionExecutorRegistry registry = SessionExecutorRegistry.strongOwned();
+
+    /**
+     * Each runner's scope and failure watch; identity keys, dropped with the
+     * runner (a watch holds no reference to its runner).
+     */
+    private final Map<PetriRunner, Watch<S>> watches = Collections.synchronizedMap(new WeakHashMap<>());
+
+    /**
+     * Each session's latest watch: its runner's, or a discarded runner's
+     * until the rerun's runner replaces it. A session-end hook marks it
+     * closed, in constant time.
+     */
+    private final Map<SessionKey, Watch<S>> latest = new java.util.concurrent.ConcurrentHashMap<>();
+
+    /**
+     * Held while a session-end hook marks the session's watch closed, and
+     * while a rerun checks that mark and gets its runner, so a rerun either
+     * sees the close or installs a runner the close then ends.
+     */
+    private final Object closing = new Object();
+
+    /** A turn in flight: its end, and what listens for it. */
+    private record Turn(CompletableFuture<Void> ended, CompositeDisposable listening) {}
+
+    /**
+     * A runner's scope, the turn it is serving, and its discard once a
+     * transition failed on it. A failure may come at any time, during a turn
+     * or after its end marker, so it is watched for the runner's whole life,
+     * not per turn: whichever turn is open when it comes fails with it, and a
+     * turn admitted after it waits for the discard.
+     */
+    private static final class Watch<S> {
+        final S scope;
+        private final Object lock = new Object();
+        private @Nullable Turn current;                           // under lock
+        private @Nullable CompletableFuture<Boolean> discarded;  // under lock; once set, kept
+        private boolean closed;                                   // under lock: a session-end hook ran
+
+        Watch(S scope) {
+            this.scope = scope;
+        }
+
+        void markClosed() {
+            synchronized (lock) {
+                closed = true;
+            }
+        }
+
+        boolean isClosed() {
+            synchronized (lock) {
+                return closed;
+            }
+        }
+
+        boolean isDiscarding() {
+            synchronized (lock) {
+                return discarded != null;
+            }
+        }
+
+        /** Opens {@code turn}, or returns the runner's discard if a failure came first. */
+        @Nullable CompletableFuture<Boolean> enter(Turn turn) {
+            synchronized (lock) {
+                if (discarded == null) current = turn;
+                return discarded;
+            }
+        }
+
+        void leave(Turn turn) {
+            synchronized (lock) {
+                if (current == turn) current = null;
+            }
+        }
+
+        /** Records the runner's discard; false if a failure came before (one discard per runner). */
+        boolean discarding(CompletableFuture<Boolean> discard) {
+            synchronized (lock) {
+                if (discarded != null) return false;
+                discarded = discard;
+                return true;
+            }
+        }
+
+        /** The open turn; once discarding, no turn opens, so it can only clear. */
+        @Nullable Turn openTurn() {
+            synchronized (lock) {
+                return current;
+            }
+        }
+    }
+
+    /** Admits the next turn on a thread of its own. */
+    private static final Executor OFF_ORCHESTRATOR =
+            task -> Thread.ofVirtual().name("petri-turn-release").start(task);
+
+    /**
+     * Creates the node. It reruns on resume, which {@link Context#runNode}
+     * requires of every caller, and does not wait for an output.
+     */
+    protected NetNodeBase(String name, String description, NodeConfig config,
+                          @Nullable Schema inputSchema, @Nullable Schema stateSchema) {
+        super(name, description, /* rerunOnResume= */ true, /* waitForOutput= */ false,
+                config, inputSchema, /* outputSchema= */ null, stateSchema);
+    }
+
+    /** The scope a new session's runner is bound to. */
+    protected abstract S newScope();
+
+    /**
+     * Starts the session's runner, its actions bound to {@code scope}. Its
+     * failures are watched from when this returns, so the net must not fire
+     * before its first input: a failure before that reaches nobody, and the
+     * runner would serve on a marking that can no longer be trusted.
+     */
+    protected abstract PetriRunner newRunner(SessionKey key, S scope);
+
+    /**
+     * Puts the turn's node input on the net, as a token of the subclass's
+     * choosing: a node input may be null (a predecessor with no output, or
+     * {@code Context.runNode(node)}), and a place never holds null.
+     *
+     * @return the runner's {@code inject} future: {@code false} when the
+     *         runner no longer accepts input
+     */
+    protected abstract CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object nodeInput);
+
+    /** Hands the turn's context to the session's scope, before the input goes in. */
+    protected abstract void bind(S scope, Context context);
+
+    /**
+     * The turn's error, read once the net has ended the turn, or empty if it
+     * succeeded. Clears it for the next turn, and lets go of the turn's
+     * context. Called once per turn, on every path, before the next turn of
+     * the session is admitted.
+     */
+    protected abstract Optional<Throwable> outcome(S scope);
+
+    /** The key of a session's runner in this node's registry. */
+    public final SessionKey sessionKey(Context context) {
+        return SessionKey.from(context.invocationContext().session());
+    }
+
+    /** Ends a session's net. */
+    public final boolean close(SessionKey key) {
+        synchronized (closing) {
+            Watch<S> watch = latest.remove(key);
+            if (watch != null) watch.markClosed();
+        }
+        return registry.close(key);
+    }
+
+    /** Ends every session's net. */
+    @Override
+    public final void close() {
+        synchronized (closing) {
+            latest.values().forEach(Watch::markClosed);
+            latest.clear();
+        }
+        registry.closeAll();
+    }
+
+    /** The session's runner, if it has one (for tests and tools). */
+    public final Optional<PetriRunner> runner(SessionKey key) {
+        return registry.find(key);
+    }
+
+    @Override
+    public final Flowable<?> runNode(Context context, @Nullable Object nodeInput) {
+        return run(context, nodeInput, null);
+    }
+
+    /**
+     * A turn: on the session's runner, or, as a rerun after {@code failed}'s
+     * runner was discarded, on its next one unless a session-end hook ended
+     * the session meanwhile.
+     */
+    private Flowable<Object> run(Context context, @Nullable Object nodeInput, @Nullable Watch<S> failed) {
+        return Flowable.defer(() -> {
+            if (context.invocationContext().isResumable() || !context.resumeInputs().isEmpty()) {
+                return Flowable.error(new UnsupportedOperationException(
+                        "Node '" + name() + "' runs a net, which does not take part in ADK's "
+                                + "resume protocol yet: it cannot be resumed, nor run in an app "
+                                + "with a ResumabilityConfig."));
+            }
+            SessionKey key = sessionKey(context);
+            PetriRunner runner;
+            if (failed == null) {
+                runner = runnerFor(key);
+            } else {
+                synchronized (closing) {
+                    if (failed.isClosed()) return Flowable.error(closed());
+                    runner = runnerFor(key);
+                }
+            }
+            Watch<S> watch = Objects.requireNonNull(watches.get(runner), "runner without a watch");
+            return runner.turnGate.admit(release -> {
+                var turn = new Turn(new CompletableFuture<>(), new CompositeDisposable());
+                CompletableFuture<Boolean> discarded = watch.enter(turn);
+                if (discarded == null) {
+                    return turn(context, nodeInput, runner, watch, turn, release);
+                }
+                // A transition failed on this net before the turn opened: once
+                // it is discarded, run on the session's next net. A net a
+                // session-end hook closed meanwhile is not discarded, and the
+                // turn fails as on any closed session.
+                // The old gate is released once the rerun has queued on the
+                // next net, so no turn queued behind this one overtakes it.
+                return Single.fromCompletionStage(discarded)
+                        .flatMapPublisher(gone -> gone
+                                ? run(context, nodeInput, watch).doOnSubscribe(queued -> release.run())
+                                : Flowable.<Object>error(closed()))
+                        .doFinally(release::run);
+            });
+        });
+    }
+
+    private PetriRunner runnerFor(SessionKey key) {
+        return registry.getOrCreate(key, k -> {
+            var watch = new Watch<>(newScope());
+            PetriRunner started = newRunner(k, watch.scope);
+            watches.put(started, watch);
+            latest.put(k, watch);
+            watchFailures(k, started, watch);
+            return started;
+        });
+    }
+
+    /**
+     * Discards {@code runner} on its first transition failure, which leaves a
+     * marking that can no longer be trusted, and fails the turn open then.
+     * The failure arrives on the orchestrator thread, which a shutdown waits
+     * for, so the discard runs on a thread of its own; the turn ends once the
+     * session's slot is free, so the session's next run meets a new net.
+     */
+    private void watchFailures(SessionKey key, PetriRunner runner, Watch<S> watch) {
+        runner.failures().subscribe(failure -> {
+            var discard = new CompletableFuture<Boolean>();
+            if (!watch.discarding(discard)) return;
+            Optional<Turn> turn = Optional.ofNullable(watch.openTurn());
+            // The turn ends with this failure, not with the egress the discard completes.
+            turn.ifPresent(t -> t.listening().dispose());
+            Thread.ofVirtual().name("petri-discard-" + name()).start(() -> {
+                boolean gone = false;
+                try {
+                    gone = registry.discard(key, runner);
+                } finally {
+                    discard.complete(gone);
+                    turn.ifPresent(t -> t.ended().completeExceptionally(failure));
+                }
+            });
+        });
+    }
+
+    private IllegalStateException closed() {
+        return new IllegalStateException(
+                "net '" + name() + "' no longer accepts input: its session was closed");
+    }
+
+    private Flowable<Object> turn(Context context, @Nullable Object nodeInput, PetriRunner runner,
+                                  Watch<S> watch, Turn turn, Runnable release) {
+        S scope = watch.scope;
+        // Children copy the author when they start, so it is set first.
+        context.eventAuthor(name());
+        bind(scope, context);
+        // The turn's end: the net's end marker, or a transition failure
+        // (watchFailures). Subscribed before the input goes in, since the
+        // egress is hot; a failure that came first has disposed `listening`,
+        // which then disposes this subscription as it is added.
+        CompletableFuture<Void> ended = turn.ended();
+        CompositeDisposable listening = turn.listening();
+        listening.add(runner.adkEvents().firstElement().subscribe(
+                marker -> ended.complete(null),
+                ended::completeExceptionally,
+                () -> ended.completeExceptionally(new IllegalStateException(
+                        "net '" + name() + "' stopped before it ended the turn"))));
+        // The turn's outcome, read once the net has ended the turn, whether
+        // or not the turn was disposed meanwhile, and before the next turn is
+        // admitted: reading it also lets go of the turn (outcome's contract).
+        CompletableFuture<Optional<Throwable>> settled = ended.handle((ok, error) -> {
+            Optional<Throwable> outcome = outcome(scope);
+            return error != null ? Optional.of(error) : outcome;
+        });
+        // The next turn waits for this one's end, however this one finishes,
+        // and is admitted off the orchestrator thread, which may have ended
+        // this one.
+        Runnable releaseOnEnd = () -> settled.whenCompleteAsync((outcome, error) -> {
+            listening.dispose();
+            watch.leave(turn);
+            release.run();
+        }, OFF_ORCHESTRATOR);
+        CompletableFuture<Boolean> accepted;
+        try {
+            accepted = inject(runner, nodeInput);
+        } catch (RuntimeException e) {
+            listening.dispose();
+            watch.leave(turn);
+            outcome(scope);
+            release.run();
+            return Flowable.error(e);
+        }
+        accepted.whenComplete((ok, error) -> {
+            if (error != null) {
+                ended.completeExceptionally(error);
+            } else if (!Boolean.TRUE.equals(ok) && !watch.isDiscarding()) {
+                // A discard's drain refuses the input too: that turn ends
+                // with the failure, which watchFailures hands it.
+                ended.completeExceptionally(closed());
+            }
+        });
+        return Single.fromCompletionStage(settled)
+                .flatMapCompletable(outcome -> outcome
+                        .map(Completable::error)
+                        .orElseGet(Completable::complete))
+                .observeOn(context.invocationContext().scheduler())
+                .<Object>toFlowable()
+                .doFinally(releaseOnEnd::run);
+    }
+}

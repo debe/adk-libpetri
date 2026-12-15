@@ -9,11 +9,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
+import javax.annotation.Nullable;
 import org.libpetri.adk.Experimental;
 import org.libpetri.core.Token;
 import org.libpetri.runtime.TerminationReason;
@@ -148,6 +150,9 @@ public final class SessionExecutorRegistry implements AutoCloseable {
     public static final Duration DEFAULT_CHECKPOINT_TIMEOUT = Duration.ofSeconds(30);
 
     private final ConcurrentMap<SessionKey, Slot> slots = new ConcurrentHashMap<>();
+
+    /** Shutdowns of discarded runners still in progress: {@link #closeAll} waits for them. */
+    private final Set<CompletableFuture<Void>> shutdowns = ConcurrentHashMap.newKeySet();
     private final Mode mode;
     private final SessionCheckpointStore checkpoints;   // nullable
     private final Duration checkpointTimeout;
@@ -596,10 +601,18 @@ public final class SessionExecutorRegistry implements AutoCloseable {
      * goes through {@link #close(SessionKey)} so the atomic
      * {@code Live -> Closing} replacement guarantees at-most-one teardown
      * per runner — safe to call concurrently with Cleaner-driven evictions.
+     * Then waits for the shutdowns of runners discarded by identity
+     * ({@link #discard(SessionKey, PetriRunner)}), which left the map first.
      */
     public void closeAll() {
         for (SessionKey k : slots.keySet()) {
             close(k);
+        }
+        // A runner discarded by identity left the map before its shutdown
+        // ended; it is torn down by the time this returns, as every runner
+        // closed here is.
+        for (CompletableFuture<Void> shutdown : List.copyOf(shutdowns)) {
+            shutdown.join();
         }
     }
 
@@ -608,12 +621,38 @@ public final class SessionExecutorRegistry implements AutoCloseable {
         closeAll();
     }
 
+    /**
+     * {@link #discard(SessionKey)}, if {@code key} still maps to
+     * {@code runner}: a caller that found its own runner broken never tears
+     * down a successor that a later turn installed. The path it closes: a
+     * {@link #close(SessionKey)} drains the runner, a transition fails during
+     * the drain, and a turn from another ADK {@code Runner} installs a
+     * successor as the close ends, while the failure's discard waits on it.
+     *
+     * <p>Returns once the key is free; the runner's shutdown, which waits for
+     * its net to quiesce, goes on in the background, and {@link #closeAll}
+     * waits for it. It touches no
+     * checkpoint unless it discards: a later discard must not remove a
+     * successor's saved marking.
+     *
+     * @return whether {@code runner} was discarded
+     */
+    boolean discard(SessionKey key, PetriRunner runner) {
+        return end(key, false, Objects.requireNonNull(runner, "runner"));
+    }
+
     private boolean end(SessionKey key, boolean save) {
+        return end(key, save, null);
+    }
+
+    private boolean end(SessionKey key, boolean save, @Nullable PetriRunner expected) {
         Objects.requireNonNull(key, "key");
         while (true) {
             Slot slot = slots.get(key);
             if (slot == null) {
-                if (!save) removeCheckpoint(key);
+                // A plain discard removes a stale checkpoint; an identity
+                // discard leaves a successor's saved marking alone.
+                if (!save && expected == null) removeCheckpoint(key);
                 return false;
             }
             if (slot instanceof Slot.Closing closing) {
@@ -625,14 +664,37 @@ public final class SessionExecutorRegistry implements AutoCloseable {
                 continue;
             }
             var live = (Slot.Live) slot;
+            if (expected != null && live.runner() != expected) return false;
             var closing = new Slot.Closing();
             if (!slots.replace(key, live, closing)) continue;
-            try {
-                settle(key, live.runner(), closing, save);
-            } finally {
-                live.runner().shutdown();
-            }
+            // An identity discard returns once the key is free (see discard(key, runner)).
+            tearDown(key, live.runner(), closing, save, expected != null);
             return true;
+        }
+    }
+
+    /** {@link #settle}, then the runner's shutdown: inline, or in the background. */
+    private void tearDown(SessionKey key, PetriRunner runner, Slot.Closing closing,
+                          boolean save, boolean shutdownInBackground) {
+        // Registered before settle frees the key, so a closeAll that no
+        // longer sees the key still sees the shutdown.
+        CompletableFuture<Void> shutdown = shutdownInBackground ? new CompletableFuture<>() : null;
+        if (shutdown != null) shutdowns.add(shutdown);
+        try {
+            settle(key, runner, closing, save);
+        } finally {
+            if (shutdown != null) {
+                Thread.ofVirtual().name("petri-shutdown").start(() -> {
+                    try {
+                        runner.shutdown();
+                    } finally {
+                        shutdowns.remove(shutdown);
+                        shutdown.complete(null);
+                    }
+                });
+            } else {
+                runner.shutdown();
+            }
         }
     }
 

@@ -1,0 +1,210 @@
+package org.libpetri.adk.workflow;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import com.google.adk.agents.Context;
+import com.google.adk.agents.RunConfig;
+import com.google.adk.apps.App;
+import com.google.adk.events.Event;
+import com.google.adk.runner.Runner;
+import com.google.adk.sessions.InMemorySessionService;
+import com.google.adk.workflow.BaseNode;
+import com.google.adk.workflow.DynamicNodeFailedException;
+import com.google.adk.workflow.FunctionNodes;
+import com.google.adk.workflow.Node;
+import com.google.adk.workflow.NodeConfig;
+import com.google.adk.workflow.NodeRunner;
+import com.google.adk.workflow.RunNodeConfig;
+import com.google.genai.types.Content;
+import com.google.genai.types.Part;
+import io.reactivex.rxjava3.core.Flowable;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
+import javax.annotation.Nullable;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+
+/**
+ * Pins each ADK Java 2.0 behaviour {@link NetNodeBase} and the compiler rely
+ * on, with a bare custom node and no net, so an ADK change fails here first
+ * (ADR 0014; the Java side of the Python port's {@code test_adk_seams}).
+ */
+class AdkSeamsTest {
+
+    private final ExecutorService foreign = Executors.newSingleThreadExecutor(
+            r -> new Thread(r, "foreign-orchestrator"));
+
+    @AfterEach
+    void tearDown() {
+        foreign.shutdownNow();
+    }
+
+    /** A node whose body is a lambda; {@code rerunOnResume} as given. */
+    static final class Probe extends BaseNode {
+        private final BiFunction<Context, Object, Flowable<?>> body;
+
+        Probe(String name, boolean rerunOnResume, BiFunction<Context, Object, Flowable<?>> body) {
+            super(name, "", rerunOnResume, false, NodeConfig.builder().build(), null, null, null);
+            this.body = body;
+        }
+
+        @Override
+        public Flowable<?> runNode(Context context, @Nullable Object nodeInput) {
+            return body.apply(context, nodeInput);
+        }
+    }
+
+    private static final Node CHILD = FunctionNodes.of("child", Content.class, String.class,
+            (ctx, in) -> "child saw " + in.text());
+
+    private static List<Event> run(Node root) {
+        var runner = Runner.builder()
+                .app(App.builder().name("app").rootNode(root).build())
+                .sessionService(new InMemorySessionService())
+                .build();
+        var session = runner.sessionService()
+                .createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
+        return runner.runAsync("u", session.id(),
+                        Content.builder().role("user").parts(List.of(Part.fromText("hi"))).build(),
+                        RunConfig.builder().build())
+                .toList().timeout(10, TimeUnit.SECONDS).blockingGet();
+    }
+
+    @Test
+    void a_child_run_with_useAsOutput_gives_the_caller_its_output_on_the_childs_event() {
+        var events = run(new Probe("p", true, (ctx, in) -> ctx.runNode(CHILD, in,
+                RunNodeConfig.builder().useAsOutput(true).build()).ignoreElement().toFlowable()));
+        assertThat(events).hasSize(1);
+        Event e = events.get(0);
+        assertThat(e.nodeInfo().orElseThrow().path()).isEqualTo("p@1/child@1");
+        assertThat(e.nodeInfo().orElseThrow().outputFor()).containsExactly("p@1/child@1", "p@1").inOrder();
+        assertThat(e.output()).hasValue("child saw hi");
+    }
+
+    @Test
+    void a_caller_that_does_not_rerun_on_resume_cannot_run_children() {
+        var error = assertThrows(RuntimeException.class, () -> run(new Probe("p", false,
+                (ctx, in) -> ctx.runNode(CHILD, in).toFlowable())));
+        assertThat(error).isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    void children_inherit_the_author_set_before_they_start() {
+        var events = run(new Probe("p", true, (ctx, in) -> {
+            ctx.eventAuthor("wf");
+            return ctx.runNode(CHILD, in).ignoreElement().toFlowable();
+        }));
+        assertThat(events.get(0).author()).isEqualTo("wf");
+        var own = run(new Probe("p", true, (ctx, in) -> ctx.runNode(CHILD, in).ignoreElement().toFlowable()));
+        assertThat(own.get(0).author()).isNotEqualTo("wf");
+    }
+
+    @Test
+    void run_node_may_be_subscribed_from_a_foreign_thread_while_the_caller_is_open() {
+        var events = run(new Probe("p", true, (ctx, in) -> Flowable.defer(() -> {
+            var done = new CompletableFuture<Object>();
+            foreign.execute(() -> ctx.runNode(CHILD, in).subscribe(done::complete,
+                    done::completeExceptionally, () -> done.complete("empty")));
+            return Flowable.fromCompletionStage(done).ignoreElements().toFlowable();
+        })));
+        assertThat(events.get(0).nodeInfo().orElseThrow().path()).isEqualTo("p@1/child@1");
+    }
+
+    @Test
+    void run_node_after_the_caller_has_ended_is_cancelled() throws Exception {
+        var caller = new CompletableFuture<Context>();
+        run(new Probe("p", true, (ctx, in) -> {
+            caller.complete(ctx);
+            return Flowable.empty();
+        }));
+        // run(...) has returned, so the invocation, and the caller with it, has ended.
+        var later = new CompletableFuture<Throwable>();
+        caller.getNow(null).runNode(CHILD, null).subscribe(v -> later.complete(null),
+                later::complete, () -> later.complete(null));
+        assertThat(later.get(5, TimeUnit.SECONDS))
+                .isInstanceOf(java.util.concurrent.CancellationException.class);
+    }
+
+    @Test
+    void a_caller_delegates_its_output_once_per_run() {
+        var second = new CompletableFuture<Throwable>();
+        var useAsOutput = RunNodeConfig.builder().useAsOutput(true).build();
+        assertThrows(RuntimeException.class, () -> run(new Probe("p", true, (ctx, in) -> Flowable.defer(() -> {
+            ctx.runNode(CHILD, in, useAsOutput).blockingGet();
+            try {
+                return ctx.runNode(CHILD, in, useAsOutput).toFlowable();
+            } catch (RuntimeException e) {
+                second.complete(e);
+                throw e;
+            }
+        }).doOnError(second::complete))));
+        assertThat(second.getNow(null)).isInstanceOf(IllegalStateException.class);
+        assertThat(second.getNow(null)).hasMessageThat().contains("already delegated its output");
+    }
+
+    /** A custom root node that is {@link AutoCloseable} and records a close. */
+    static final class ClosableProbe extends BaseNode implements AutoCloseable {
+        volatile boolean closed;
+
+        ClosableProbe() {
+            super("p", "", true, false, NodeConfig.builder().build(), null, null, null);
+        }
+
+        @Override
+        public Flowable<?> runNode(Context context, @Nullable Object nodeInput) {
+            return Flowable.empty();
+        }
+
+        @Override
+        public void close() {
+            closed = true;
+        }
+    }
+
+    /** {@code Runner.close()} closes agents and plugins only: a net node's runners are its caller's to close. */
+    @Test
+    void runner_close_does_not_close_a_custom_root_node() {
+        var root = new ClosableProbe();
+        var runner = Runner.builder()
+                .app(App.builder().name("app").rootNode(root).build())
+                .sessionService(new InMemorySessionService())
+                .build();
+        runner.close().blockingAwait();
+        assertThat(root.closed).isFalse();
+    }
+
+    @Test
+    void a_child_that_fails_fails_the_call_with_dynamic_node_failed() {
+        var failing = FunctionNodes.of("child", Content.class, String.class, (ctx, in) -> {
+            throw new IllegalArgumentException("bad input");
+        });
+        var seen = new CompletableFuture<Throwable>();
+        assertThrows(RuntimeException.class, () -> run(new Probe("p", true,
+                (ctx, in) -> ctx.runNode(failing, in).doOnError(seen::complete).toFlowable())));
+        assertThat(seen.getNow(null)).isInstanceOf(DynamicNodeFailedException.class);
+        var failed = (DynamicNodeFailedException) seen.getNow(null);
+        assertThat(failed.error()).hasMessageThat().isEqualTo("bad input");
+        assertThat(failed.errorNodePath()).isEqualTo("p@1/child@1");
+    }
+
+    @Test
+    void a_child_asking_for_input_fails_the_call_with_the_wait_signal() {
+        var asking = FunctionNodes.of("child", Content.class, String.class,
+                (ctx, in) -> FunctionNodes.requestInput("q1", "name?", null, null));
+        var seen = new CompletableFuture<Throwable>();
+        run(new Probe("p", true, (ctx, in) -> ctx.runNode(asking, in)
+                .doOnError(seen::complete).onErrorComplete().toFlowable()));
+        assertThat(NodeRunner.isWaitSignal(seen.getNow(null))).isTrue();
+    }
+
+    @Test
+    void a_digits_only_run_id_is_refused() {
+        assertThrows(IllegalArgumentException.class, () -> RunNodeConfig.builder().runId("1").build());
+    }
+}

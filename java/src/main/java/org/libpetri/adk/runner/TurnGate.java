@@ -48,6 +48,16 @@ final class TurnGate {
     private boolean repump;    // under lock: admit again before stopping
 
     /**
+     * The turns waiting for the gate, disposed ones not yet skipped included.
+     * For tests, which wait on it rather than on a sleep.
+     */
+    int queued() {
+        synchronized (lock) {
+            return queue.size();
+        }
+    }
+
+    /**
      * {@code turn}, run once every turn admitted before it has ended. The turn
      * is handed its release, which it must run exactly when it ends; the
      * subscription to the returned {@code Flowable} is what queues it, so a
