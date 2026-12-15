@@ -25,7 +25,7 @@ pip install 'adk-libpetri==2.1.0'
 Versioning follows semver from 1.0 (see the
 [CHANGELOG](https://github.com/debe/adk-libpetri/blob/main/CHANGELOG.md)).
 
-Python 3.11+. Pulls `google-adk~=2.16.0` and `libpetri>=8.3.1,<9`. Proofs need
+Python 3.11+. Pulls `google-adk~=2.16.1` and `libpetri>=8.3.1,<9`. Proofs need
 a `z3` binary (4.8+) on `PATH` or named by `LIBPETRI_Z3`; the runtime does not.
 
 ## Three ways in

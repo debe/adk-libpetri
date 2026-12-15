@@ -3,7 +3,7 @@
 - **Status:** Accepted
 - **Date:** 2026-10-06
 - **Scope:** Python port (introduced in `0.1.0`, first written against ADK
-  `2.11.0`). Current: `google-adk~=2.16.0` and `libpetri>=8.3.1,<9`.
+  `2.11.0`). Current: `google-adk~=2.16.1` and `libpetri>=8.3.1,<9`.
   ADK allows `google-genai>=2.34,<4` (transitive; `3.9.0` resolved in the
   2.16.0 re-check). google-genai 3 defaults to `httpx2`, which respx does not
   mock; `tests/demos/test_direct_genai_llm.py` sets
@@ -119,7 +119,7 @@ a key-place drain, and a name-aware check of a name-blind violated.
 - `google.adk.workflow`: `Workflow`, `BaseNode`, `FunctionNode`, `JoinNode`,
   `DEFAULT_ROUTE`, `RetryConfig`, `NodeTimeoutError`, `START`
   (`_base_node`), `Workflow.graph` (`nodes`, `edges`, `Edge.route`)
-- **Private, pinned by the `~=2.16.0` range**, each listed and checked by
+- **Private, pinned by the `~=2.16.1` range**, each listed and checked by
   `python/tests/test_adk_seams.py` (the authoritative list; the port reads
   them directly, never through `getattr` with a default, so a rename fails
   loudly): `Context._run_node_internal`,

@@ -380,6 +380,18 @@ existed.
   `StreamingLlmAgentSubnet.Config` drops `chunkBudget` too. Remove the
   `.chunkBudget(n)` call; nothing replaces it.
 
+### Python
+
+- **google-adk 2.16.1.** Requires `google-adk~=2.16.1`, with the same
+  dependency ranges as 2.16.0. None of the port's seams moved. 2.16.1
+  handles Gemini 4 and later Live models the way it handles Gemini 3 Live
+  models, and drops `proactive_audio` from their `proactivity` setting. That
+  change lives in ADK's own live flow and `GeminiLlmConnection`; the BIDI
+  bridge drives its own `LiveConnection`, and `GeminiLlmConnection.receive`
+  still forwards voice activity. The rest of 2.16.1 is in the OpenAPI and
+  Google API tools (mTLS hosts, service account token refresh), which the
+  port does not use.
+
 ### Docs
 
 - **The root README covers both ports.** It gains a Java and Python names

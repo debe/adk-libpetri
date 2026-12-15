@@ -140,7 +140,7 @@ any point, and its re-ask budget never stacks
 pip install 'adk-libpetri==2.1.0'
 ```
 
-Python 3.11+, `google-adk~=2.16.0`, `libpetri>=8.3.1,<9`. Proofs need a `z3`
+Python 3.11+, `google-adk~=2.16.1`, `libpetri>=8.3.1,<9`. Proofs need a `z3`
 binary (4.8+) on `PATH`; the runtime does not. From a clone, verify the
 figure's naive race:
 
@@ -341,7 +341,7 @@ may break its API.
 
 | Port | ADK (source) | libpetri (source) | Release |
 |---|---|---|---|
-| **Python** ([`python/`](python/)) | ADK Python 2.16 (`google-adk~=2.16.0`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.1.0 |
+| **Python** ([`python/`](python/)) | ADK Python 2.16 (`google-adk~=2.16.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.1.0 |
 | **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 
