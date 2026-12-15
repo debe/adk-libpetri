@@ -167,8 +167,8 @@ class LlmStepSubnetTest {
     void llm_that_throws_synchronously_takes_the_model_error_path() {
         // A BaseLlm may throw from generateContent itself instead of returning
         // Flowable.error. That must reach OnModelError like any other model
-        // error, not fail LlmCall (ADK 1.15's BaseLlmFlow defers the call for
-        // the same reason).
+        // error, not fail LlmCall (ADK's BaseLlmFlow defers the call for the same
+        // reason, in 2.0 as in 1.15).
         var baseLlm = new FakeBaseLlm(req -> { throw new IllegalStateException("no client"); });
         var fallback = textResponse("sorry, try again");
         var sawError = new AtomicReference<LlmStepSubnet.LlmError>();

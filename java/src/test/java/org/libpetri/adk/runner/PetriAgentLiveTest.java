@@ -141,6 +141,45 @@ class PetriAgentLiveTest {
     }
 
 
+    /**
+     * The live path refuses a policy that checks all content, as the turn
+     * path does: no connection is opened and no runner is made.
+     */
+    @Test
+    void live_refuses_a_file_uri_policy_that_checks_all_content() throws InterruptedException {
+        var connections = new AtomicInteger();
+        var runners = new AtomicInteger();
+        var registry = SessionExecutorRegistry.strongOwned();
+        try {
+            var agent = PetriAgent.builder(AGENT_NAME, registry, key -> {
+                        runners.incrementAndGet();
+                        return callbackSignalRunner();
+                    })
+                    .live(new PetriAgent.LiveConfig(ctx -> {
+                        connections.incrementAndGet();
+                        return new FakeLiveConnection();
+                    }, (msg, runner) -> {}))
+                    .build();
+            var adk = com.google.adk.runner.Runner.builder()
+                    .agent(agent)
+                    .appName("app")
+                    .sessionService(new com.google.adk.sessions.InMemorySessionService())
+                    .fileUriPolicy(com.google.adk.models.FileUriPolicy.builder().checkAllContent().build())
+                    .build();
+            var session = adk.sessionService()
+                    .createSession("app", "live-user", (Map<String, Object>) null, "live-session").blockingGet();
+            var events = adk.runLive(session, new com.google.adk.agents.LiveRequestQueue(),
+                    RunConfig.builder().streamingMode(RunConfig.StreamingMode.BIDI).build()).test();
+            events.awaitDone(5, java.util.concurrent.TimeUnit.SECONDS);
+            events.assertError(UnsupportedOperationException.class);
+            assertThat(connections.get()).isEqualTo(0);
+            assertThat(runners.get()).isEqualTo(0);
+            assertThat(registry.find(SessionKey.from(session))).isEmpty();
+        } finally {
+            registry.closeAll();
+        }
+    }
+
     private static void await(BooleanSupplier cond, long timeoutMillis) throws InterruptedException {
         long deadline = System.currentTimeMillis() + timeoutMillis;
         while (System.currentTimeMillis() < deadline) {

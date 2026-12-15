@@ -29,7 +29,7 @@ what the README calls "ADK side pinned by a test". Read
 | [K-of-N: one synthesis](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) | `In.exactly(3, RESULT)` | Waits for all N | Proven + foil | Per turn |
 | [Silence escalation ladder](#g5-escalation-ladders-timed-recovery-as-places) | `delayed` rungs under `inhibitor(MODEL_ACTIVE)` | Not modelled | Behavioural | Clock tests, to the millisecond |
 | [Voice composition deadlock-free](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | Env places modelled `bounded(1)` | Not modelled | Proven, no foil | `deadlock_free` only |
-| [VAD edges recovered](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | `VadTapGemini` plus the `Vad` window | ADK Java 1.15.0 maps them to an error | Behavioural + foil | Java only; ADK Python keeps the edges |
+| [VAD edges recovered](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | `VadTapGemini` plus the `Vad` window | ADK Java 2.0.0 maps them to an error | Behavioural + foil | Java only; ADK Python keeps the edges |
 | [Compiled workflow safety](../README.md#compile-a-workflow) | Turn permit, idle place per node, terminal-conflict place | Raises at finalize; ends the branch on an unmatched route | Proven, no foil | Python only |
 | [Blueprint claims](../README.md#write-the-net-in-yaml-or-json) | The claims in `prove:` | Not modelled | Proven, no foil | Python only; per the claim's printed scope |
 
@@ -193,10 +193,10 @@ error through `InMemoryRunner`.
 
 **Status: Proven + foil.** Per turn.
 
-**ADK side.** ADK Java 1.15.0's `ParallelAgent` is
+**ADK side.** ADK Java 2.0.0's `ParallelAgent` is
 `Flowable.merge(branches).takeUntil(escalate)`: first escalation wins, with no
 preference order, no K-of-N and no provable at-most-once commit
-([detail](../java/README.md#adk-java-1150-behaviour-the-argument-relies-on)).
+([detail](../java/README.md#adk-java-200-behaviour-the-argument-relies-on)).
 ADK Python 2.16's `Workflow`: `JoinNode` waits for every predecessor, a plain
 successor fires once per branch, and losers are not cancelled
 ([foils](../python/tests/demos/patterns/)).
@@ -280,7 +280,7 @@ an answer cancels escalation and at most one answer leaves.
 recovery); **Behavioural + foil** (VAD-edge recovery); **Behavioural** (the
 rest).
 
-**ADK side.** ADK Java 1.15.0's `GeminiLlmConnection` maps a VAD-only frame to
+**ADK side.** ADK Java 2.0.0's `GeminiLlmConnection` maps a VAD-only frame to
 an "Unknown server message" error
 ([`VoiceVadEdgeAdkFoilTest`](../java/src/test/java/org/libpetri/adk/demos/VoiceVadEdgeAdkFoilTest.java)).
 ADK Python 2.16 keeps the edges on `Event.voice_activity`.
@@ -311,7 +311,7 @@ and no safety property is proved on it.
 
 <p align="center"><img src="assets/bidi-halves.svg" alt="BIDI halves: bridge pumps LiveRequestQueue frames into a LiveConnection and hands each raw server message to the onServerMessage callback, which injects or signals into the session net; the net authors every Event on its egress stream. Below, three ways to get voice-activity edges: VadTapGemini and SyncGeminiLiveConnection in Java, and in Python stock ADK's Event.voice_activity or GenaiLiveConnection" width="860"></p>
 
-ADK Java 1.15.0 drops the voice-activity edges, so Java recovers them with
+ADK Java 2.0.0 drops the voice-activity edges, so Java recovers them with
 `VadTapGemini` (wraps ADK's live transport through the `connectLiveTransport`
 seam) or `SyncGeminiLiveConnection` (reads genai directly). ADK Python 2.16
 keeps them. Never shadow ADK's classes on the classpath to fix this: that is a
@@ -353,7 +353,7 @@ to be backed with a demo, a foil and an SMT property.*
 ADK Java's `InvocationContext.endInvocation` is a plain field copied per agent
 run and per `ParallelAgent` branch, so one branch's `setEndInvocation(true)`
 is invisible to its siblings, and the tool path never reads it
-([detail](../java/README.md#adk-java-1150-behaviour-the-argument-relies-on)).
+([detail](../java/README.md#adk-java-200-behaviour-the-argument-relies-on)).
 
 The sketch stamps each result with its generation. `BumpGeneration` advances a
 seeded `LATEST_GENERATION` on every new turn; each commit site reads it and
@@ -366,8 +366,12 @@ across turns.
 
 **Status: Illustrative.**
 
-ADK fixes the branch count when it builds `ParallelAgent`, and partial results
-are visible only through `session.state`. In the sketch, `Spawn` emits N `JOB`
+ADK fixes the branch count when it builds `ParallelAgent`, and its branches'
+partial results are `session.state` writes. ADK's graph API fans out per input
+(`ParallelWorkers.parallelNode`), and each item emits its output as an event
+while the node runs, but the node's own output is the finished list. Neither
+has a typed in-flight collector a reader can query structurally, nor a
+completion predicate a prover can check. In the sketch, `Spawn` emits N `JOB`
 and N `JOB_PENDING` tokens, N chosen per request; `Collect` merges results;
 `Finish` fires under `inhibitor(JOB_PENDING)` and returns the permit.
 
@@ -405,7 +409,7 @@ doubly bound action.
 
 | Subnet | In | Out | What it does |
 |---|---|---|---|
-| `LlmStep` | `LLM_REQUEST` | `LLM_RESPONSE` | One model call; `BeforeModel` can short-circuit, `LlmCall` splits success from error, callbacks feed the response |
+| `LlmStep` | `LLM_REQUEST` | `LLM_RESPONSE` | One model call; `BeforeModel` can short-circuit, `LlmCall` splits success from error, the subnet's own callbacks (no ADK plugin or agent model callbacks) feed the response |
 | `ToolDispatch` | `TOOL_CALLS` | `TOOL_RESULTS` | Runs every call concurrently and joins them; per-call errors go in the response |
 | `PromptBuilder` | `USER_IN` | `LLM_REQUEST` | Builds the request (model, instruction, tools) |
 | `Router` | `LLM_RESPONSE` | `TOOL_CALLS` ✕ `TRANSFER` ✕ `EVENT_OUT` | Routes by response shape; `transfer_to_agent` wins |

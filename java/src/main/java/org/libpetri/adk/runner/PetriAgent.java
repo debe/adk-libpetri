@@ -2,7 +2,6 @@ package org.libpetri.adk.runner;
 
 import com.google.adk.agents.BaseAgent;
 import com.google.adk.agents.InvocationContext;
-import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.agents.RunConfig;
 import com.google.adk.events.Event;
 import com.google.common.collect.ImmutableList;
@@ -63,7 +62,11 @@ import org.libpetri.core.Place;
  *       instance's {@code prefix/turnFailed} for its own transitions), so
  *       the net lets go of the failed turn and serves the next one.</li>
  *   <li>{@code runner.inject(USER_IN, userContent)} injects the user's
- *       message onto the net's {@code USER_IN} env place.</li>
+ *       message onto the net's {@code USER_IN} env place. It is the message
+ *       as ADK's {@code Runner} admitted it: since ADK 2.0 the runner's
+ *       {@code FileUriPolicy} replaces each file URI it does not allow with
+ *       a text placeholder (by default every URI but the session's own
+ *       artifacts).</li>
  *   <li>Returns the turn: by default the first non-partial {@link Event}
  *       ({@code take(1)}), then {@code onComplete}; under
  *       {@code RunConfig.StreamingMode.SSE}, every partial through to the
@@ -138,7 +141,7 @@ import org.libpetri.core.Place;
  * per transport. Sketch:
  *
  * <pre>{@code
- * return BidiPetriAgent.bridge(ctx.liveRequestQueue().orElseThrow(), connection, runner,
+ * return BidiPetriAgent.bridge(ctx, connection, runner,
  *     (serverMessage, r) -> {
  *         modelContentOf(serverMessage).ifPresent(c -> r.inject(MODEL_CHUNK, c));
  *         decodeSignals(serverMessage).forEach(s -> r.signal(placeFor(s)));
@@ -545,6 +548,10 @@ public final class PetriAgent extends BaseAgent {
 
     @Override
     protected Flowable<Event> runAsyncImpl(InvocationContext ctx) {
+        var refused = CallerContent.refusedPolicy(ctx);
+        if (refused.isPresent()) {
+            return Flowable.error(refused.get());
+        }
         SessionKey key = SessionKey.from(ctx.session());
         PetriRunner runner = runnerFor(ctx, key);
 
@@ -913,14 +920,19 @@ public final class PetriAgent extends BaseAgent {
 
     @Override
     protected Flowable<Event> runLiveImpl(InvocationContext ctx) {
+        var refused = CallerContent.refusedPolicy(ctx);
+        if (refused.isPresent()) {
+            return Flowable.error(refused.get());
+        }
         SessionKey key = SessionKey.from(ctx.session());
         PetriRunner runner = runnerFor(ctx, key);
         if (liveConfig == null) {
             return runner.adkEvents();
         }
-        LiveRequestQueue inbound = ctx.liveRequestQueue().orElseThrow(
-                () -> new IllegalStateException("runLive requires a LiveRequestQueue"));
+        if (ctx.liveRequestQueue().isEmpty()) {
+            throw new IllegalStateException("runLive requires a LiveRequestQueue");
+        }
         LiveConnection conn = liveConfig.connectionFactory().apply(ctx);
-        return BidiPetriAgent.bridge(inbound, conn, runner, liveConfig.onServerMessage());
+        return BidiPetriAgent.bridge(ctx, conn, runner, liveConfig.onServerMessage());
     }
 }

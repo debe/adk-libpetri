@@ -1,7 +1,9 @@
 package org.libpetri.adk.runner;
 
+import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequestQueue;
 import com.google.adk.events.Event;
+import com.google.genai.types.Content;
 import com.google.genai.types.LiveServerMessage;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
@@ -102,7 +104,7 @@ import java.util.function.BiConsumer;
  * protected Flowable<Event> runLiveImpl(InvocationContext ctx) {
  *     PetriRunner runner = registry.getOrCreate(SessionKey.from(ctx.session()), owner, factory);
  *     LiveConnection conn = connectionFactory.apply(ctx);   // your SyncGeminiLiveConnection
- *     return BidiPetriAgent.bridge(ctx.liveRequestQueue().orElseThrow(), conn, runner,
+ *     return BidiPetriAgent.bridge(ctx, conn, runner,
  *         (msg, r) -> {
  *             msg.serverContent().flatMap(LiveServerContent::modelTurn)
  *                .ifPresent(c -> r.inject(MODEL_CHUNK, c));   // net authors the Event
@@ -128,30 +130,62 @@ public final class BidiPetriAgent {
      * every {@link Event}. Server frames reach the net through {@code onServerMessage},
      * which injects model content and signals; the bridge itself maps nothing.
      *
-     * @param inbound         the ADK live-request queue (from {@code ctx.liveRequestQueue().orElseThrow()})
+     * <p>The caller's content gets the checks ADK 2.0's own live flow
+     * ({@code BaseLlmFlow.sendLiveContent}) runs before it sends: a message with
+     * a function call is refused, every file URI goes through the invocation's
+     * {@link com.google.adk.models.FileUriPolicy}
+     * ({@code FileUris.filterCallerContent}), and a message with no role and no
+     * function response gets the user role. By default a refused URI becomes a
+     * placeholder part; a message the policy leaves empty is not sent; a refusal
+     * under {@code REJECT}, or a function call, closes the connection with the
+     * error. The model fetches a URI with the agent's credentials, which is why
+     * the bridge does not leave the check to the caller. A policy that checks
+     * all content is refused: ADK applies it to every model request, and a net
+     * sends its own. The connection is the bridge's once it is passed in, so
+     * that refusal, and a context with no live-request queue, close it with
+     * the error the returned stream fails with. ADK's live flow also runs the plugins' and the agent's
+     * before-model callbacks on the caller's content and appends it to the
+     * session; the bridge does neither, so a guardrail written as a
+     * before-model callback does not see live input here.
+     *
+     * @param context         the live invocation: its {@code liveRequestQueue()} is the
+     *                        inbound side, and its file-URI policy checks what the caller sends
      * @param connection      the consumer's live connection
      * @param runner          the per-session Petri runner
      * @param onServerMessage consumer hook: inject model content + signals, route tool calls
-     * @return the net's egress {@code Flowable<Event>}
+     * @return the net's egress {@code Flowable<Event>}, failing with
+     *         {@code IllegalStateException} if {@code context} has no
+     *         live-request queue
      */
     public static Flowable<Event> bridge(
-            LiveRequestQueue inbound,
+            InvocationContext context,
             LiveConnection connection,
             PetriRunner runner,
             BiConsumer<LiveServerMessage, PetriRunner> onServerMessage) {
 
-        Objects.requireNonNull(inbound, "inbound");
+        Objects.requireNonNull(context, "context");
         Objects.requireNonNull(connection, "connection");
         Objects.requireNonNull(runner, "runner");
         Objects.requireNonNull(onServerMessage, "onServerMessage");
+        // The connection is the bridge's from here on, so a refusal closes it.
+        var refused = CallerContent.refusedPolicy(context);
+        if (refused.isPresent()) {
+            connection.close(refused.get());
+            return Flowable.error(refused.get());
+        }
+        if (context.liveRequestQueue().isEmpty()) {
+            var missing = new IllegalStateException("runLive requires a LiveRequestQueue");
+            connection.close(missing);
+            return Flowable.error(missing);
+        }
+        LiveRequestQueue inbound = context.liveRequestQueue().get();
 
         Disposable inputPump = inbound.get().subscribe(
                 req -> {
                     // sendRealtime/sendContent return cold Completables; subscribe to fire and close on send failure.
                     req.blob().ifPresent(b -> connection.sendRealtime(b).subscribe(() -> {}, connection::close));
                     // A partial request leaves the user's turn open (turnComplete=false), as ADK 1.13 sends it.
-                    req.content().ifPresent(c -> connection.sendContent(c, req.isPartial())
-                            .subscribe(() -> {}, connection::close));
+                    req.content().ifPresent(c -> sendCallerContent(context, connection, c, req.isPartial()));
                     if (req.shouldClose()) {
                         connection.close();
                     }
@@ -185,5 +219,18 @@ public final class BidiPetriAgent {
                     inputPump.dispose();
                     connection.close();
                 });
+    }
+
+    /**
+     * Sends {@code content}, which the caller wrote, as ADK 2.0's
+     * {@code BaseLlmFlow.sendLiveContent} admits a caller's live content (see
+     * {@link CallerContent#admit}). A refusal is thrown, so it ends the input
+     * pump, as it ends ADK's send loop, and the pump's error handler closes
+     * the connection with it.
+     */
+    private static void sendCallerContent(InvocationContext context, LiveConnection connection,
+                                          Content content, boolean partial) {
+        CallerContent.admit(context, content)
+                .ifPresent(c -> connection.sendContent(c, partial).subscribe(() -> {}, connection::close));
     }
 }

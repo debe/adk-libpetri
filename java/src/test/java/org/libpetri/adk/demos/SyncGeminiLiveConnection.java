@@ -47,7 +47,7 @@ import org.libpetri.adk.runner.PetriRunner;
  * of {@code com.google.adk.models.Gemini} / {@code GeminiLlmConnection}, which would
  * break design commitment #4).
  *
- * <p>It carries the two genai-specific bits a {@link LiveConnection} needs:
+ * <p>It carries the genai-specific bits a {@link LiveConnection} needs:
  *
  * <ul>
  *   <li><b>Dropped voice-activity signals.</b> ADK's {@code GeminiLlmConnection}
@@ -61,6 +61,12 @@ import org.libpetri.adk.runner.PetriRunner;
  *       streaming tool responses. 1.13 adds {@code sendContent(content, partial)},
  *       which this class implements; {@link #sendClientContent(Content, boolean)}
  *       sets {@code turnComplete} directly.</li>
+ *   <li><b>ADK's backend rules.</b> ADK's {@code Gemini.connect} and
+ *       {@code GeminiLlmConnection} connect on {@code v1beta} (genai 2 defaults
+ *       a Gemini Developer API client to {@code v1}, where the Live API does not
+ *       exist) and clear part metadata before a send on Vertex AI.
+ *       {@link GeminiBackend} holds both rules; copy it along with this
+ *       class.</li>
  * </ul>
  *
  * <h2>How the decoded edges reach the net (env-place injection only)</h2>
@@ -78,7 +84,7 @@ import org.libpetri.adk.runner.PetriRunner;
  *
  * <pre>{@code
  * LiveConnection conn = new SyncGeminiLiveConnection(client, "gemini-2.0-flash-live-001", liveConfig);
- * Flowable<Event> out = BidiPetriAgent.bridge(ctx.liveRequestQueue(), conn, runner,
+ * Flowable<Event> out = BidiPetriAgent.bridge(ctx, conn, runner,
  *     (msg, r) -> {
  *         // Model content enters the marking; a net transition authors the Event.
  *         msg.serverContent().flatMap(LiveServerContent::modelTurn)
@@ -135,15 +141,21 @@ public final class SyncGeminiLiveConnection implements LiveConnection {
             PublishProcessor.<LiveServerMessage>create().toSerialized();
     private final Flowable<LiveServerMessage> rawFlowable = raw;
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final Client client;
 
     public SyncGeminiLiveConnection(Client client, String model, LiveConnectConfig config) {
         Objects.requireNonNull(client, "client");
         Objects.requireNonNull(model, "model");
         Objects.requireNonNull(config, "config");
+        this.client = client;
         // client.async and .live are public final fields; connect returns
         // CompletableFuture<AsyncSession>. The receive bridge is wired once the
         // session resolves, never on commonPool, since we only attach callbacks.
-        this.sessionFuture = client.async.live.connect(model, config)
+        // The Live API exists only on v1beta, which genai 2 no longer
+        // defaults a Gemini Developer API client to; ADK's Gemini.connect sets
+        // it per connection, and so does this bypass.
+        this.sessionFuture = client.async.live.connect(
+                        model, GeminiBackend.apply(config, GeminiBackend.apiVersionFor(client)))
                 .whenComplete((session, err) -> {
                     if (err != null) {
                         onConnectError(err);
@@ -197,19 +209,23 @@ public final class SyncGeminiLiveConnection implements LiveConnection {
     public Completable sendClientContent(Content content, boolean turnComplete) {
         Objects.requireNonNull(content, "content");
         return Completable.fromFuture(sessionFuture.thenCompose(session ->
-                session.sendClientContent(LiveSendClientContentParameters.builder()
-                        .turns(List.of(content))
-                        .turnComplete(turnComplete)
-                        .build())));
+                session.sendClientContent(clientContent(List.of(content), turnComplete))));
     }
 
     @Override
     public Completable sendHistory(List<Content> history) {
         Objects.requireNonNull(history, "history");
         return Completable.fromFuture(sessionFuture.thenCompose(session ->
-                session.sendClientContent(LiveSendClientContentParameters.builder()
-                        .turns(history)
-                        .build())));
+                session.sendClientContent(clientContent(history, null))));
+    }
+
+    /**
+     * The client-content frame for {@code turns}, as the backend accepts them
+     * ({@link GeminiBackend#contentsFor}); {@code turnComplete} unset when null.
+     */
+    LiveSendClientContentParameters clientContent(List<Content> turns, Boolean turnComplete) {
+        var frame = LiveSendClientContentParameters.builder().turns(GeminiBackend.contentsFor(client, turns));
+        return turnComplete == null ? frame.build() : frame.turnComplete(turnComplete).build();
     }
 
     @Override

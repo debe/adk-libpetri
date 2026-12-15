@@ -21,8 +21,8 @@ Java 25, Maven 3.10.x via wrapper.
 | | Version |
 |---|---|
 | `org.libpetri:libpetri`              | 11.1.0 (Maven Central) |
-| `com.google.adk:google-adk`          | 1.15.0 (Maven Central) |
-| `com.google.genai:google-genai`      | 1.77.0 (transitive via google-adk) |
+| `com.google.adk:google-adk`          | 2.0.0 (Maven Central) |
+| `com.google.genai:google-genai`      | 2.7.0 (transitive via google-adk) |
 | `io.reactivex.rxjava3:rxjava`        | 3.1.12 |
 | `io.opentelemetry:opentelemetry-api` | 1.51.0 (transitive via google-adk and libpetri); tests pin `opentelemetry-sdk-testing` 1.68.0 |
 
@@ -37,7 +37,7 @@ verification suite skip silently.
 
 ### Protobuf version floor
 
-ADK 1.15.0's transitives (the `com.google.cloud` clients such as
+ADK 2.0.0's transitives (the `com.google.cloud` clients such as
 `google-cloud-aiplatform` and `google-cloud-storage`, and
 `com.google.api.grpc:proto-google-common-protos`) ship protobuf gencode
 compiled against 4.33.x. The protobuf runtime contract is "runtime at
@@ -161,8 +161,9 @@ runner.runAsync(session.userId(), session.id(),
 
 `PetriAgent` (`src/main/java/org/libpetri/adk/runner/PetriAgent.java`) is
 the turn-based integration seam. Its two run paths, abridged (the real
-methods also open an OpenTelemetry invocation span when tracing is wired,
-and fail the turn if the egress completes without a terminal event):
+methods also refuse a `FileUriPolicy` that checks all content, open an
+OpenTelemetry invocation span when tracing is wired, and fail the turn if
+the egress completes without a terminal event):
 
 ```java
 @Override
@@ -200,7 +201,7 @@ protected Flowable<Event> runAsyncImpl(InvocationContext ctx) {
 protected Flowable<Event> runLiveImpl(InvocationContext ctx) {
     PetriRunner runner = runnerFor(ctx, SessionKey.from(ctx.session()));
     if (liveConfig == null) return runner.adkEvents();  // egress only
-    return BidiPetriAgent.bridge(ctx.liveRequestQueue().orElseThrow(),
+    return BidiPetriAgent.bridge(ctx,
             liveConfig.connectionFactory().apply(ctx), runner, liveConfig.onServerMessage());
 }
 ```
@@ -209,6 +210,37 @@ Both `runAsyncImpl` branches attach their subscriber to the hot egress
 before injecting `USER_IN`, then return the `Flowable` at once; the
 turn's events arrive through it later, as net transitions emit them to
 `EVENT_OUT`.
+
+`ctx.userContent()` is the message as ADK's `Runner` admitted it. Since ADK
+2.0 the `Runner` applies a `FileUriPolicy` to the caller's message first,
+because a model fetches a file URI with the agent's credentials. The
+default policy admits only references to the session's own artifacts and
+replaces every other file-URI part (`gs://`, `https://`, Gemini Files API
+names) with a text placeholder, so the agent still runs. A message fails
+before the agent runs only under a policy built with `onDisallowed(DROP)`
+(when no part is left) or `onDisallowed(REJECT)` (on the first refused
+URI). To let trusted URIs reach the net, set `fileUriPolicy(...)` on
+`App.Builder` or `Runner.Builder`: `FileUriPolicy.allowPrefixes(...)`
+admits `scheme://authority/path/` prefixes, and only
+`FileUriPolicy.allowStandardUris()` or a builder `predicate(...)` admits
+Gemini Files API names.
+
+On the live path, `BidiPetriAgent.bridge` runs three of the checks ADK
+2.0's live flow (`BaseLlmFlow.sendLiveContent`) runs on what the caller
+sends: it closes the connection on a message with a function call, passes
+every file URI through the same policy (`FileUris.filterCallerContent`),
+and gives a message with no role and no function response the user role,
+as ADK does. It does not run the rest of `sendLiveContent`: the plugins'
+and the agent's before-model callbacks on the caller's content, and
+appending the user's turn to the session. A policy built with
+`checkAllContent()` is refused, on the turn and the live path: ADK applies
+it to every model request inside `BaseLlmFlow`, and a net sends its own.
+For the same reason a net's own model calls (`LlmStepSubnet`) run no
+plugin model callbacks, so a guardrail written as a plugin or agent
+before-model callback sees neither the live caller's input nor a net's
+model traffic. On the live path a refusal at entry (that policy, or a
+context without a `LiveRequestQueue`) closes the caller's connection with
+the error and returns an error stream.
 
 The registry wiring for a composed net. Under `strongOwned()` the owner is
 only an identity, so the builder needs no `ownerExtractor`; a
@@ -269,11 +301,16 @@ var runner = PetriRunner.builder(bound)
 is an exemplar under `demos/`, not library code. It reuses ADK's public
 `GeminiUtil` / `LlmResponse.create` mappers, and its server-streaming path
 drains genai's sync `ResponseStream` chunk by chunk on the same virtual
-thread.
+thread. ADK's `Gemini` applies two backend rules beyond `GeminiUtil`'s
+public mappers (`v1beta` on a default Gemini Developer API client, no part
+metadata on Vertex AI; the part-metadata rule is a package-private
+`GeminiUtil` method, `withoutPartMetadata`); `demos/GeminiBackend` mirrors
+those two, and a copy of either exemplar needs it too.
 [`SyncGeminiLlmTest`](src/test/java/org/libpetri/adk/demos/SyncGeminiLlmTest.java)
 pins the threading (`synchronous_call_runs_on_action_thread_not_commonPool`,
-`sync_gemini_llm_runs_real_genai_call_on_caller_thread`) and the stream
-handling (`gemini3_stream_terminator_is_dropped_but_real_text_is_kept`).
+`sync_gemini_llm_runs_real_genai_call_on_caller_thread`), the stream
+handling (`gemini3_stream_terminator_is_dropped_but_real_text_is_kept`)
+and both backend rules.
 
 ## Streaming (SSE)
 
@@ -316,8 +353,9 @@ new InMemoryRunner(streamingAgent).runAsync(session.userId(), session.id(), user
 
 > **Beta.** `BidiPetriAgent`, `LiveConnection`, `PetriAgent.LiveConfig` and
 > `PetriAgent.Builder.live` are `@Experimental`: they may change incompatibly
-> within a 0.x minor. `bridge` already took one such break in 0.4.0 (see
-> the CHANGELOG).
+> within a 0.x minor. `bridge` broke in 0.4.0 and breaks again in the next
+> release, which makes its first parameter the `InvocationContext` (see the
+> CHANGELOG).
 
 
 Give the builder a `LiveConfig` when ADK `runLive` should pump a
@@ -354,7 +392,7 @@ application code.
 
 The VAD and barge-in signals (`LiveServerContent.interrupted()`,
 `LiveServerMessage.voiceActivity()`) are public on genai, but ADK Java
-1.15.0's `GeminiLlmConnection` maps a VAD-only frame to an "Unknown server
+2.0.0's `GeminiLlmConnection` maps a VAD-only frame to an "Unknown server
 message" error, so the speech-activity edges never reach a `receive()`
 consumer
 ([`VoiceVadEdgeAdkFoilTest`](src/test/java/org/libpetri/adk/demos/VoiceVadEdgeAdkFoilTest.java)).
@@ -374,8 +412,16 @@ without a fork:
   (full control) is a copy-and-adapt `LiveConnection` that reads genai's
   Live session directly (`client.async.live.connect` plus
   `AsyncSession.receive`), with a `voiceSignals(LiveServerMessage)`
-  decoder and explicit `turnComplete` control. It is genai-SDK-specific,
-  down to the websocket close quirk, so it is yours to own.
+  decoder and explicit `turnComplete` control. It applies the two
+  `GeminiBackend` rules ADK's `Gemini.connect` and `GeminiLlmConnection`
+  apply (`v1beta`, no part metadata on Vertex AI), and not three other
+  request rules of ADK 2.0's `GeminiLlmConnection`, which a copy must add
+  if it needs them: audio and images in separate realtime fields for
+  Gemini 3.x Live and 3.5 Live Translate models, a content of only
+  function responses sent through `sendToolResponse`, and history
+  filtered by `LiveHistory.replayableParts` with `turnComplete` set from
+  its last role. It is genai-SDK-specific, down to the websocket close
+  quirk, so it is yours to own.
 
 Do not shadow-fork ADK to get a live connection: copies of
 `com.google.adk.models.Gemini` / `GeminiLlmConnection` at ADK's own
@@ -383,13 +429,13 @@ fully-qualified names are a fork by classpath shadowing and break
 [design commitment 4](../README.md#design-commitments). Implement
 `LiveConnection` and call `bridge(...)` instead.
 
-## ADK Java 1.15.0 behaviour the argument relies on
+## ADK Java 2.0.0 behaviour the argument relies on
 
 The root README's ADK-side paragraphs rest on these facts about the
-`google-adk` 1.15.0 bytecode. No test pins them; re-check them with
+`google-adk` 2.0.0 bytecode. No test pins them; re-check them with
 `javap -c -p` on the new jar at every ADK bump, as part of the procedure
 in [ADR 0002](../docs/adr/0002-adk-version-compat.md#next-bump-re-check-procedure),
-and update the "ADK 1.15.0" mentions with them.
+and update the "ADK 2.0.0" mentions with them.
 
 - **`ParallelAgent.runAsyncImpl` is
   `Flowable.merge(branches).takeUntil(escalate)`.** The first branch to
@@ -410,16 +456,24 @@ and update the "ADK 1.15.0" mentions with them.
   `concatMapMaybe`**, chosen by `RunConfig.toolExecutionMode` (with
   `subscribeOn` per call for `PARALLEL_SUBSCRIBE`), and never reads
   `endInvocation` ([N1](../docs/guarantees.md#n1-not-yet-guaranteed-staleness-across-turns)).
-- **Fan-out width is fixed before the run.** ADK's idiom is
-  `SequentialAgent(ParallelAgent(sub-agents with outputKey), synthesizer)`,
+- **The agent tree fixes fan-out width before the run.** ADK's agent idiom
+  is `SequentialAgent(ParallelAgent(sub-agents with outputKey), synthesizer)`,
   whose branch count is fixed at build time. RxJava's
   `Flowable.zip(Iterable, fn)` takes a variable count, but fixes it at
-  subscription ([N2](../docs/guarantees.md#n2-not-yet-guaranteed-variable-n-fan-out)).
+  subscription. ADK's graph API does fan out per input:
+  `ParallelWorkers.parallelNode` (non-experimental since 2.0) runs a node
+  once per list item and outputs the results as one list at the end. Partial
+  results exist in both (`ParallelAgent`'s as `session.state` writes, each
+  `parallelNode` item's output as an event while the node runs), but neither
+  has a typed in-flight collector a reader can query structurally, nor a
+  completion predicate a prover can check
+  ([N2](../docs/guarantees.md#n2-not-yet-guaranteed-variable-n-fan-out)).
 
 [ADR 0004](../docs/adr/0004-libpetri-8-and-adk-1.10.md) records the move
 to ADK 1.10, [ADR 0011](../docs/adr/0011-adk-java-1.13.md) the move to
-1.13, and [ADR 0012](../docs/adr/0012-adk-java-1.15-and-libpetri-11.md) the
-move to 1.15.
+1.13, [ADR 0012](../docs/adr/0012-adk-java-1.15-and-libpetri-11.md) the
+move to 1.15, and [ADR 0013](../docs/adr/0013-adk-java-2.0.md) the move to
+2.0.
 
 ## Source layout
 
@@ -432,7 +486,7 @@ src/main/java/org/libpetri/adk/
 │   ├── OtelEventStore.java                # OT span per transition fire
 │   └── TransitionFailure.java             # a failed transition, as PetriRunner.failures() emits it
 ├── subnet/                                # stock subnets + binding helpers
-│   ├── LlmStepSubnet.java                 # LLM call + Before/After/Error callbacks
+│   ├── LlmStepSubnet.java                 # LLM call + its own Before/After/Error callbacks
 │   ├── LlmStreamingStepSubnet.java        # streaming LLM call, chunk env place, final response
 │   ├── LlmRequests.java                   # package-private LlmRequest factory for the stock subnets
 │   ├── StreamingLlmAgentSubnet.java       # SSE agent loop counterpart to LlmAgentSubnet

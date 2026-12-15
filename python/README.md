@@ -535,7 +535,7 @@ session's next turn.
   `OrchestratorLoop`, never on whatever loop a request arrived on.
 - **Owner-bound lifetime is `finalizer_owned()`** (`weakref.finalize`), the
   counterpart of Java's `cleanerOwned()`. `strong_owned()` stays the default.
-- **ADK Python keeps the voice-activity edges** that ADK Java 1.10.1 drops, so
+- **ADK Python keeps the voice-activity edges** that ADK Java (2.0.0 too) drops, so
   there is no `VadTapGemini` counterpart. The `GenaiLiveConnection` exemplar
   stays as the full-control route (see below).
 - **libpetri-py may re-enter an async transition** while an earlier firing is
@@ -585,7 +585,7 @@ the same input into a typed error `Event` and ends the turn normally.
 
 **Voice-activity edges**
 (`tests/demos/test_voice_vad_edge_adk_foil.py`). The verdict is the reverse of
-Java's. ADK Java 1.15.0's `GeminiLlmConnection` drops the VAD speech-activity
+Java's. ADK Java 2.0.0's `GeminiLlmConnection` drops the VAD speech-activity
 edges; ADK Python 2.16's `GeminiLlmConnection.receive` yields
 `LlmResponse(voice_activity=...)` for a VAD frame, and the live flow copies it
 onto `Event.voice_activity` for the `Runner.run_live` caller. The foil runs

@@ -7,10 +7,12 @@ import com.google.adk.models.LlmRequest;
 import com.google.adk.models.LlmResponse;
 import com.google.genai.Client;
 import com.google.genai.ResponseStream;
+import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentConfig;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.Part;
 import io.reactivex.rxjava3.core.Flowable;
+import java.util.List;
 import java.util.Objects;
 
 /**
@@ -75,10 +77,15 @@ public final class SyncGeminiLlm extends BaseLlm {
 
     @Override
     public Flowable<LlmResponse> generateContent(LlmRequest request, boolean stream) {
-        // Same request preparation ADK's Gemini does — reused, not reimplemented.
+        // ADK's Gemini prepares a request with GeminiUtil (reused here, not
+        // reimplemented), then applies two backend rules of its own, which
+        // GeminiBackend mirrors: v1beta on a default Gemini Developer API
+        // client, and no part metadata on Vertex AI.
         LlmRequest prepared = GeminiUtil.prepareGenenerateContentRequest(
                 request, /* sanitize= */ !client.vertexAI(), /* stripThoughts= */ false);
-        GenerateContentConfig config = prepared.config().orElse(null);
+        List<Content> contents = GeminiBackend.contentsFor(client, prepared.contents());
+        GenerateContentConfig config = GeminiBackend.apply(
+                prepared.config().orElse(null), GeminiBackend.apiVersionFor(client));
         String effectiveModel = prepared.model().orElse(model());
 
         if (stream) {
@@ -86,7 +93,7 @@ public final class SyncGeminiLlm extends BaseLlm {
             // read on the subscribing thread (lazy SSE readLine), never commonPool.
             return Flowable.defer(() -> {
                 ResponseStream<GenerateContentResponse> rs =
-                        client.models.generateContentStream(effectiveModel, prepared.contents(), config);
+                        client.models.generateContentStream(effectiveModel, contents, config);
                 return Flowable.fromIterable(rs)
                         .filter(chunk -> !isStreamTerminator(chunk))
                         .map(LlmResponse::create)
@@ -96,7 +103,7 @@ public final class SyncGeminiLlm extends BaseLlm {
         // fromCallable runs the SYNC genai call on the subscribing thread.
         return Flowable.fromCallable(
                 () -> LlmResponse.create(
-                        client.models.generateContent(effectiveModel, prepared.contents(), config)));
+                        client.models.generateContent(effectiveModel, contents, config)));
     }
 
     /**

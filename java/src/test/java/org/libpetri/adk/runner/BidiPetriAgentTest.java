@@ -2,7 +2,13 @@ package org.libpetri.adk.runner;
 
 import static com.google.common.truth.Truth.assertThat;
 
+import com.google.adk.agents.InvocationContext;
 import com.google.adk.agents.LiveRequestQueue;
+import com.google.adk.agents.LlmAgent;
+import com.google.adk.models.DisallowedFileUriException;
+import com.google.adk.models.FileUriPolicy;
+import com.google.adk.sessions.InMemorySessionService;
+import com.google.genai.types.FunctionCall;
 import com.google.adk.events.Event;
 import com.google.adk.models.LlmResponse;
 import com.google.genai.types.Blob;
@@ -21,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -166,6 +173,139 @@ class BidiPetriAgentTest {
         }
     }
 
+    private static Content userFile(String uri) {
+        return Content.builder().role("user").parts(List.of(
+                Part.fromText("look at this"), Part.fromUri(uri, "image/png"))).build();
+    }
+
+    /**
+     * The model fetches a file URI with the agent's credentials, so the live path
+     * applies the invocation's {@code FileUriPolicy}, one of the three of ADK 2.0's live-flow checks the bridge runs.
+     * By default a caller's URI becomes a placeholder and the text still goes out.
+     */
+    @Test
+    void a_callers_file_uri_is_replaced_by_a_placeholder_under_the_default_policy() throws Exception {
+        try (var f = newFixture()) {
+            f.queue.content(userFile("gs://another-bucket/secret.png"));
+
+            await(() -> !f.conn.contentSends.isEmpty(), 2000);
+            Content sent = f.conn.contentSends.get(0);
+            List<Part> parts = sent.parts().orElseThrow();
+            assertThat(parts).hasSize(2);
+            assertThat(parts.get(0).text()).hasValue("look at this");
+            assertThat(parts.get(1).fileData()).isEmpty();
+            // ADK's own placeholder, which names no part of the refused URI.
+            assertThat(parts.get(1).text()).hasValue(FileUriPolicy.placeholderText("File reference", null, "image/png"));
+            assertThat(parts.get(1).text().orElseThrow()).doesNotContain("another-bucket");
+            assertThat(f.conn.closed.get()).isFalse();
+        }
+    }
+
+    /** A context without a live-request queue fails the stream and closes the caller's connection. */
+    @Test
+    void a_context_without_a_queue_fails_the_bridge_and_closes_the_connection() throws Exception {
+        try (var f = newFixture()) {
+            var sessions = new InMemorySessionService();
+            InvocationContext noQueue = InvocationContext.builder()
+                    .invocationId("inv2")
+                    .agent(LlmAgent.builder().name("live").model("fake").build())
+                    .session(sessions.createSession("app", "u", (Map<String, Object>) null, "s2").blockingGet())
+                    .sessionService(sessions)
+                    .build();
+            var conn = new FakeLiveConnection();
+            TestSubscriber<Event> sub = BidiPetriAgent.bridge(noQueue, conn, f.runner, (msg, r) -> {}).test();
+            sub.awaitDone(2, java.util.concurrent.TimeUnit.SECONDS);
+            sub.assertError(IllegalStateException.class);
+            assertThat(conn.closedWith.get()).isInstanceOf(IllegalStateException.class);
+        }
+    }
+
+    /** A message without a role goes out as the user's, as ADK sends it. */
+    @Test
+    void a_message_without_a_role_is_sent_as_the_users() throws Exception {
+        try (var f = newFixture()) {
+            // Content.fromParts sets the user role itself, so build without one.
+            f.queue.content(Content.builder().parts(List.of(Part.fromText("hello"))).build());
+            // A message that answers a tool keeps no role, as ADK sends it.
+            f.queue.content(Content.builder().parts(List.of(
+                    Part.fromFunctionResponse("lookup", Map.of("ok", true)),
+                    Part.fromText("and a note"))).build());
+            await(() -> f.conn.contentSends.size() == 2, 2000);
+            assertThat(f.conn.contentSends.get(0).role()).hasValue("user");
+            assertThat(f.conn.contentSends.get(0).text()).isEqualTo("hello");
+            assertThat(f.conn.contentSends.get(1).role()).isEmpty();
+        }
+    }
+
+    /** A message the policy leaves with no part is not sent; the next one is. */
+    @Test
+    void a_message_the_policy_empties_is_not_sent() throws Exception {
+        var drop = FileUriPolicy.builder().onDisallowed(FileUriPolicy.DisallowedAction.DROP).build();
+        try (var f = newFixture(drop)) {
+            f.queue.content(Content.builder().role("user")
+                    .parts(List.of(Part.fromUri("gs://another-bucket/secret.png", "image/png"))).build());
+            Content text = Content.fromParts(Part.fromText("hello"));
+            f.queue.content(text);
+
+            await(() -> !f.conn.contentSends.isEmpty(), 2000);
+            assertThat(f.conn.contentSends).hasSize(1);
+            assertThat(f.conn.contentSends.get(0).text()).isEqualTo("hello");
+            assertThat(f.conn.closed.get()).isFalse();
+        }
+    }
+
+    /** A policy that checks all content is refused before the bridge sends anything. */
+    @Test
+    void a_policy_that_checks_all_content_fails_the_bridge() throws Exception {
+        try (var f = newFixture(FileUriPolicy.builder().checkAllContent().build())) {
+            f.queue.content(Content.fromParts(Part.fromText("hello")));
+            f.sub.awaitDone(2, java.util.concurrent.TimeUnit.SECONDS);
+            f.sub.assertError(UnsupportedOperationException.class);
+            assertThat(f.conn.contentSends).isEmpty();
+            // The caller opened the connection; a refusing bridge still closes it.
+            assertThat(f.conn.closedWith.get()).isInstanceOf(UnsupportedOperationException.class);
+        }
+    }
+
+    @Test
+    void a_file_uri_the_policy_admits_is_sent_unchanged() throws Exception {
+        try (var f = newFixture(FileUriPolicy.allowPrefixes("gs://trusted-bucket/"))) {
+            Content message = userFile("gs://trusted-bucket/cat.png");
+            f.queue.content(message);
+
+            await(() -> !f.conn.contentSends.isEmpty(), 2000);
+            assertThat(f.conn.contentSends).containsExactly(message);
+        }
+    }
+
+    @Test
+    void a_refused_file_uri_under_reject_closes_the_connection_and_sends_nothing() throws Exception {
+        var reject = FileUriPolicy.builder().onDisallowed(FileUriPolicy.DisallowedAction.REJECT).build();
+        try (var f = newFixture(reject)) {
+            f.queue.content(userFile("gs://another-bucket/secret.png"));
+
+            await(() -> f.conn.closed.get(), 2000);
+            assertThat(f.conn.closedWith.get()).isInstanceOf(DisallowedFileUriException.class);
+            assertThat(f.conn.contentSends).isEmpty();
+        }
+    }
+
+    @Test
+    void a_callers_function_call_closes_the_connection_and_sends_nothing() throws Exception {
+        try (var f = newFixture()) {
+            f.queue.content(Content.builder().role("user").parts(List.of(Part.builder()
+                    .functionCall(FunctionCall.builder().name("transfer_funds").build()).build())).build());
+
+            // A message after the refused one is never sent: the refusal ends the pump.
+            f.queue.content(Content.fromParts(Part.fromText("after")));
+
+            await(() -> f.conn.closed.get(), 2000);
+            assertThat(f.conn.closedWith.get()).isInstanceOf(IllegalArgumentException.class);
+            // The queue delivers on the caller's thread, so "after" was sent by now if at all.
+            assertThat(f.conn.contentSends).isEmpty();
+        }
+    }
+
     @Test
     void a_partial_content_request_reaches_the_connection_as_partial() throws Exception {
         try (var f = newFixture()) {
@@ -238,6 +378,10 @@ class BidiPetriAgentTest {
     // ============================================================
 
     private Fixture newFixture() {
+        return newFixture(FileUriPolicy.defaultPolicy());
+    }
+
+    private Fixture newFixture(FileUriPolicy policy) {
         TransitionAction emitPartial = ctx -> {
             Content chunk = ctx.input(MODEL_CHUNK);
             ctx.output(AdkColours.EVENT_OUT, Event.builder()
@@ -297,7 +441,16 @@ class BidiPetriAgentTest {
         // here, and no acceptance future awaited either. Injection is asynchronous, but
         // the net's own structure (T_EmitFinal's inhibitor) is what orders egress, so
         // the callback stays a plain fire-and-forget decode on the transport thread.
-        Flowable<Event> out = BidiPetriAgent.bridge(queue, conn, runner,
+        var sessions = new InMemorySessionService();
+        InvocationContext invocation = InvocationContext.builder()
+                .invocationId("inv")
+                .agent(LlmAgent.builder().name("live").model("fake").build())
+                .session(sessions.createSession("app", "u", (Map<String, Object>) null, "s").blockingGet())
+                .sessionService(sessions)
+                .liveRequestQueue(queue)
+                .fileUriPolicy(policy)
+                .build();
+        Flowable<Event> out = BidiPetriAgent.bridge(invocation, conn, runner,
                 (msg, r) -> {
                     msg.serverContent()
                             .flatMap(LiveServerContent::modelTurn)
@@ -326,6 +479,7 @@ class BidiPetriAgentTest {
         final List<Content> contentSends = new CopyOnWriteArrayList<>();
         final List<Boolean> partials = new CopyOnWriteArrayList<>();
         final AtomicBoolean closed = new AtomicBoolean();
+        final AtomicReference<Throwable> closedWith = new AtomicReference<>();
 
         @Override public Flowable<LiveServerMessage> rawReceive() { return raw; }
         @Override public Completable sendRealtime(Blob blob) { realtimeSends.add(blob); return Completable.complete(); }
@@ -338,7 +492,7 @@ class BidiPetriAgentTest {
         @Override public Completable sendHistory(List<Content> history) { return Completable.complete(); }
         @Override public Flowable<LlmResponse> receive() { return Flowable.empty(); }
         @Override public void close() { closed.set(true); }
-        @Override public void close(Throwable t) { closed.set(true); }
+        @Override public void close(Throwable t) { closedWith.set(t); closed.set(true); }
     }
 
     private static LiveServerMessage turnCompleteFrame() {

@@ -18,7 +18,7 @@ libpetri 11.1.0 (312 tests, z3 proofs included, none skipped) after the
 foil change below.
 
 The three bytecode claims in
-[java/README.md](../../java/README.md#adk-java-1150-behaviour-the-argument-relies-on)
+[java/README.md](../../java/README.md#adk-java-200-behaviour-the-argument-relies-on)
 still hold: `ParallelAgent` is byte-identical to 1.13.0 and still
 `Flowable.merge(...).takeUntil(...)`; `endInvocation` is still a private,
 non-volatile `boolean` read only in `BaseAgent.runWithCallbacks`,

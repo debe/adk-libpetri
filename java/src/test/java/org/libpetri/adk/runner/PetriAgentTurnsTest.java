@@ -1053,6 +1053,71 @@ class PetriAgentTurnsTest {
                 .build();
     }
 
+    /**
+     * ADK 2.0's {@code Runner} applies the app's {@code FileUriPolicy} to the
+     * caller's message before the agent runs, and {@code USER_IN} receives the
+     * message it admitted. By default a file URI becomes a text placeholder and
+     * the turn still runs; nothing in the net has to check it again.
+     */
+    @Test
+    void user_in_receives_the_message_as_the_runners_file_uri_policy_admitted_it() throws Exception {
+        var received = new CompletableFuture<Content>();
+        var net = PetriNet.builder("file-uri")
+                .place(AdkColours.USER_IN)
+                .place(AdkColours.EVENT_OUT)
+                .transition(Transition.builder("Answer")
+                        .inputs(Arc.In.one(AdkColours.USER_IN))
+                        .outputs(Arc.Out.place(AdkColours.EVENT_OUT))
+                        .action(ctx -> {
+                            received.complete(ctx.input(AdkColours.USER_IN));
+                            ctx.output(AdkColours.EVENT_OUT, Event.builder().author(AGENT)
+                                    .content(Content.builder().role("model")
+                                            .parts(List.of(Part.fromText("seen"))).build())
+                                    .build());
+                            return CompletableFuture.completedFuture(null);
+                        })
+                        .build())
+                .build();
+        var adk = new InMemoryRunner(PetriAgent.builder(AGENT, registry, key -> PetriRunner.builder(net)
+                        .environmentPlace(AdkColours.USER_IN)
+                        .orchestratorExecutor(EXECUTOR)
+                        .start())
+                .build());
+        var session = session(adk);
+        var message = Content.builder().role("user").parts(List.of(Part.fromText("look"),
+                Part.fromUri("gs://another-bucket/secret.png", "image/png"))).build();
+        var turn = adk.runAsync(session.userId(), session.id(), message, RunConfig.builder().build()).test();
+
+        assertThat(replyOf(turn)).isEqualTo("seen");
+        List<Part> parts = received.get(5, TimeUnit.SECONDS).parts().orElseThrow();
+        assertThat(parts).hasSize(2);
+        assertThat(parts.get(0).text()).hasValue("look");
+        assertThat(parts.get(1).fileData()).isEmpty();
+        assertThat(parts.get(1).text()).isPresent();
+    }
+
+    /**
+     * A policy that checks all content would be applied by ADK inside
+     * {@code BaseLlmFlow}, which a net's model calls never pass through, so
+     * PetriAgent refuses it instead of silently not applying it. No runner
+     * is created.
+     */
+    @Test
+    void a_file_uri_policy_that_checks_all_content_is_refused() throws Exception {
+        var adk = com.google.adk.runner.Runner.builder()
+                .agent(agent(new HeldLlm()))
+                .appName("app")
+                .sessionService(new com.google.adk.sessions.InMemorySessionService())
+                .fileUriPolicy(com.google.adk.models.FileUriPolicy.builder().checkAllContent().build())
+                .build();
+        var session = adk.sessionService()
+                .createSession("app", "user-1", (Map<String, Object>) null, "session-1").blockingGet();
+        var turn = turn(adk, session, "hi");
+        assertThat(turn.await(5, TimeUnit.SECONDS)).isTrue();
+        turn.assertError(UnsupportedOperationException.class);
+        assertThat(registry.find(SessionKey.from(session))).isEmpty();
+    }
+
     private static Session session(InMemoryRunner adk) {
         return adk.sessionService()
                 .createSession(adk.appName(), "user-1", (Map<String, Object>) null, "session-1")

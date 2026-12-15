@@ -88,6 +88,40 @@ existed.
   `1.77.0` transitively; ADK 1.15 keeps it. See
   [ADR 0011](docs/adr/0011-adk-java-1.13.md) and
   [ADR 0012](docs/adr/0012-adk-java-1.15-and-libpetri-11.md).
+- **google-adk 2.0.0** (from 1.15.0; genai `1.77.0` -> `2.7.0`, protobuf
+  stays `4.33.5`). No public member we use was removed and every turn,
+  proof and foil keeps its result. ADK's `Runner` now filters the caller's
+  message under a `FileUriPolicy` before `PetriAgent` reads it: by default a
+  file URI part becomes a text placeholder, so set `fileUriPolicy(...)` on
+  `App` or `Runner` to let trusted URIs reach the net. `VoiceVadEdgeAdkFoilTest`
+  follows `convertToServerResponse`'s new transcription argument. See
+  [ADR 0013](docs/adr/0013-adk-java-2.0.md).
+- **Breaking (`@Experimental`): `BidiPetriAgent.bridge` takes the
+  `InvocationContext`** instead of its `LiveRequestQueue`, and runs three of
+  the checks ADK 2.0's live flow (`BaseLlmFlow.sendLiveContent`) runs on what the
+  caller sends: a message with a function call closes the connection, a
+  file URI goes through the invocation's `FileUriPolicy` (by default it
+  becomes a placeholder), and a message with no role and no function
+  response goes out with the user role, as ADK gives it. It also refuses a
+  policy that checks all content; that refusal, and a context without a
+  `LiveRequestQueue`, close the caller's connection with the error and
+  return an error stream. It does not run the plugins' and the agent's
+  before-model callbacks on the caller's content, nor append the user's
+  turn to the session, as `sendLiveContent` does; a net's own model calls
+  run no plugin model callbacks either, so a guardrail written as a
+  before-model callback sees neither. Pass `ctx` where you passed
+  `ctx.liveRequestQueue().orElseThrow()`.
+- **`PetriAgent` refuses a `FileUriPolicy` that checks all content.** ADK
+  applies such a policy to every model request inside `BaseLlmFlow`, which a
+  net's own model calls never pass through, so the invocation fails instead
+  of running without the check.
+- **The Gemini exemplars stay on `v1beta`.** genai 2 defaults a Gemini
+  Developer API client to `v1`, which has no Live API. ADK's own `Gemini`
+  sets `v1beta` per request for such a client; `SyncGeminiLlm` and
+  `SyncGeminiLiveConnection` bypass it, so they now apply the same rule
+  (`demos/GeminiBackend`), and a version set on the client still wins. On
+  Vertex AI they also clear part metadata, which genai refuses there, as
+  ADK's `Gemini` does. Copies of either exemplar need the same change.
 - **A model that throws reaches `OnModelError`.** `LlmStepSubnet`'s
   `LlmCall` defers `generateContent`, so a `BaseLlm` that throws instead of
   returning `Flowable.error` takes the model-error path (and its recovery

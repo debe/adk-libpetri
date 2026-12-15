@@ -291,7 +291,7 @@ Each one rules out a class of bug by construction.
 ## Java port
 
 The Java port runs the same nets behind the same `PetriAgent` on ADK Java
-1.15.0, in place of `SequentialAgent`, `ParallelAgent`, `LoopAgent`,
+2.0.0, in place of `SequentialAgent`, `ParallelAgent`, `LoopAgent`,
 `BaseLlmFlow` and `AgentTransfer`.
 
 ```xml
@@ -303,7 +303,7 @@ The Java port runs the same nets behind the same `PetriAgent` on ADK Java
 ```
 
 Not on Maven Central yet: build it with `cd java && ./mvnw install`. Java 25,
-ADK Java 1.15.0, libpetri 11.1.0. Read the
+ADK Java 2.0.0, libpetri 11.1.0. Read the
 [protobuf version floor](java/README.md#protobuf-version-floor) before you pin
 protobuf yourself. The same agent as above:
 
@@ -342,7 +342,7 @@ may break its API.
 | Port | ADK (source) | libpetri (source) | Release |
 |---|---|---|---|
 | **Python** ([`python/`](python/)) | ADK Python 2.16 (`google-adk~=2.16.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.1.0 |
-| **Java** ([`java/`](java/)) | ADK Java 1.15.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
+| **Java** ([`java/`](java/)) | ADK Java 2.0.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0, unreleased |
 | TypeScript, Rust | reserved | | |
 
 Each port has its own version and tags (`python/v…`, `java/v…`).

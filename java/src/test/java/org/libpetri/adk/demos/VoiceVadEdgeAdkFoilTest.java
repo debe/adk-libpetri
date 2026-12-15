@@ -90,9 +90,13 @@ class VoiceVadEdgeAdkFoilTest {
 
     /**
      * ADK's real LiveServerMessage -> LlmResponse mapping, reached via reflection.
-     * Since ADK 1.15 it takes the connection's text buffer
-     * ({@code GeminiLlmConnection.PendingText}) as a second argument; a fresh
-     * one is what a connection holds before its first message.
+     * It takes the connection's buffers: the text buffer
+     * ({@code GeminiLlmConnection.PendingText}, since ADK 1.15) and, since ADK
+     * 2.0, the transcription buffer ({@code PendingTranscriptions}, built with
+     * whether input transcriptions arrive in full, true only for Gemini 3.x
+     * Live models). Fresh ones are what a connection holds before its first
+     * message; {@code false} is the pre-3.x default, and a VAD-only frame
+     * reads neither buffer.
      */
     @SuppressWarnings("unchecked")
     private static List<LlmResponse> adkConvert(LiveServerMessage msg) throws Exception {
@@ -100,11 +104,17 @@ class VoiceVadEdgeAdkFoilTest {
                 Class.forName(GeminiLlmConnection.class.getName() + "$PendingText");
         Constructor<?> newPendingText = pendingTextClass.getDeclaredConstructor();
         newPendingText.setAccessible(true);
+        Class<?> pendingTranscriptionsClass =
+                Class.forName(GeminiLlmConnection.class.getName() + "$PendingTranscriptions");
+        Constructor<?> newPendingTranscriptions =
+                pendingTranscriptionsClass.getDeclaredConstructor(boolean.class);
+        newPendingTranscriptions.setAccessible(true);
         Method m = GeminiLlmConnection.class.getDeclaredMethod(
-                "convertToServerResponse", LiveServerMessage.class, pendingTextClass);
+                "convertToServerResponse", LiveServerMessage.class, pendingTextClass,
+                pendingTranscriptionsClass);
         m.setAccessible(true);
-        Observable<LlmResponse> out =
-                (Observable<LlmResponse>) m.invoke(null, msg, newPendingText.newInstance());
+        Observable<LlmResponse> out = (Observable<LlmResponse>) m.invoke(null, msg,
+                newPendingText.newInstance(), newPendingTranscriptions.newInstance(false));
         return out.toList().blockingGet();
     }
 

@@ -196,14 +196,27 @@ Cheap, ordered, and stops early when nothing on our surface moved.
    `concatMapSingle`) is the failure mode a green build cannot catch. Pay
    specific attention to `Runner`, `BaseLlmFlow`, and `Event`'s
    partial/turnComplete/finalResponse predicates.
-4. **Re-run the foils.** `./mvnw test -Dtest="*AdkFoil*"`. These assert that
+4. **Re-run the foils.** `./mvnw test -Dtest="*AdkFoil*,*AdkOnlyFoil*"` (the
+   second glob takes the `Pattern{A,B,C}_AdkOnlyFoilTest`s). These assert that
    stock ADK still behaves the way the README's argument requires. A foil going
    red is good news about ADK and means the README claim needs updating, not
    the test silencing.
 5. **Re-confirm the two bypass rationales by grep**, since neither has a test:
    `Gemini.java` still `thenApplyAsync`-hops on `generateContent`'s path (in
    the private `sendRequest` since 1.12), and
-   `GeminiLlmConnection` still has no `voiceActivity` mapping.
+   `GeminiLlmConnection` still has no `voiceActivity` mapping. Then read what
+   `Gemini.generateContent`, `Gemini.connect` and `GeminiLlmConnection` do to
+   a request beyond `GeminiUtil`. `demos/GeminiBackend` mirrors two rules
+   (since 2.0: `v1beta` on a default Gemini Developer API client, no part
+   metadata on Vertex AI); check that they still hold and that no new one
+   needs mirroring. As of 2.0.0, `GeminiLlmConnection` applies three live
+   request rules the exemplars do not mirror, which a copy must add if it
+   needs them: audio and images in separate realtime fields for Gemini 3.x
+   Live and 3.5 Live Translate models, a content of only function responses
+   sent through `sendToolResponse`, and `sendHistory`'s filtering
+   (`LiveHistory.replayableParts`, `turnComplete` from the last role). Keep
+   that list current in `GeminiBackend`'s javadoc. No test compares the two,
+   because the exemplars bypass that code.
 6. **Full suite**, then update this ADR's "what changed" section with the new
    delta and the version in Scope.
 

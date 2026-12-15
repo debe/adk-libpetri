@@ -1,6 +1,7 @@
 package org.libpetri.adk.demos;
 
 import static com.google.common.truth.Truth.assertThat;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.google.adk.models.BaseLlm;
@@ -12,6 +13,8 @@ import com.google.genai.types.Content;
 import com.google.genai.types.GenerateContentResponse;
 import com.google.genai.types.HttpOptions;
 import com.google.genai.types.Part;
+import com.google.auth.oauth2.AccessToken;
+import com.google.auth.oauth2.GoogleCredentials;
 import com.sun.net.httpserver.HttpServer;
 import io.reactivex.rxjava3.core.Flowable;
 import java.net.InetSocketAddress;
@@ -140,6 +143,103 @@ class SyncGeminiLlmTest {
             assertThat(mappedOn.get()).isNotInstanceOf(ForkJoinWorkerThread.class);
         } finally {
             caller.shutdownNow();
+            client.close();
+            server.stop(0);
+        }
+    }
+
+    /**
+     * genai 2 defaults a Gemini Developer API client to {@code v1}; ADK's own
+     * {@code Gemini} keeps such a client on {@code v1beta} per request, and
+     * this bypass must too, or preview models and the {@code -latest} aliases
+     * stop resolving once the exemplar replaces ADK's wrapper. Skipped when
+     * {@code GOOGLE_GENAI_API_VERSION} is set: genai reads it, and the client
+     * would then not have the default version this test is about.
+     */
+    @Test
+    void a_default_developer_api_client_is_sent_v1beta_like_adks_gemini() throws Exception {
+        assumeTrue(System.getenv("GOOGLE_GENAI_API_VERSION") == null, "GOOGLE_GENAI_API_VERSION is set");
+        assertThat(send(developer(null), simpleRequest("hi")).path())
+                .startsWith("/v1beta/models/gemini-2.0-flash:generateContent");
+    }
+
+    /** A version set on the client wins, as it does in ADK's {@code Gemini}. */
+    @Test
+    void a_version_set_on_the_client_is_kept() throws Exception {
+        assertThat(send(developer("v1"), simpleRequest("hi")).path())
+                .startsWith("/v1/models/gemini-2.0-flash:generateContent");
+    }
+
+    /**
+     * genai refuses part metadata on Vertex AI before it sends anything, so
+     * ADK's {@code Gemini} clears it there; without the same rule this request
+     * fails in genai and never reaches the server.
+     */
+    @Test
+    void part_metadata_is_cleared_on_vertex_ai_like_adks_gemini() throws Exception {
+        var sent = send(vertex(), requestWithPartMetadata());
+        assertThat(sent.path()).contains("/models/gemini-2.0-flash:generateContent");
+        assertThat(sent.body()).contains("\"text\":\"hi\"");
+        assertThat(sent.body()).doesNotContain("partMetadata");
+    }
+
+    /** The Gemini Developer API accepts part metadata, and ADK's {@code Gemini} leaves it there. */
+    @Test
+    void part_metadata_is_kept_on_the_gemini_developer_api() throws Exception {
+        assertThat(send(developer("v1beta"), requestWithPartMetadata()).body()).contains("partMetadata");
+    }
+
+    /** The one request {@code SyncGeminiLlm} sent. */
+    private record Sent(String path, String body) {}
+
+    private static LlmRequest requestWithPartMetadata() {
+        return LlmRequest.builder()
+                .contents(List.of(Content.builder().role("user").parts(List.of(Part.builder()
+                        .text("hi").partMetadata(Map.of("source", "a2a")).build())).build()))
+                .build();
+    }
+
+    /** A Gemini Developer API client, never Vertex AI whatever the environment says. */
+    private static java.util.function.Function<String, Client> developer(String apiVersion) {
+        return baseUrl -> {
+            var options = HttpOptions.builder().baseUrl(baseUrl);
+            if (apiVersion != null) {
+                options.apiVersion(apiVersion);
+            }
+            return Client.builder().vertexAI(false).apiKey("test-key").httpOptions(options.build()).build();
+        };
+    }
+
+    private static java.util.function.Function<String, Client> vertex() {
+        return baseUrl -> Client.builder().vertexAI(true).project("p").location("us-central1")
+                .credentials(GoogleCredentials.create(new AccessToken("test-token", null)))
+                .httpOptions(HttpOptions.builder().baseUrl(baseUrl).build())
+                .build();
+    }
+
+    /** Sends {@code request} through {@code SyncGeminiLlm} to a local server and records it. */
+    private static Sent send(java.util.function.Function<String, Client> clientFor, LlmRequest request)
+            throws Exception {
+        var sent = new AtomicReference<Sent>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            String body = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            sent.set(new Sent(exchange.getRequestURI().getPath(), body));
+            byte[] reply = CANNED_RESPONSE.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, reply.length);
+            try (var os = exchange.getResponseBody()) {
+                os.write(reply);
+            }
+        });
+        server.start();
+        Client client = clientFor.apply("http://127.0.0.1:" + server.getAddress().getPort());
+        try {
+            new SyncGeminiLlm("gemini-2.0-flash", client)
+                    .generateContent(request, /* stream */ false)
+                    .blockingFirst();
+            return sent.get();
+        } finally {
             client.close();
             server.stop(0);
         }

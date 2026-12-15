@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 668" width="860" height="668" role="img" aria-labelledby="bidi-title bidi-desc">
   <title id="bidi-title">BIDI halves</title>
-  <desc id="bidi-desc">The bridge (Java BidiPetriAgent.bridge, Python bidi_petri_agent.bridge) pumps LiveRequestQueue requests into a LiveConnection, hands each raw server message to the caller's onServerMessage callback, which injects content and signals into the session runner, and returns the runner's egress, adkEvents, to the ADK Runner. Below, the ways to get voice-activity edges: Java VadTapGemini, Java SyncGeminiLiveConnection, and in Python stock ADK's Event.voice_activity or GenaiLiveConnection.</desc>
+  <desc id="bidi-desc">The bridge (Java BidiPetriAgent.bridge, which takes the InvocationContext and reads its queue; Python bidi_petri_agent.bridge, which takes the queue) pumps LiveRequestQueue requests into a LiveConnection, hands each raw server message to the caller's onServerMessage callback, which injects content and signals into the session runner, and returns the runner's egress, adkEvents, to the ADK Runner. Below, the ways to get voice-activity edges: Java VadTapGemini, Java SyncGeminiLiveConnection, and in Python stock ADK's Event.voice_activity or GenaiLiveConnection.</desc>
   <!-- Intended display width: 860 px (1:1). White card, no dark-mode overrides: the palette and
        arc styles follow docs/assets/diagram-legend.svg ("Component diagrams" row).
        Drawn from java/.../runner/BidiPetriAgent.java (bridge), LiveConnection.java,
@@ -37,9 +37,9 @@
 
   <!-- ===== bridge frame ===== -->
   <rect class="frame" x="140" y="48" width="500" height="244" rx="8"/>
-  <text class="m" x="156" y="68">bridge(inbound, connection, runner, onServerMessage)</text>
-  <text class="c" x="156" y="85">Java: BidiPetriAgent.bridge → Flowable&lt;Event&gt;</text>
-  <text class="c" x="156" y="100">Python: bidi_petri_agent.bridge → AsyncGenerator[Event]</text>
+  <text class="m" x="156" y="68">bridge(ctx | inbound, connection, runner, onServerMessage)</text>
+  <text class="c" x="156" y="85">Java: BidiPetriAgent.bridge, ctx = the InvocationContext → Flowable&lt;Event&gt;</text>
+  <text class="c" x="156" y="100">Python: bidi_petri_agent.bridge, inbound = the queue → AsyncGenerator[Event]</text>
 
   <!-- ADK Runner -->
   <rect class="box" x="16" y="116" width="112" height="170" rx="6"/>
