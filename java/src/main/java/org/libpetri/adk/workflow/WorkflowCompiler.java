@@ -31,7 +31,7 @@ import org.libpetri.core.TransitionAction;
 
 /**
  * Compiles an ADK Java 2.0 {@link Workflow} into a net whose transitions run
- * each node through ADK's own node runner ({@link Context#runNode}), as the
+ * each node through ADK's own node runner ({@link com.google.adk.agents.Context#runNode}), as the
  * Python port's {@code compile_workflow} does (ADR 0014).
  *
  * <p>This first slice compiles a <b>linear</b> graph only: START has one

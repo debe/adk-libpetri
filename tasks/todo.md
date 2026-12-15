@@ -355,6 +355,13 @@ Numbers and readings in ADR 0014. Raw: scratchpad bench6-wf, bench7-wf.
 - The one-carrier surefire run moved into a profile active when `test` is
   unset, so `-Dtest=X` runs only X again.
 
+## CI on 4aea107: tests green, Javadoc red
+`WorkflowCompiler`'s class javadoc linked `Context#runNode` without an
+import; CI's `./mvnw -B -q javadoc:javadoc` step runs after verify, so the
+earlier red run never reached it. The link is qualified now, and CI's
+javadoc command passes locally. Lesson: run every step of the CI job
+locally before a push, not only `verify`.
+
 ## Checklist
 - [x] Memory updated (working mode)
 - [x] PRs #2-#8 closed (as `debe`, with the engineer's permission; gh switched back)
