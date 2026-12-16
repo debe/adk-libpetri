@@ -1,3 +1,693 @@
+# Java workflow slice 4, v2: retries in the net (the engineer's decision)
+
+The first design (ADK's `runAttempts` retrying inside one run) is
+superseded: four review rounds kept finding differences that came from it
+(terminals holding the claim through a backoff, one input object for all
+attempts, a rejected input not retried). Decision (2026-12-16): retries
+work as in the Python port, with Petri-net semantics: each attempt reads
+its input and produces a fresh token, the retry loop and its backoff are
+topology, and terminals behave as in Python. Research:
+`research-17761.md` (Python), `research-20613.md` (ADK Java seams),
+`research-20621.md` (Java change points) in the session scratchpad.
+
+## Contract (draft, for the engineer's check-in)
+
+**Topology (Python's names), per function node N with A = maxAttempts > 1:**
+- Places `wf/N/retry1..retry{A-1}` and `wf/N/again`, colour `Retry(trigger,
+  runId, attempt)`.
+- `Wf_N_Run`'s XOR gains `retry1` (no give-back: the token holds N's idle
+  and its concurrency permit). `Wf_N_Retry`: in `wf/N/again`, the same XOR
+  with `retry{a+1}`, inhibitor `wf/failed`, the terminal reset as Run.
+- `Wf_N_Backoff{i}`: `retry{i} -> again`, `delayed(d_i)` (ADK's delay for
+  attempt i without jitter), inhibitor `wf/failed`. No `wf/quiet` arc
+  (libpetri Java restarts a timed transition's clock when another firing
+  disables it; the ends cannot fire anyway while the token holds the idle).
+- `Wf_N_CancelRetry_<stage>` per stage (read `wf/failed`, priority 30)
+  hands the idle (and permit) back. No `DropRetry` (Java has no abort).
+- Retry places stay out of `work()`, `againPlaces()` and every end's
+  resets and inhibitors: every end and `Wf_Start` read the idles.
+- `verify(k)` proves the folded net (the net without retries, which is
+  today's net); a fold-equivalence test proves the full net with A = 3 and
+  k = 1 gives the same verdicts (Python's
+  `test_folding_the_retry_loop_keeps_the_verdicts`). Attempts capped (8).
+
+**Each attempt is one `runChild` of a copy without a retry policy**
+(`toBuilder().config(...retryConfig(null))`, public), under the same
+reserved run id (ADK reruns a failed run id): the same path and branch, an
+input decoded afresh, ADK's own error event per failed attempt, the
+node's timeout per attempt (kept on the copy).
+- Retry decision: ADK's own `RetryConfig.shouldRetry` and the undrawn
+  `delayFor` (package-private: called reflectively, pinned in
+  `AdkSeamsTest`, so the decision cannot drift from ADK's), and only for
+  the node's own failure (`errorNodePath` equals the attempt's path, one
+  `ChildRuns` helper), as ADK's `!childFailed`.
+- A rejected input (raised in the caller) counts as an attempt failure and
+  is retried by the same decision; its events stay known difference 1
+  (one event at the workflow's path, natively one per attempt at the
+  node's).
+- `ctx.attemptCount()`: set on the attempt's state by a body wrapper on
+  the copy (reflection: `FunctionNode.body`, the final
+  `NodeExecutionState.attemptCount`; JEP 500 warns from JDK 26), as Python
+  patches `_attempt_count`.
+- Dynamic children of a body (`ctx.runNode`): natively attempts share
+  `childRunCounts`/`childRuns`; the wrapper carries them into the next
+  attempt (reflection), so grandchildren get the next run ids.
+- A retryable failure holds the run (`TurnRuns` "hold" end: no give-back,
+  no `failTurn`); a sibling's failure then cancels the pending retry
+  through `CancelRetry`.
+
+**Terminals as in Python: no `wf/outputClaim`.** Terminal runs run at the
+same time. Each terminal attempt resets the caller's output state and
+claims it under a per-turn lock (reflective `startChild`, which claims
+eagerly, subscribed outside the lock), and the net owns the turn's output:
+`Wf_EndTurnOutput_T` writes it as ADK's `Scheduler.finalizeRun` does
+(`produceOutput`, public, plus the package-private `markOutputEmitted`).
+That removes known difference 4, `ChildRuns`' restore of the earlier
+output, and the claim's one proof claim, "one terminal run at a time"
+(`wf/outputClaim` bounded by 1); every other claim stays as it was. Terminal outputs keep today's
+places (`terminal(T)`, `newOutput`, the conflict ends).
+
+**Still refused:** the workflow's own retry policy and timeout (ADK Java
+does not pass a workflow's policy to its children; a workflow retry
+reruns the workflow replaying finished nodes).
+
+**Non-goals:** `requestInput`, agent nodes, an abort transition, jitter
+windows (the backoff waits ADK's undrawn delay, as Python).
+
+**Must change:** `PetriWorkflowRetryParityTest` (the terminal tests become
+parity tests; a dynamic-child retry test; a rejected-input retry test), a
+structure pin of the loop (names, Retry inputs exactly `wf/a/again`,
+Backoff timing), the claim-related tests and proofs, ADR 0014 decisions
+5 and 7, ADR 0002, spec/07 WF-005, the coverage matrix, CHANGELOG.
+**New:** a ManualClock net test (the backoff waits d_i; a failure during
+it fires CancelRetry), `TurnRunsTest` hold end, `AdkSeamsTest` pins for
+every new reflective member and the same-run-id rerun. **Must stay:** every
+non-retry workflow test (the nets without retries do not change, except
+that `wf/outputClaim`, its arcs and its claim are gone), the proofs on
+the folded net, the goldens.
+
+## Build notes (v2)
+
+- **Tree.** A second builder edited the same files until it was stopped.
+  Kept its pieces that match this contract: `NodeAttempts` (the retry
+  seams), `TurnRuns.attempted`/`outputLock`/`hold`, the `Retry` colour,
+  the loop structure, `fold` and `bindFolded`, the removal of
+  `OUTPUT_CLAIM`. My `ChildRuns` rewrite replaced its version and was cut
+  to its call sites (`reserve`, `path`, `run(..., runId, outputLock)`,
+  `finishTurn`). Dropped its `retainAll` in `bind` (it weakened the exact
+  key check): the folded bind now leaves the loop's actions out on purpose.
+- **Output as `finalizeRun`.** `NodeOutput` carries `carried` (the
+  terminal event carried the output); `Wf_EndTurnOutput_T` writes it
+  through `ChildRuns.finishTurn`, marked unless not carried and the
+  workflow delegates to a node. Pinned by
+  `a_replayed_terminal_output_is_sent_for_a_delegating_caller_as_natively`.
+- **Tests.** New: `PetriWorkflowRetryClockTest` (3: exact backoffs on
+  `ManualClock`, a sibling failure during the backoff, a disposed turn's
+  backoff), `WorkflowCompilerTest` structure pins, the 8-attempt refusal,
+  the fold equivalence (Proven per claim on both nets) and the fold equal
+  to the one-attempt net, `TurnRunsTest` hold tests, `AdkSeamsTest` (the
+  claim under the lock, attempts against ADK's own loop, own failure),
+  `PetriWorkflowRetryParityTest` (a failure the policy does not name, the
+  two terminal tests as parity tests, the rejected input retried).
+  A dynamic-child retry test at workflow level is impossible: a node that
+  calls `ctx.runNode` must rerun on resume, which the compiler refuses;
+  the carry is pinned at seam level instead.
+- **Gate.** `./mvnw -B -o verify`: 510 + 9 tests, 0 failures, 0 skipped;
+  javadoc clean; SpecFixturesTest and ReadmeDiagramsTest unchanged (no
+  golden net has a retry policy).
+- **Mutants** (`mut-v2/`): 17 killed (retry branch, decision skipped,
+  backoff timing, no backoff, CancelRetry gone, hold gives back, hold
+  fails the turn, own-failure check, shouldRetry ignored, attemptCount
+  not written, child maps not carried, net output dropped, carried always,
+  carried never, claim reset gone, fold drops Run, fold drops failure
+  branches); 1 survives: the claim lock (claims start on the one
+  orchestrator thread, so the lock is redundant with libpetri's executors;
+  kept per the contract). A `disposed` hook I tried in `NetNodeBase`
+  survived its mutant too (ADK already refuses the next attempt once the
+  caller ended), so it was removed: `NetNodeBase` is unchanged.
+- **Static.** lizard -C 10: 0 warnings (avg CCN 1.5). PMD: 71 findings on
+  the 7 main files (41 on HEAD's 6), the same kinds (reflection catches,
+  accessibility, synchronized, field names).
+- **Deviations.** The workflow timeout refusal drops "runs terminals one
+  at a time" (no longer true). A rejected input is now retried by the net
+  (difference 1 changes: one error event at the workflow's path instead
+  of one per attempt). A disposed turn's net waits out a pending backoff
+  (no abort family), the next attempt runs nothing.
+- **Open risks.** A replayed terminal's `adoptReplayedOutput` needs the
+  caller DELEGATED; a sibling's emit or a sibling's failed attempt
+  (`releaseOutputDelegation`) between its claim and its replay withdrew
+  the claim and failed the turn. Fixed in review round 1 (class C):
+  `ChildRuns.run` takes the replayed output all the same. Writing the
+  final `attemptCount` works on Java 25; a JDK enforcing JEP 500 will
+  refuse it (round 1, class B: the attempt then fails at once with a
+  `WorkflowConfigurationException` naming the member). A session-end
+  `close(key)`/`close()` waits until the net is quiescent: made while a
+  node of a running turn waits to retry, it waits for the rest of the
+  turn (the node's remaining attempts and backoffs, and the nodes after
+  it, run after the session ended); made after the turn was disposed, it
+  waits only for the pending backoff. Under ADK's default policy the
+  backoffs add up to at most 15 s (rounds 3 and 4; no abort family by the
+  contract, roadmap 4 adds `Wf_AbortTurn` and `Wf_N_DropRetry_*`).
+
+## Review round 1 (28 findings: 1 major, 27 minor, all confirmed)
+
+Fixed by class, not by instance.
+
+- **A. Seams required beyond their use** (adk-parity-1, tests-1).
+  `ChildRuns.check()` no longer calls `NodeAttempts.check()`;
+  `refuseRetries` calls it only for a node with more than one attempt,
+  and `backoffs`/`attempt` require the seams only then. The carry
+  (`childRunCounts`/`childRuns`) is kept, for roadmap slice 4's agent and
+  rerun-on-resume nodes, and every description of it (NodeAttempts'
+  javadoc, spec/07 WF-005, ADR 0014 decisions 5 and 7, CLAUDE.md, the
+  coverage matrix, the upstream draft) now says no compiled workflow
+  reaches it while rerun-on-resume nodes are refused, and that it is
+  pinned at seam level only. New test
+  `AdkSeamsTest.a_workflow_without_retries_compiles_when_a_retry_seam_moved`:
+  ADK's and this package's classes loaded anew by a test class loader
+  with `RetryConfig.shouldRetry` renamed in the class bytes; a retry-free
+  workflow compiles, a retried one fails naming the member.
+- **B. A runtime seam failure misattributed or hanging the turn**
+  (concurrency-1, concurrency-2). (1) The run's error handling moved to
+  `WorkflowCompiler.settle`, which never throws: a retry decision that
+  throws fails the turn with a `WorkflowFailure` naming the node and the
+  throw. (2) `Seams.resolve` checks `shouldRetry` returns `boolean` and
+  `delayFor` a `Duration` (`NodeAttempts.declared`), and that
+  `NodeExecutionState` is not a record. (3) `continueFrom`'s writes go
+  through `NodeAttempts.written`: a failure becomes a
+  `WorkflowConfigurationException` naming the member, which ADK's
+  `shouldRetry` never retries. A probe of the final-field write at resolve
+  time needs a `NodeExecutionState` instance, which only ADK's
+  package-private builder makes (more reflection), so it is not done; the
+  record check is the cheap part. Tests: `TurnRunsTest.a_retry_decision_that_throws_fails_the_turn`
+  (tests `settle` directly), `AdkSeamsTest.a_seam_whose_return_type_changed_counts_as_moved`
+  (tests `declared` directly), `AdkSeamsTest.a_write_refused_inside_an_attempt_names_the_seam_and_is_not_retried`
+  (tests `written` directly, then runs an attempt that fails with its
+  exception and checks the net's retry decision says no, where a plain
+  failure says yes). No package-private hook was added. (Superseded:
+  round 2 added the `countWrite` hook and ran a real attempt 2; round 3
+  replaced the hook with writes handed to one attempt, `Writes`.)
+- **C. A replayed terminal's claim withdrawn off the lock** (concurrency-3).
+  A structural fix exists without new reflection: ADK's adoption fails
+  only after the child run succeeded, and ADK keeps a successful run's
+  entry. `ChildRuns.run` (with an output lock) maps an
+  `IllegalStateException` to the replayed output when ADK holds the run as
+  finished with an output no event carried; the net writes the turn's
+  output itself, so the adoption is not needed. New test
+  `PetriWorkflowParityTest.a_siblings_failure_between_a_replayed_claim_and_its_adoption_keeps_the_output`:
+  the replayed terminal's input decoding (a record constructor, which ADK
+  runs between the claim and the adoption) holds the window open until a
+  sibling's retried failure has withdrawn the claim (it watches the
+  caller's output state); natively the same turn succeeds, and compiled
+  the traces match. Without the fix it fails with "Node 'wf' adopted a
+  replayed output without a pending delegation". Docs: ADR 0014
+  decision 7, ADR 0002's re-check list, `ChildRuns.run` and
+  `TurnRuns.outputLock` javadoc say the lock orders only our own claims.
+- **D. Tests that could not fail for their target** (net-design-1,
+  net-design-2, tests-2, tests-4, tests-5, tests-7, tests-8, tests-9).
+  `PetriWorkflow.net(boolean folded)` is what `verify` proves; the fold
+  test asserts the run net holds `Wf_N_Retry`, `Wf_N_Backoff1` and
+  `wf/N/retry1` (and the folded one not), and verifies both at k = 1 and
+  2 on three shapes (one retried node, the capped fan-out, a join of two
+  retried predecessors), Proven per claim. A budgeted-loop shape was
+  tried and declined: its run net takes 40.9 s at k = 1 and 127 s at
+  k = 2 (b retried twice, budget 1; Proven on both), and with two retried
+  nodes at budget 2 already 49 s at k = 1, too slow for the gate.
+  tests-2: "b attempt 1" asserted on both sides first. tests-4: the
+  disposed-turn test starts the session's next turn, which has not
+  answered before `clock.advance(DELAY)` and answers after. tests-5:
+  `ManualClock.awaitTimer()` (waits until the executor parks on a timer)
+  replaces the sleep, and the test asserts the timer is due exactly the
+  delay away; the real-time parity margins are wider (backoff 1000 ms,
+  sibling after 300 ms, constants documented). tests-7: a retried
+  terminal's `Wf_t_Retry.resets()` equals `Wf_t_Run.resets()`
+  (`terminal(t)`). tests-8: `AdkSeamsTest.the_compiled_backoffs_are_the_waits_of_adks_own_runner`
+  runs a native retried node (factor 3) on an RxJava `TestScheduler` set
+  as the runner's scheduler and compares the measured waits with
+  `NodeAttempts.backoffs`. tests-9: the capped Run's XOR is asserted
+  exactly (the retry branch `and(retry1)` alone), and
+  `PetriWorkflowRetryParityTest.a_capped_node_keeps_its_slot_through_its_backoff_as_natively`
+  compares the event order with native under `maxConcurrency(1)`.
+  The 4-argument `ChildRuns.run` (concurrency-4) is gone; `AdkSeamsTest`
+  has a `runChild` helper.
+- **E. Doc restatements** (docs-upstream-workaround-table-stale [major],
+  docs-disposed-turn-drain-restatements, docs-python-arc-differences-incomplete,
+  docs-fold-equivalence-overstated, docs-coverage-matrix-missing-tests,
+  docs-delay-refusal-missing, docs-jitter-wording, docs-stale-claim-wording,
+  net-design-3, tests-3, tests-6, adk-parity-2, adk-parity-3,
+  adk-parity-4). The Java upstream draft names both classes, `startChild`
+  instead of `runChild`, `outputEmitted()` and `isDelegatedToANode()`,
+  says "on main, unreleased", has the `isDelegatedToANode` condition in
+  `takeOutput`, and describes the lock race in Part 4's alternatives. The
+  Python draft's table matches `compiler.py`; it now names
+  `_delegates_item_retry` among the members outside the proposal.
+  Grepped and fixed every other restatement: the disposed-turn drain
+  (guarantees, ADR 0014 decision 4, WF-011 row), the Python arc
+  differences and `Wf_N_DropRetry_*` (decision 4), the fold qualification
+  (CHANGELOG, spec/07, guarantees, ADR 0014, `PetriWorkflow.verify`,
+  `WorkflowCompiler.fold`), the delay refusal (spec/07, CHANGELOG,
+  coverage matrix), the jitter wording incl. jitter > 1 (NodeAttempts,
+  WorkflowCompiler, ADR 0014, spec/07, CHANGELOG), the claim wording (two
+  test javadocs, two test comments, java/README), ADR 0014's dating of
+  `startChild` (slice 4; `runChild` before), the timing-difference list
+  (three, incl. the undrawn jitter, plus the rejected input), spec/07's
+  one error event, the coverage matrix (the disposed-turn test, the fold
+  pin, the replay tests, the new seam tests), and the reflective-member
+  lists (ADR 0014 Context and decision 7, ADR 0002, CLAUDE.md).
+
+**Mutants** (`mut-r1/`): 10 mutants, all killed (11 runs): the replay recovery removed, the
+seams required for every compile, `settle` rethrowing, the return-type
+check off, `written` raising an `IllegalStateException`, the retried
+terminal's reset dropped, the retry branch giving the permit back (killed
+by the structure pin and by the capped parity test), the backoff index
+off by one, `net(false)` proving the folded net, the release of the next
+turn skipped on a disposed turn (`doOnTerminate`). Two mutants survived:
+holding a cancelled run instead of ending it, and releasing the next
+turn only after a turn with no error (the disposed turn ends with none).
+Corrected in round 2: the first did reach its path. The disposed turn's
+next attempt is ended through the cancel branch; held instead, it hands
+nothing back, `Wf_a_Retry` fails (`OutViolationException`), NetNodeBase
+discards the session's runner, and the next turn's fresh net gives the
+same answer and marking. `NetHealth` now fails the test on that
+transition failure, and the mutant is killed. The
+`written` test calls the helper directly: a `continueFrom` that bypassed
+it would survive (no JDK here refuses the write). (Superseded: round 2's
+test ran a real attempt 2 and killed that bypass, round 3's pins both
+writes.) tests-2's target (a
+regression that runs terminals one at a time) has no one-line mutant.
+
+## Review round 2 (17 findings: 3 major, 14 minor, all confirmed)
+
+Fixed by class. Class 1 came back from round 1, so its shared mechanism
+is fixed, not each test.
+
+- **1. Tests passing because another mechanism covers for them** (major:
+  concurrency-1, tests-disposed-turn-masked-by-runner-discard,
+  tests-replay-race-test-flaky; minor: net-design-1).
+  (a) New test support `NetHealth` (JUnit extension, `workflow/`): every
+  workflow parity and clock test (`PetriWorkflowParityTest`, `...Dag...`,
+  `...Route...`, `...Retry...`, `...RetryClock...`,
+  `SharedSessionResumeTest`) registers it and builds its nets with
+  `health.factory()`. It decorates the event store the runner's
+  `failures()` reads and fails the test, after its `@AfterEach`, on a
+  transition failure the test did not name with `expect(...)` (removed in
+  round 3, unused; timeouts recorded too). A
+  transition failure is the only thing that makes `NetNodeBase` discard
+  a runner, so no failure means the session kept its runner. No test
+  expects one today. (b) A recovery test asserts that the path ran:
+  `ChildRuns.RECOVERED_REPLAYS` (package-private counter) must rise by 1
+  in the replay race test, and greet's body must run once on both sides
+  (superseded in round 3: a DEBUG log of the recovery, no counter).
+  concurrency-1: `NodeAttempts.countWrite` (package-private, volatile,
+  superseded in round 3 by `Writes` handed to one attempt;
+  the reflective write by default) lets the test stand in a refusing
+  write; the test now runs attempt 2 through `ChildRuns.run` and asserts
+  a `WorkflowConfigurationException` naming
+  `NodeExecutionState.attemptCount`, the body not reached, and
+  `retries()` false; beside it a real attempt 2 counts 2 and is retried.
+  Replay race: quiet's first run waits until the session holds greet@1's
+  output event (`awaitStored`), in `replayBesideRetried` and
+  `answerBesideFailingOnce`; both tests assert greet's event and the
+  workflow's replayed output once each. net-design-1: the clock test runs
+  four attempts (third backoff 4 s, `retry3`), and
+  `with_four_attempts_the_retry_offers_both_later_retry_places` pins
+  `Wf_a_Retry`'s exact XOR at A = 4; ADR 0014 decision 5 says the attempt
+  number is in the token's colour. The clock test's `tearDown` now moves
+  the clock while it closes: a failing clock test left a backoff pending
+  and the close's drain hung the build (found by the retry-place mutant).
+  The round-1 mutant note is corrected above.
+- **2. Seam resolution checks uneven** (concurrency-2). One resolver,
+  `AdkMembers`, for `ChildRuns` and `NodeAttempts`: method parameter and
+  return types (`startChild` `Maybe`, `outputEmitted`/`isDelegatedToANode`
+  `boolean`, `markOutputEmitted` `void`, `nextChildRunId` `String`,
+  `childRuns()` `ConcurrentMap`, `shouldRetry` `boolean`, `delayFor`
+  `Duration`), field types (`FunctionNode.body` `NodeBody`,
+  `childRunCounts`/`childRuns` `ConcurrentMap`, `attemptCount` `int`),
+  `setAccessible` per member, the unreachable message and `rethrown`
+  shared. `ChildRuns.Resolver` and `NodeAttempts.declared` are gone.
+  Tests: `a_seam_whose_type_changed_counts_as_moved` (a method's return
+  type, a field's type, the member named) and
+  `a_moved_child_run_seam_fails_the_compile_naming_it` (the moved-seam
+  class loader, generalised to `MovedSeam(owner, from, to)`, renames
+  `isDelegatedToANode`).
+- **3. Generated-name collisions** (net-design-2). `refuseClashes` runs
+  in `compile` right after `plan`, on the built net (only there do all
+  generated names exist, and a name a later change adds is covered too):
+  duplicate transition or place names are refused, naming the nodes
+  whose names the clash holds. (Round 3: the place half could not fire,
+  libpetri merges same-named places first; places are now checked in
+  `plan()`.) Test
+  `generated_names_that_clash_are_refused_naming_the_nodes` (`Edge_x`
+  beside `x->Retry` and `x->Run`, both budgeted; without the budget it
+  compiles).
+- **4. Docs** (adk-parity-1, concurrency-3, docs-adr0007-quiet-rule-not-java,
+  docs-adr0002-touched-surface-and-public-seams-stale,
+  docs-spec07-wf005-java-note-splits-python-text,
+  docs-return-type-note-only-names-startChild,
+  docs-reflective-lists-omit-outputstate-type,
+  docs-undrawn-javadoc-jitter-recurrence, and the orphaned TurnRunsTest
+  javadoc, one finding under three ids: adk-parity-2, concurrency-4,
+  tests-orphan-javadoc-turnruns). A rejected attempt the net retries
+  leaves no event: reworded in `PetriWorkflow`, ADR 0014 decision 5,
+  spec/07, CHANGELOG and the coverage matrix, and pinned by
+  `a_rejected_attempt_the_net_retries_leaves_no_event`. The input
+  decoding under the output lock: ADR 0014 decisions 5 and 7, ADR 0002,
+  the upstream draft, `ChildRuns.run`, `TurnRuns.outputLock`; "short"
+  dropped (the cause was wrong, corrected in round 3: the decoding stalls
+  the whole net through the orchestrator thread, and the lock is
+  uncontended). ADR 0007's scope and consequence name Java's quiet-free
+  backoff. ADR 0002's touched surface and ADR 0014's public seams list
+  slice 4's classes and members. spec/07's Java note moved to the end of
+  WF-005, with a line that Python's nested nets, workers, agents and
+  `from_compiled` have no Java counterpart. The return-type note now
+  lists every checked type. `NodeExecutionState.OutputState` added to
+  the three reflective lists; `attemptCount (read)` dropped; Part 4
+  names `recordDelegatedOutput`. Jitter: grepped every restatement;
+  `UNDRAWN`'s javadoc and the upstream draft's "jitter-free" fixed.
+
+**Declined:** none.
+
+**Mutants** (`mut-r2/`), each with only its target changed, all killed:
+the round-1 `cancelend` (settle's cancel ends to hold; now killed by
+`NetHealth`), `continueFrom` writing past `written`, the replay recovery
+removed, the recovery bypassing `replayed` (killed by the counter), the
+retry place `Math.min(attempt, 2)`, `later` without `retry3`, the
+resolver's return-type check off, its field-type check off, a moved
+`isDelegatedToANode` tolerated, the clash refusal removed.
+
+## Review round 3 (18 findings, none critical or major after verification)
+
+concurrency-settle-error-escapes was refuted (no reachable Error); left
+as is.
+
+- **1. Test-only state in production statics**
+  (tests-production-test-hooks-global, concurrency-test-hooks-in-production-statics,
+  tests-childmap-write-wrapper-unpinned, tests-nethealth-overclaims-and-dead-expect,
+  concurrency-nethealth-expect-unchecked). `NodeAttempts.countWrite` and
+  `ChildRuns.RECOVERED_REPLAYS` are gone. A later attempt's writes are a
+  `NodeAttempts.Writes` (count, carry) handed to one attempt: the
+  compiler's are ADK's reflective writes (`Seams` implements it), and
+  `AdkSeamsTest` hands a refusing one to one `attempt(...)` call only.
+  The test runs attempts 1 and 2 under one run id in one `TurnRuns`, so
+  attempt 2 writes both the count and the carry; each refused in turn
+  gives a `WorkflowConfigurationException` naming its member, the body
+  not reached, `retries()` false. The replay recovery logs at DEBUG
+  (it swallows an error that nothing else reports); the race test
+  captures that one record on the `ChildRuns` logger. `NetHealth.expect`
+  removed (no caller); it records `TransitionTimedOut` too, the other
+  event `failures()` carries, and its javadoc says exactly that.
+- **2. A close during a backoff** (concurrency-close-waits-out-backoff,
+  minor after verification). No abort family by the contract. Documented
+  in the `PetriWorkflow` javadoc beside the close example, ADR 0014
+  decisions 2 and 5, roadmap 3 and 4 (`Wf_AbortTurn` plus
+  `Wf_N_DropRetry_*`), CHANGELOG, spec/07, guarantees, the coverage
+  matrix and the open risks. Pinned by
+  `a_close_during_a_backoff_waits_it_out_and_the_attempt_runs`: the close
+  has not returned 300 ms after the backoff's timer is set, returns once
+  the clock reaches its end, and attempt 2 ran. `tearDown`'s clock pump
+  stays as a safety net only, so documented; with the pump removed the
+  close test still passes.
+- **3. Decoding stall misattributed** (concurrency-decoding-stall-misattributed).
+  ADK decodes a child's input inline in the run action, on the net's one
+  orchestrator thread, for every node, so a slow decoding holds up the
+  whole session net; the output lock is uncontended. Corrected in
+  `TurnRuns.outputLock`, `ChildRuns.run`, ADR 0014 decisions 3 (new
+  text), 5 and 7, ADR 0002's re-check, the upstream draft and the
+  round-2 note above. Grepped "under the lock" and "sibling terminal":
+  no other site blames the lock.
+- **4. The name-clash refusal** (net-design-1, adk-parity-1,
+  docs-name-clash-refusal-not-in-adr-or-spec). The place half could not
+  fire: libpetri merges two places of one name and type before the check
+  sees them. `refusePlaceClashes` runs in `plan()` on the generated
+  names: only a budgeted edge's places join two node names (with `->`,
+  which a node name may hold), so it compares those; every other place
+  name is `wf/`, one node name, and a fixed `/`-led suffix, and a node
+  name holds no `/` (stated in its javadoc). `refuseClashes` keeps the
+  transition half. Test
+  `budgeted_edges_whose_places_clash_are_refused_naming_the_edges`
+  (`a -> b->c` beside `a->b -> c`); the transition test adds `x->Run`
+  with no retry policy. The examples now say `x->Run`, or a retried
+  `Edge_x` beside `x->Retry`; the refusal is in ADR 0014 decision 5's
+  list, spec/07's scope paragraph and `compile`'s `@throws`.
+- **5. Docs** (docs-reflective-member-lists-incomplete-at-other-sites,
+  docs-adkmembers-missing-from-scope-and-upstream, adk-parity-2,
+  tests-stale-mutant-notes). `OutputState` in ADR 0014's Context list
+  and `ChildRuns`' javadoc, "these six", `SharedChildRun.result` a
+  `SingleSubject` in decision 7; `AdkMembers` in ADR 0014's scope, the
+  upstream draft, ADR 0002's re-check and the CHANGELOG. `backoffs`
+  says Python rounds to whole ms with a 1 ms floor and waits the delay
+  with no spread for a jitter above 1. Stale round-1 and round-2 notes
+  marked superseded.
+- **6. Stray file** (docs-stray-b-out-in-test-sources, tests-stray-b-out,
+  concurrency-stray-b-out). `b.out` deleted; the untracked files left are
+  the slice's own.
+
+**Declined:** none.
+
+**Mutants** (`mut-r3/`), one target each, all killed: `continueFrom`
+writing the count past `written`, writing the carry past `written`, the
+replay recovery removed, the recovery bypassing `replayed` (killed by the
+log record), `cancelend`, the place-clash refusal removed, the
+transition-clash refusal removed, a close that does not wait for the
+net (`PetriRunner.shutdown` skipping its wait). The close test also
+passes with `tearDown`'s pump removed, so it does not rely on it.
+
+## Review round 4 (8 findings, all minor and confirmed)
+
+Round 4 had no critical or major finding, so `refs/review/slice4-v2-r4`
+passes the stop rule. These are the final polish.
+
+- **1. A close during a backoff, stated once** (tests-close-during-backoff-docs-overgeneralise-live-turn-case,
+  adk-parity-1, concurrency-close-blocks-through-whole-turn,
+  docs-close-wait-minutes-overstated, docs-guarantees-close-sentence-antecedent).
+  The round-3 text said the close waits out the backoff and the remaining
+  attempts still run. That held for a live turn only, and it read as if
+  the close returned after the first backoff. One statement now, at every
+  restatement (the `PetriWorkflow` javadoc, ADR 0014 decisions 2 and 5,
+  CHANGELOG, spec/07, guarantees, the coverage matrix, the open risks):
+  a close waits until the net is quiescent. With a running turn that is
+  the rest of the turn (remaining attempts, backoffs and successors).
+  With a disposed turn it is the pending backoff only, and the next
+  attempt starts nothing. Under ADK's defaults the backoffs add up to at
+  most 15 s (1, 2, 4, 8 s); decision 2 gives 91 s for 8 attempts. In
+  guarantees, the clause now follows "the next turn is admitted once the
+  net has ended the disposed one". The live test is renamed
+  `a_close_during_a_backoff_of_a_live_turn_waits_for_the_rest_of_the_turn`.
+  In it, a fails twice and t follows. The close is still open after
+  backoff 1, the next timer is 2 s away, and the close returns only after
+  backoff 2, with the log `a 1, a 2, a 3, t ran`. The new test
+  `a_close_after_a_disposed_turn_waits_only_the_pending_backoff` has a
+  node failing every attempt. The close is open until backoff 1 ends, and
+  then returns with only attempt 1 logged.
+- **2. Input decoding escapes the node's timeout** (adk-parity-2). Now a
+  documented known difference in the `PetriWorkflow` javadoc (one timing
+  difference), ADR 0014 decisions 3, 5 (four timing differences) and 7,
+  `NodeAttempts`' "times out each attempt", `ChildRuns.run`, ADR 0002's
+  re-check, the upstream draft, spec/07, the coverage matrix and the
+  CHANGELOG. Pinned by
+  `a_slow_input_decoding_times_out_natively_but_not_compiled`. The port
+  type's constructor takes 600 ms against a 200 ms timeout. The native
+  turn fails with `NodeTimeoutException`; the compiled node answers.
+- **3. Mistyped budgets** (net-design-1). `refusePlaceClashes` looks only
+  at budgets that name an edge (`edges(workflow)`, shared with
+  `refuseBudgets`). Test
+  `mistyped_budgets_that_would_clash_are_refused_only_as_naming_no_edge`.
+- **4. Upstream draft** (docs-upstream-recover-sentence-misplaced). "We
+  recover by taking the replayed output anyway" is back after the
+  `adoptReplayedOutput` sentence. The decoding sentence follows it,
+  starting with "Separately,". It now names the timeout too and says
+  neither has a workaround on our side.
+- **5a. Fixed sleeps.** The sibling tests in `PetriWorkflowRetryParityTest`
+  now fail on an explicit signal, not 300 ms after a's attempt began:
+  - a sibling failure cancelling a node waiting to retry, and a
+    terminal's failure cancelling its sibling's retry: the sibling waits
+    until a's attempt-1 error event is in the session (`awaitErrorStored`).
+    That works the same on both sides.
+  - the rejected attempt the net retries: compiled, the rejection leaves
+    no event, so the signal is per side. Natively it is the error event;
+    compiled, `wf/a/retry1` holds a's run.
+  - a terminal out of attempts: a's last attempt waits until b runs, and
+    b blocks until it is cancelled. The test then waits for "b cancelled"
+    instead of sleeping.
+  `FAILS_AFTER_MS` is gone. The fixed waits left bound negative
+  assertions only, and each says so: `pastTheBackoff()`, the clock
+  tests' 300 ms "the close has not returned" and the disposed test's
+  200 ms.
+- **5b. Claim statements.** Checked every statement that names which
+  claims a change affects. The places checked: the `PetriWorkflow`
+  javadoc, ADR 0014 decision 6, the guarantees table, spec/07, the
+  CHANGELOG and `WorkflowCompiler.fold`. They were checked against
+  `safetyClaims` and `verify` as built: on the folded net, the run net
+  and the routes tests (no "one terminal run at a time"). All match. The
+  contract above was loose: "the claim's proof claims" is now its one
+  claim, "one terminal run at a time", with every other claim unchanged.
+  The nets without retries lose `wf/outputClaim`, its arcs and its
+  claim.
+
+**Declined:** none.
+
+**Mutants** (`mut-r4/`), all killed:
+- the place-clash check over every budget key (the mistyped-budgets
+  test);
+- `Wf_N_CancelRetry_*` never enabled: all three signal-based sibling
+  tests time out compiled;
+- `cancelend` against the disposed-then-closed test, killed by
+  `NetHealth`: the hold fails `Wf_a_Retry`, which would discard the
+  runner;
+- a close that does not wait for the net: both close tests.
+
+**Gate:**
+- `./mvnw -B -o verify`: 526 + 9 tests, 0 failures, BUILD SUCCESS.
+- javadoc: clean.
+- `PetriWorkflowRetryParityTest` and `PetriWorkflowRetryClockTest`: 5 of
+  5 runs green.
+- lizard `-C 10 -w` on the 9 main files: 0 warnings (avg CCN 1.6).
+- PMD: 74 findings, the same set as round 3.
+
+# Java workflow slice 4: node retries and timeouts (ADR 0014 roadmap 3)
+
+## Contract
+
+**Decision (ADR 0014 roadmap 3, already taken):** retries stay with ADK.
+`NodeRunner.runAttempts` retries a child under `node.config().retryConfig()`
+(backoff on the invocation's scheduler, `ctx.attemptCount()`), and
+`withTimeout` fails an attempt with `NodeTimeoutException`, for every child,
+`runChild`'s dynamic children included. ADK Java does not pass a
+workflow's policy to its children (unlike Python, WF-005). So a compiled
+run is one net transition whatever its attempts: the net, the claims and
+the proofs are unchanged ("the loop folds into the run").
+
+**Inventory.** Writers: `WorkflowCompiler.refuseConfig` (node and
+workflow), `refuseWorkflowOptions`; `PetriWorkflow` passes the workflow's
+`NodeConfig` to its own node (`NetNodeBase`), so ADK's `NodeRunner` applies
+a workflow timeout to the compiled node. Boundaries: `ChildRuns.run`
+(dynamic child, reclaim), `TurnRuns` cancel (disposing the shared child
+run cancels its backoff timer: `SharedChildRun.leave`), the output claim.
+
+**Tracer probe (scratch copy, refusals lifted), native vs compiled:**
+SAME for a retry that succeeds, retries exhausted, a timeout, a timeout
+with a retry, a retrying terminal, a retrying terminal beside another, a
+retrying join predecessor, a workflow timeout over two turns, and a
+non-terminal sibling failing during a backoff (cancelled as natively).
+DIFF: (1) a workflow retry: natively the workflow reruns and replays its
+finished nodes; ADK does not retry a failure passed on from a `runNode`
+child, and the compiled node cannot replay; (2) a terminal failing while
+another terminal waits in backoff: terminal runs take turns at the output
+claim (slice 3's known difference), so the waiting one starts after the
+running one ends, retries and backoff included, and its failure comes
+later, after the other's output event.
+
+**Scope (revised in round 1):** compile a function node's retry policy and
+timeout (ADK gives a `JoinNode` neither). **Refused still:** the workflow's
+own retry policy and timeout (new messages saying why; the timeout was
+first compiled, then refused again in round 1: it times the compiled
+node's whole turn, whose timing is not the native one). **Non-goals:** Python's net-side
+retries with timed backoff places, `requestInput`, agent nodes, an
+enclosing workflow's retry (already served, ADR 0014 decision 5).
+
+**Must change:** `WorkflowCompilerTest.node_retries_and_timeouts_are_refused`
+(becomes: compiled, arcs unchanged), `workflow_options_are_refused` (both
+stay refused, with the reasons). **New:** parity tests for the
+SAME shapes and the cancel during backoff; a test pinning the terminal
+serialization consequence (documented difference). **Must stay:** every
+other workflow test, the structure tests (a retry changes no arc), the
+proofs.
+
+## Checklist
+- [x] Contract (this block), tracer probe
+- [x] Lift refusals, parity tests, docs (ADR 0014 decision 5 and roadmap 3,
+      spec WF-005 Java note, coverage matrix, CHANGELOG, CLAUDE.md, README)
+
+## Build notes
+
+- `PetriWorkflowRetryParityTest` (8 tests); the parity harness helpers of
+  `PetriWorkflowRouteParityTest` are package-visible for it.
+- The claim-order test accepts either terminal taking `wf/outputClaim`
+  first (libpetri fires concurrent runs in no fixed order).
+- `a_node_on_or_after_a_cycle_is_checked` now uses `waitForOutput` as its
+  refused construct.
+- Mutants (all killed): node retry refused again, node timeout refused
+  again, the workflow retry allowed, the workflow timeout refused again,
+  `TurnRuns.failTurn` not cancelling.
+- Gate: `./mvnw -B -o verify` 495 + 9 green, javadoc clean, lizard no
+  function over CCN 10, PMD silent on the new test.
+- Round 1 (4 lenses, each verified). Major, fixed:
+  - F1, F4/C4, T3 (one class: a workflow timeout clocks the compiled
+    node's whole turn, which waits at the session's turn gate and runs
+    terminals one at a time, so it can time out where native succeeds or
+    fails with the conflict): the workflow's own timeout is refused again,
+    as its retry is. A node's timeout is unaffected: it starts once the
+    node runs, after the output claim.
+  - D1, D2/F2: spec/07's Java paragraph, a WF-005 Java sentence and
+    java/README now state the scope.
+  - D3: PetriWorkflow's javadoc names the fourth event difference.
+  - D4/C1, F3: the backoff-cancel test could not fail; b now waits for a's
+    first attempt, and each side waits past the backoff before checking.
+  Minor, fixed: D5 (ADR 0002 names runAttempts, backoff, withTimeout, the
+  only retryConfig reader, the scope cancel), D6, D7, D8, T1 (an "xy"
+  first turn: p holds the claim through its backoff), T2 (the timing bound
+  is gone), T4 (retried nodes on a cycle: run ids and routes), T6 (the
+  arcs test compares every arc, the timing and the places), F5/C3 (thread
+  note). Refuted: D9 (the import was already gone), T5 (native also keys
+  on the final attempt). Declined: C2 (close during a backoff waits for
+  it, unverified, and it is the registry's unchanged teardown, so it is
+  not documented).
+- Round 2 (3 lenses, each verified). Major, fixed: K1 (a claim holder that
+  fails in the end decides the turn's error, not the native first
+  failure; the ADR, javadoc, spec/07 and CHANGELOG now say so, pinned by
+  `a_terminal_failing_after_its_retries_decides_the_turns_error`), D1 (the
+  count of event differences is four everywhere), D2/D3 (the paragraph
+  named the wrong terminal). Minor, fixed: D4/K3 (each attempt is timed),
+  D5/K2 (a JoinNode has no retry or timeout; thread note), D6 (order of
+  p and q not fixed by the net), D7/T6 (contract), D8 (wording), T1 (a
+  retried terminal alone and beside another), T2 (the event difference
+  asserted, per order), T4 (400 ms timeouts), T5 (refusal reasons).
+  Refuted: K4 (the claim arc is pinned structurally), K5 (the default
+  executor sorts stably). Plausible, declined: T3 (the per-attempt timer
+  starts after the claim by construction; K4's verifier shows the arc is
+  pinned). Both claim-order tests take the a-first (differing) branch on
+  the default executor, checked with a throwing probe in each branch.
+  `assertSameAsNative` now requires non-empty native turns, so two empty
+  turns cannot compare equal.
+- Round 3 (3 lenses, each verified). Major, fixed: K1 (a rejected input on
+  a retried node: natively each attempt rejects and is retried, compiled
+  the caller checks once; known difference 1 extended everywhere, pinned by
+  `a_rejected_input_is_not_retried_when_compiled`: 3 native rejection
+  events at the node's path against 1 at the workflow's), D1/D3/K3 (the
+  terminal difference, back for the third round: fixed as a class by one
+  rule in ADR 0014 decision 5, *Terminals that take turns*: a turn's
+  terminal events and error are those of its terminals run one after
+  another, up to the first failure; every other doc states that rule and
+  points to it), D2 (the reason for refusing the workflow's retry was
+  wrong: ADK does not retry a failure passed on from a child run, so the
+  compiled workflow would never retry; message, ADR, CHANGELOG fixed).
+  Minor, fixed: K2 (an inline scheduler's backoff sleeps the orchestrator
+  thread: documented), D4, D5, D6, D7, D8 (Consequences bullet), D9
+  (reflow), K4/T4 (javadoc), T1 (a's first error event asserted, so a was
+  in its backoff), T2 (the a-first order asserted; the default executor
+  keeps ties of priority and enablement time in transition id order, and a's run is compiled first). Refuted: T3.
+- Round 4 (3 lenses, each verified). Major: D1/K1 (the terminal rule
+  missed a non-terminal's failure cutting the sequence; rule restated: the
+  turn's first failure, of any node, ends the turn and a waiting terminal
+  sends nothing), K2 (the caller decodes the input once for all attempts;
+  natively each attempt decodes afresh, so a body that changes a converted
+  input sees its change on the retry; documented under difference 1), D2
+  (the inline-scheduler note was false: each session's net has its own
+  orchestrator thread; corrected). Minor, fixed: K3 (not "never"), K4
+  (only retried attempts reject again), K5/T4/D5 (pointer), K6/D4
+  (CHANGELOG qualifier), K7/T5/D6 (coverage, pinned-by), D3, D7, D8
+  (reflow, partly), K8 (failing attempts set other routes), T2 (300 ms
+  backoff), T3 (200 ms). Refuted: T1. ESCALATED: the terminal difference
+  returned for the fourth round; asked the engineer whether to narrow the
+  scope or accept the documented difference.
+- Mutants after round 1: workflow timeout allowed (killed); `Run.cancel`
+  not disposing SURVIVES, because ADK's activation scope of the failing
+  workflow node also cancels its child runs. The ADR names both.
+- CI: `0a83af2` failed on the javadoc (`<D/k>` in WorkflowCompiler) and a
+  transient apt 403 on python 3.14; `82fcd34` escapes it, CI green.
+- [ ] Mutants, static checks, review rounds to a clean review, gate, commit,
+      push on the user's word
+
 # Java workflow slice 3: routes and budgeted back edges
 
 Research (read-only, three lanes): `research-routes/{python,adk,java}.md` in
@@ -333,6 +1023,16 @@ Linear parity tests, `NetNodeBaseTest`, `PetriAgent`/BIDI tests, foils,
 (c) the terminal-conflict message drops ADK's `(N)` count; (d) a join
 predecessor that runs again fires the join with its older arrival;
 (e) a negative `max_concurrency` skips the permit place but the action reads it.
+Found in slice 4 (Java retries): (f) `_check_cycles` has the same flaw
+recorded in the slice-3 notes; (g) no tests for `Wf_N_CancelRetry_*`,
+`Wf_N_DropRetry_*`, node timeouts or retried terminals; (h) the Python
+`Wf_N_BackoffI` takes and returns `wf/quiet`, which in libpetri Java
+restarts a timed transition's clock on every disabling firing: check
+whether libpetri-py does the same; (i) untested: ADK 2.16.1 publishes a
+child's output event on the caller's branch when the caller is not a
+`Workflow` (`_node_runner.py:59-87`, `:592-599`), so a compiled terminal
+on a fan-out sub-branch may publish on `PetriWorkflow`'s branch (from
+the upstream draft's research).
 
 ## Checklist
 - [x] Draft the upstream issue: /tmp/claude-1000/s/982475130815/scratchpad/adk-java-issue-child-routes.md (file only on the engineer's word)

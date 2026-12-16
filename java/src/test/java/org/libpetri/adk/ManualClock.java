@@ -46,6 +46,8 @@ public final class ManualClock implements ExecutionEnvironment {
     /** Times the executor has started blocking in {@link #awaitWork}. */
     private long parks;
     private boolean parked;
+    /** When the executor's current park is due: {@code Long.MAX_VALUE} with no timer. */
+    private long parkedDue = Long.MAX_VALUE;
 
     @Override
     public long nanoTime() {
@@ -75,6 +77,7 @@ public final class ManualClock implements ExecutionEnvironment {
             long entry = nanos;
             parks++;
             parked = true;
+            parkedDue = due;
             changed.signalAll();
             // Injected work does not signal this condition, so poll ready on a
             // short real-time interval. Time itself only moves on advance(),
@@ -88,6 +91,7 @@ public final class ManualClock implements ExecutionEnvironment {
             Thread.currentThread().interrupt();
         } finally {
             parked = false;
+            parkedDue = Long.MAX_VALUE;
             changed.signalAll();
             lock.unlock();
         }
@@ -104,6 +108,31 @@ public final class ManualClock implements ExecutionEnvironment {
         try {
             nanos += d.toNanos();
             changed.signalAll();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Waits until the executor is parked on a timer: a timed transition is
+     * enabled and the executor has recorded when its clock started, so an
+     * advance from here moves that clock. Returns the logical time it is
+     * due at.
+     */
+    public long awaitTimer() {
+        lock.lock();
+        try {
+            long remaining = SETTLE_TIMEOUT.toNanos();
+            while (!parked || parkedDue == Long.MAX_VALUE) {
+                if (remaining <= 0) {
+                    throw new AssertionError("executor parked on no timer within " + SETTLE_TIMEOUT);
+                }
+                remaining = changed.awaitNanos(remaining);
+            }
+            return parkedDue;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("interrupted while waiting for a timer", e);
         } finally {
             lock.unlock();
         }

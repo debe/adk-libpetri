@@ -1,17 +1,21 @@
 # ADR 0014: Java node architecture, a compiled linear Workflow first
 
-- **Status:** Accepted (slice 3: routes, several terminals and cycles;
-  slice 2 compiled route-free DAGs, the tracer slice linear graphs)
+- **Status:** Accepted (slice 4: node retries in the net, and terminal
+  runs at the same time; slice 3
+  routes, several terminals and cycles; slice 2 compiled route-free DAGs,
+  the tracer slice linear graphs)
 - **Date:** 2026-12-15, updated 2026-12-16 (fan-out, joins,
   `maxConcurrency`, and a reflective read of a child's run, decision 7;
-  then routes, several terminals, cycles and back-edge budgets)
+  then routes, several terminals, cycles and back-edge budgets; then node
+  retries and timeouts)
 - **Scope:** Java, unreleased, on google-adk 2.0.0
   ([ADR 0013](0013-adk-java-2.0.md)) and libpetri 11.1.0. Adds
   `runner/NetNodeBase` and the package `workflow/` (`WorkflowCompiler`,
   `CompiledWorkflow`, `PetriWorkflow`, `WorkflowTranslationException`,
   `LoopBudgetExhaustedException`),
-  all `@Experimental`, plus the package-private `TurnScope`, `TurnRuns`
-  and `ChildRuns`. Python is unchanged. `PetriAgent`'s public API and turn
+  all `@Experimental`, plus the package-private `TurnScope`, `TurnRuns`,
+  `ChildRuns`, `NodeAttempts` and `AdkMembers` (the one resolver of the
+  reflected members). Python is unchanged. `PetriAgent`'s public API and turn
   semantics are unchanged.
 
 ## Context
@@ -43,15 +47,30 @@ getters (`Workflow.edges()` and the `Edge` record, `Start.INSTANCE`,
 `Context.invocationId()`, `Context.resumeInputs()`,
 `App.Builder.rootNode`, and since slice 3 `Edge.routes()`,
 `Edge.isUnconditional()`, the `Route` records' value equality,
-`Route.Default.INSTANCE` and `WorkflowConfigurationException`. Since
+`Route.Default.INSTANCE` and `WorkflowConfigurationException`, and since
+slice 4 `FunctionNode.toBuilder()`, `NodeConfig.toBuilder()` with
+`retryConfig(null)`, `RetryConfig.maxAttempts()`,
+`DynamicNodeFailedException.errorNodePath()`/`error()`,
+`NodeInputValidationException` and
+`NodeExecutionState.produceOutput()`/`output()`. Since
 slice 2 it also reads non-public ADK members through reflection, to run a
 child under a known run id and learn its branch and routes (decision 7):
-`NodeExecutionState.nextChildRunId`, `NodeRunner.runChild`,
-`NodeExecutionState.childRuns()` and the private field `result` of the
-nested class `NodeRunner.SharedChildRun`; since slice 3 also the private
-`NodeExecutionState.outputState` and `NO_OUTPUT`, so that terminal runs
-can take turns at the caller's output. `runChild` is what
-`Context.runNode` calls, with the same checks and events, so the
+`NodeExecutionState.nextChildRunId`, a child-run entry of `NodeRunner`
+(the package-private `runChild` until slice 3, the private `startChild`
+since slice 4), `NodeExecutionState.childRuns()` and the private field
+`result` of the nested class `NodeRunner.SharedChildRun`; since slice 3
+also the private
+`NodeExecutionState.outputState` and `NO_OUTPUT` (with `NO_OUTPUT`'s
+private nested type `NodeExecutionState.OutputState`, by binary name), so
+that each terminal run can claim the caller's output; since slice 4 also
+`NodeExecutionState.outputEmitted()`, `markOutputEmitted()` and
+`isDelegatedToANode()`, to write the turn's output as ADK's scheduler
+does, and, for a node's retries, the private `FunctionNode.body`, the
+private final `NodeExecutionState.attemptCount`, its `childRunCounts` and
+`childRuns`, and the package-private `RetryConfig.shouldRetry` and
+`delayFor` (these six only for a workflow with a node that retries).
+`startChild` is what
+`Context.runNode` calls (through `runChild`), with the same checks and events, so the
 behaviour relied on is pinned on `Context.runNode`, one seam at a time, by
 `AdkSeamsTest`, with a bare custom node and no net:
 
@@ -114,7 +133,20 @@ delegates its output once per run; `Runner.close()` walks only agents and
    still maps to that runner (an identity check). The failed turn ends
    once the session's slot is free; the runner's shutdown, which waits for
    its net to quiesce, goes on in the background, and `close()` waits for
-   it. A turn that waits for the discard runs on the session's next
+   it. A `close(key)` or `close()` waits until the net is quiescent. Made
+   while a node of a running turn waits to retry, it waits for the rest of
+   the turn, since each pending `Wf_N_BackoffI` is enabled and the drain
+   waits for it: the node's remaining attempts and backoffs, and the nodes
+   after it, run after the session ended. Made after the turn was
+   disposed, it waits only for the pending backoff, and the next attempt
+   starts nothing (its caller has ended). Under ADK's default policy (5
+   attempts, 1 s doubling, each wait capped at `maxDelay / (1 + jitter)`,
+   30 s) the backoffs add up to at most 15 s; only more attempts or longer
+   delays wait longer (8 attempts with the default delays: 91 s). Java has
+   no abort family to drop the retry yet (decision 4, roadmap 4);
+   `a_close_during_a_backoff_of_a_live_turn_waits_for_the_rest_of_the_turn`
+   and `a_close_after_a_disposed_turn_waits_only_the_pending_backoff` pin
+   both. A turn that waits for the discard runs on the session's next
    runner, queued behind any turn that reached that runner first, unless a
    session-end hook (`close(key)`) ended the session meanwhile: the hook
    marks the session's latest watch closed (one map entry per session, so
@@ -160,23 +192,38 @@ delegates its output once per run; `Runner.close()` walks only agents and
    next turn runs as usual. ADK does not call a node root that recorded an
    output to resume a finished turn; see decision 5.
 3. **Thread boundary.** Transition actions run on the caller's orchestrator
-   executor. A run action subscribes to `ChildRuns.run` (ADK's `runChild`
+   executor. A run action subscribes to `ChildRuns.run` (ADK's `startChild`
    under a reserved run id, decision 7) and returns a `CompletionStage`;
    it never blocks, and it writes its outputs before completing. Function
    nodes run on the invocation's scheduler, as in a native run; a `Runner`
    built with an inline scheduler runs them on the orchestrator thread
-   instead. A `JoinNode` runs inline on the orchestrator thread: `runChild`
-   hops threads only under a node timeout, which the compiler refuses,
-   whereas ADK's scheduler starts every node behind
-   `completeOn(scheduler)`. libpetri invokes actions inline on the net's
-   one orchestrator thread, so runs start one at a time; they settle, fail
-   and cancel on whichever thread their child ends on (the orchestrator
-   thread itself for a `JoinNode` or under an inline scheduler), and those
-   take `TurnRuns`' lock. A run
+   instead. A `JoinNode` runs inline on the orchestrator thread (ADK gives a
+   join no retry policy or timeout, so `runChild` does not hop threads for
+   it), whereas ADK's scheduler starts every node behind
+   `completeOn(scheduler)`. A retried attempt is a new child run, started
+   by `Wf_N_Retry` on the orchestrator thread like a first attempt. Its
+   backoff is a timed transition on the net's clock, not RxJava's timer:
+   under an inline scheduler a backoff therefore holds up nothing, where
+   natively RxJava's trampoline sleeps the invocation's thread for it and
+   holds up the session's other runs.
+   libpetri invokes actions inline on the net's one orchestrator thread, so
+   runs start one at a time; they settle, fail and cancel on whichever
+   thread their child ends on (the orchestrator thread itself for a
+   `JoinNode` or under an inline scheduler; a timed-out attempt fails on
+   RxJava's computation thread), and those take `TurnRuns`' lock. A run
    subscribes outside that lock, so no foreign code runs under it: a
    sibling's failure on another thread is not held up behind a body run
    inline. With an inline scheduler sibling bodies run one at a time on the
-   orchestrator thread either way, as natively. No test pins the choice to
+   orchestrator thread either way, as natively. ADK's `startChild` reads
+   the child's input as the run starts, so the input's decoding (user
+   code: the input type's constructor or conversion) runs inline in the
+   run action, on the orchestrator thread, for every node: a slow decoding
+   holds up the whole session's net (every start, end and backoff) until
+   it returns, where ADK's scheduler starts each run off its loop thread
+   (`Scheduler.java:313-315`). Since the decoding runs before the child's
+   runner, the node's timeout does not bound it either, where natively
+   `FunctionNode.runFunction` decodes inside `withTimeout` (a known
+   difference, decision 5). No test pins the choice to
    subscribe outside the lock. A cancel that lands while a run subscribes
    ends the run, which then disposes the child it started, whose body may
    have begun, as it may natively when a node starts just before its
@@ -190,8 +237,10 @@ delegates its output once per run; `Runner.close()` walks only agents and
    since slice 3 also `wf/N/unmatched`, `wf/edge/A->B`, `wf/budget/A->B`,
    `Wf_Edge_A_B` (priority 10), `Wf_Edge_A_B_Exhausted` (-10),
    `Wf_EndTurnConflict_T1_T2` (-95) and the failure text "back edge A->B
-   exhausted its budget of K" (ADR 0007). Java adds four things Python has
-   no need of: `wf/outputClaim` (decision 5), the conflict ends for three
+   exhausted its budget of K" (ADR 0007); since slice 4 also a retried
+   node's `wf/N/retryI`, `wf/N/again`, `Wf_N_Retry`, `Wf_N_BackoffI` and
+   `Wf_N_CancelRetry_<stage>` (30). Java adds three things Python has
+   no need of: the conflict ends for three
    or more terminals (`Wf_EndTurnConflict_T1_T2_T3`, so that ADK's error
    carries its count), the again places (`wf/S/trigger/2`, moved on by
    `Wf_Again_wf_S_trigger_2`, decision 5), and `wf/T/newOutput` with
@@ -200,7 +249,15 @@ delegates its output once per run; `Runner.close()` walks only agents and
    (decision 5).
    Every bookkeeping place and transition appears only in a graph that
    needs it, so a route-free net with one terminal keeps slice 2's arcs.
-   Arcs and priorities are `compiler.py`'s, with these differences. Java's
+   Arcs and priorities are `compiler.py`'s, with these differences. In a
+   retried node's loop (decision 5): Python's `Wf_N_BackoffI` takes and
+   returns `wf/quiet`, Java's has no `wf/quiet` arc (libpetri Java restarts
+   a timed transition's clock when another firing disables it); Python
+   counts the retry places as work, so its ends inhibit and reset them,
+   where Java leaves them out of the work and of every end (a pending retry
+   holds the idle token, which every end reads); and Python's
+   `Wf_N_DropRetry_<stage>` belongs to the abort family Java leaves out.
+   Java's
    `Wf_Start` inhibits the pending join-arrival places where Python's
    resets them. Python resets them to drop a parked run's arrivals; Java
    has no parked run and no abort family, and every Java turn end already
@@ -218,16 +275,20 @@ delegates its output once per run; `Runner.close()` walks only agents and
    stacks (`wf/J/from/P` bounded by 1, decision 6): a join that compiles
    takes each arrival before the next one can come (decision 5). The slice
    leaves out Python's abort family (`Wf_AbortTurn`, `Wf_AbortQueued`,
-   `Wf_DropAbort`, `Wf_DropStale_*`, `turnAbort`) and `wf/parked`: a
-   disposed turn drains by itself, because ADK cancels the node runs in
-   flight, and each run hands its idle token back. A DAG turn can have
+   `Wf_DropAbort`, `Wf_DropStale_*`, `Wf_N_DropRetry_*`, `turnAbort`) and
+   `wf/parked`: a disposed turn drains by itself, because ADK cancels the
+   node runs in flight, and each run hands its idle token back. A node
+   waiting to retry hands its idle token back only after its backoff, when
+   its next attempt starts nothing (decision 5), so the next turn waits
+   that long. A DAG turn can have
    several runs in flight; its first failure cancels all of them
    (`TurnRuns`). Each turn gets a new `TurnRuns`, which each of its runs
    keeps, so a callback that outlives its turn cannot cancel or fail the
    next one (`TurnRunsTest`).
-5. **Slice scope: graphs with routes, several terminals and cycles**
-   (slice 3; slice 2 compiled route-free DAGs with one terminal, the tracer
-   linear graphs). Every node is a `FunctionNode` or a `JoinNode`. Fan-out
+5. **Slice scope: graphs with routes, several terminals, cycles, and a
+   node's retries and timeout** (slice 4 adds a node's retries and timeout; slice 3 routes,
+   several terminals and cycles; slice 2 compiled route-free DAGs with one
+   terminal, the tracer linear graphs). Every node is a `FunctionNode` or a `JoinNode`. Fan-out
    and fan-in (through a `JoinNode`, or into a function node, which runs
    once per arrival as natively), routed edges, up to 8 terminal nodes,
    cycles, with or without a caller's back-edge budget
@@ -274,17 +335,21 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `useAsOutput` claims the caller's output once per run and refuses a
    second claim before the child starts (`NodeRunner.java:290`,
    `NodeExecutionState.java:667-685`), while ADK's own scheduler skips that
-   claim. So when a terminal may run more than once a turn, or there are
-   several, terminal runs take turns at a net-wide `wf/outputClaim` token,
-   and `ChildRuns` clears the caller's output state before each such run
-   claims (decision 7). A run that ends with no output puts the earlier
-   output back (ADK keeps such a delegation, with no value, and releases
-   one only when the child fails), as a native workflow keeps a terminal's
-   latest output.
-   Terminal runs are therefore serialized, where natively two terminals
-   may overlap; event order between concurrent branches is not fixed
-   natively either. A graph with no terminal compiles, and its turns end
-   with no output.
+   claim and writes the workflow's output itself as the run ends
+   (`Scheduler.finalizeRun`). The net does the same, and terminal runs run
+   at the same time, as natively. Each terminal attempt, under a per-turn
+   lock (`TurnRuns.outputLock()`), clears the caller's output state and
+   claims it (`ChildRuns.run`, decision 7). Every claim starts on the net's
+   one orchestrator thread, so the lock is uncontended. ADK's `startChild`
+   decodes the child's input as it claims; that this holds up the whole
+   net, under the lock or not, is a matter of the thread (decision 3). The
+   child's run itself is outside the lock. The net owns the turn's output: `Wf_EndTurnOutput_T`
+   writes T's latest output as `finalizeRun` does (`produceOutput`, and
+   marked emitted unless ADK replayed it and the caller delegates its
+   output to a node, `ChildRuns.finishTurn`), and every other end writes
+   none, so a terminal run with no output leaves the earlier one, as a
+   native workflow keeps a terminal's latest output. A graph with no
+   terminal compiles, and its turns end with no output.
 
    *Cycles.* The back edges of a depth-first walk from START, in edge
    order, plus every budgeted edge, are left out of the topological order
@@ -339,29 +404,134 @@ delegates its output once per run; `Runner.close()` walks only agents and
    status-based model would lift these refusals and the one of routed
    edges into a join.
 
+   *Retries and timeouts* (slice 4). A node's retry policy is a loop in
+   the net, as in the Python port (WF-005). With A > 1 attempts,
+   `Wf_N_Run` gets one more branch, `wf/N/retry1`, that hands nothing
+   back: the retry token stands for the idle token (and permit) the run
+   took. `Wf_N_BackoffI` waits ADK's delay before attempt I + 1 and moves
+   the token to `wf/N/again`; `Wf_N_Retry`, whose only input is that
+   token, runs the next attempt with `Wf_N_Run`'s branches, its retry
+   branch going to `wf/N/retry(I+1)` up to the last attempt. Both are
+   inhibited by `wf/failed`. A failure stops the turn:
+   `Wf_N_CancelRetry_<stage>` (30, reading `wf/failed`) takes a waiting
+   retry token at any stage and hands the idle token (and permit) back, so
+   the failed end, which reads every idle place, fires once the node is
+   back. No arc of the loop reads `wf/quiet`: libpetri restarts a timed
+   transition's clock when another firing disables it (TIME-012). The
+   retry places are no turn's work: no end inhibits or resets them, and a
+   pending retry holds the idle token, which every end reads.
+   Each attempt is one child run of a copy of the node without its retry
+   policy, its timeout kept, under the run id the first attempt reserved
+   (ADK runs a failed run id again: `sharedChildRun` drops a failed entry).
+   The child reads its input afresh for each attempt, as natively. ADK's
+   policy decides: a run retries when the attempt failed by itself (a
+   `DynamicNodeFailedException` at the attempt's own path, or the caller's
+   rejection of the input), the attempt is not the last, and
+   `RetryConfig.shouldRetry(failure, attempt)` agrees (its exception types;
+   never a `WorkflowConfigurationException`). The wait is
+   `RetryConfig.delayFor(attempt, r)` with r = 0.5, ADK's delay with no
+   spread: with no jitter it is ADK's wait exactly; with a jitter of at
+   most 1 it is the middle of ADK's range; a larger jitter clamps ADK's
+   range at 0, so its middle is later than the net's wait. Where the cap
+   binds it is `maxDelay / (1 + jitter)`, as ADK caps before it spreads.
+   `AdkSeamsTest` checks the index against ADK's own runner on a virtual
+   scheduler (`the_compiled_backoffs_are_the_waits_of_adks_own_runner`).
+   The attempt number, and so which backoff follows, is in the retry
+   token's colour, not in the topology: one `wf/N/again` cannot carry it,
+   so `Wf_N_Retry` offers every later retry place and the run action picks
+   `wf/N/retryI` after attempt I
+   (`with_four_attempts_the_retry_offers_both_later_retry_places`, and
+   four attempts on the clock in `each_backoff_waits_exactly_adks_delay`).
+   The copy's body first sets
+   `NodeExecutionState.attemptCount`, so `ctx.attemptCount()` counts up,
+   and for a later attempt carries the earlier attempt's `childRunCounts`
+   and `childRuns`, so a body's own children would take the next run ids,
+   as ADK's attempts share them. No compiled workflow reaches that carry
+   yet: a body runs children only through `ctx.runNode`, which needs a
+   caller that reruns on resume, and the compiler refuses such nodes. It
+   is pinned at seam level only (`AdkSeamsTest`), for the agent and
+   rerun-on-resume nodes of the roadmap. ADK sends each failed attempt's error event
+   itself. `withTimeout` fails an attempt with `NodeTimeoutException`,
+   timed from the start of the attempt's run, after its input is decoded
+   (below). ADK Java does not pass a workflow's
+   policy to its children, unlike Python (WF-005), so nothing is
+   inherited. A sibling's failure cancels a node waiting to retry, as
+   natively: the backoff is inhibited and `Wf_N_CancelRetry_*` hands the
+   idle token back; an attempt in flight is disposed by `TurnRuns`. A node
+   takes up to 8 attempts (`MAX_ATTEMPTS`) and a delay a net can time
+   (`Timing.MAX_DURATION`); more is refused. The proofs fold the loop
+   away (decision 6). Four timing differences remain: the wait runs on
+   the net's clock (decision 3); it is never drawn, where natively each
+   wait is random within the jitter (above); the node's timeout does not
+   bound the decoding of its input, which ADK does in the caller as it
+   starts the child (`startChild`, decision 3), where natively
+   `FunctionNode.runFunction` decodes inside `withTimeout`
+   (`NodeRunner.java:1097-1115`), so a decoding slower than the timeout
+   fails the node natively and not compiled
+   (`a_slow_input_decoding_times_out_natively_but_not_compiled`); and a
+   disposed turn's net waits out a pending backoff before it ends, so the
+   session's next turn waits that long too (the next attempt then starts
+   nothing, since its caller has ended; `PetriWorkflowRetryClockTest`). A
+   session-end close waits until the net is quiescent (decision 2): during
+   a backoff of a running turn, for the rest of the turn; after the turn
+   was disposed, for the pending backoff only. The Python port drops such
+   a retry with its abort family, which Java leaves out (decision 4).
+   A rejected input under a retry also differs in its events (below).
+
+   The workflow's own policy is refused. Natively ADK retries the workflow:
+   it runs it again and replays the nodes that finished. The compiled node
+   would take the policy, but ADK does not retry a failure that a node
+   passes on unchanged from a child it runs (`NodeConfig.retryConfig`), and
+   a node's own failure reaches the compiled node that way, so the policy
+   would not retry it (probe: native reruns the failed node, compiled fails
+   the turn); it would retry only a failure the caller raises itself, and
+   without the replay. A workflow timeout would time the compiled node's
+   whole turn, and that turn's timing is not the native one: it includes
+   the wait at the session's turn gate. So it could time out where the
+   native workflow does not.
+
    Refused with a `WorkflowTranslationException` that names each
    construct: a routed edge into a `JoinNode` (natively a predecessor that
    routes away still counts toward the barrier, and the order of
    completions decides whether the join runs, probe P4; neither Python nor
    a simple net matches it); the join above; more than 10 route labels on
    one node; more than 8 terminals; a budget that names no edge or is below
-   1; node or workflow retries and timeouts;
+   1; more than 8 attempts or a delay a net cannot time; the workflow's
+   own retry policy and timeout (see *Retries and timeouts*);
    `waitForOutput`; a node that reruns on resume (confirmations); agent
    nodes, nested workflows and other node types (a custom node that
    requires all predecessors included); a workflow output schema; a
-   workflow that does not rerun on resume. At run
+   workflow that does not rerun on resume; node names that would give two
+   parts of the net one name (construct `names`): a transition name, such
+   as a node `Edge_x` beside a budgeted edge `x->Run` (both
+   `Wf_Edge_x_Run`), or a retried `Edge_x` beside `x->Retry`, checked on
+   the built net; or two budgeted edges whose places would get one name,
+   such as `a -> b->c` and `a->b -> c` (both `wf/edge/a->b->c`), checked
+   before the net is built, since libpetri merges places of one name and
+   type (`generated_names_that_clash_are_refused_naming_the_nodes`,
+   `budgeted_edges_whose_places_clash_are_refused_naming_the_edges`). At run
    time a node that asks for input fails the turn
    (`NotInterruptibleException`). The compiler cannot see into a
    `FunctionNode`'s body, so, unlike Python (WF-009, which refuses a state
    read unless `state="legacy_read"`), it does not refuse a node that reads
    session state (`ctx.state()`): design principle 2 (the marking is the
    state) rests on the workflow's author there. Nothing is approximated in
-   events, with three exceptions, all pinned by `PetriWorkflowParityTest`.
+   events, with three exceptions, pinned by `PetriWorkflowParityTest` and,
+   under retries, `PetriWorkflowRetryParityTest`.
    An input that a node's port rejects: ADK checks a child's input in its
-   caller (`runChild`), before the child runs, through a package-private
+   caller (`startChild`), before the child runs, through a package-private
    hook, so the error event sits at the workflow's path (`wf@1`) instead of
-   the node's (`wf@1/greet@1`); the error and the turn's failure match. A
-   resume by id of a finished invocation that recorded an output: natively
+   the node's (`wf@1/greet@1`). Under a retry the net retries the
+   rejection under ADK's policy, and each attempt reads the input again,
+   as natively. Natively each rejected attempt sends its own error event
+   at the node's path. Compiled the net retries the rejection silently: an
+   attempt it retries leaves no event (ADK throws in the caller, before
+   any child event), and a turn the rejection fails sends one error event
+   at the workflow's path. So when a sibling fails the turn during the
+   rejection's backoff, or a later attempt succeeds, the compiled turn has
+   no trace of the rejection. The error and the number of reads match
+   (`a_rejected_input_is_retried_by_the_net_with_its_events_at_the_workflows_path`,
+   and the sibling case `a_rejected_attempt_the_net_retries_leaves_no_event`). A resume by id of a finished invocation that recorded an output: natively
    ADK finds the workflow done and writes nothing; for our node root ADK,
    without calling the node, writes the root's output once more, as an
    event at the workflow's path (`wf@1`, `outputFor` `[wf@1]`), so no seam
@@ -403,8 +573,7 @@ delegates its output once per run; `Runner.close()` walks only agents and
    keeps one output" for each), each node serial (its idle token bounded by
    1), each join arrival single (`wf/J/from/P` bounded by 1: no arrival
    stacks), each back-edge budget
-   seeded once ("the budget of A->B is seeded once"), "one terminal run at
-   a time" when terminal runs take turns (`wf/outputClaim` bounded by 1),
+   seeded once ("the budget of A->B is seeded once"),
    with `maxConcurrency` K "the permits never exceed K" (`wf/concurrency`
    bounded by K: no run mints a permit; that each run takes one is the
    net's arcs), and, with exactly `k` inputs, deadlock freedom and one end
@@ -421,7 +590,21 @@ delegates its output once per run; `Runner.close()` walks only agents and
    The claims are blind to priorities: what a priority orders (a join
    firing before `Wf_EndTurnEmpty` may end the turn) rests on the compiled
    arcs and priorities, which `WorkflowCompilerTest` pins arc by arc, not
-   on a proof. Deadlock freedom, one end per input and the two turn bounds
+   on a proof. The proofs run on the net with every retry loop folded
+   away (`WorkflowCompiler.fold`, as Python's verification net: no retry
+   place, no transition that takes from one, no branch that puts on one),
+   which is the net the workflow compiles to with one attempt per node: a
+   run's hand-back branch stands for a retried run that a failure cancels,
+   and a pending retry for the run still in flight.
+   `the_folded_net_is_the_net_with_one_attempt_per_node` pins the fold.
+   `folding_the_retry_loop_keeps_the_verdicts` proves three sample
+   workflows on both nets at k = 1 and 2 (one retried node, a capped one
+   with a retried node beside a sibling, a join of two retried
+   predecessors), each run net checked to hold its loops: every claim is
+   Proven on each, as in the Python test of that name. A retried node on a
+   budgeted loop proves too, but its run net takes about 40 s at k = 1
+   and two minutes at k = 2, so it is not in the suite. Proven on both cannot show a fold that drops
+   behaviour; the structural pin does. Deadlock freedom, one end per input and the two turn bounds
    are the load-bearing claims; in a compiled net, linear or not, the
    terminal-output and serial claims also follow from the structure (each
    run takes its idle token and gives one back, and the terminal run resets
@@ -439,8 +622,7 @@ delegates its output once per run; `Runner.close()` walks only agents and
    pending arrivals and the turn ends' resets of them), and removing only
    one leaves the claim proven. `WorkflowCompilerRoutesTest` does the same
    for slice 3's claims: a run that mints budget violates "the budget of
-   b->a is seeded once", a terminal run that skips the output claim
-   violates "one terminal run at a time", and a `Wf_NewOutput_T` that no
+   b->a is seeded once", and a `Wf_NewOutput_T` that no
    longer replaces the earlier output violates "one terminal output"
    (`each_new_claim_catches_the_net_that_breaks_it`). That last mutant
    (then on the run's reset) proved at first, which showed a gap: a
@@ -458,25 +640,76 @@ delegates its output once per run; `Runner.close()` walks only agents and
    caller. Python reads them from `_run_node_internal(return_ctx=True)`.
    The package-private `ChildRuns` resolves, once, through reflection on
    ADK's classes: `NodeExecutionState.nextChildRunId(String)` to reserve the
-   run id, as ADK's own handoffs do; `NodeRunner.runChild(Context, Node,
-   Object, RunNodeConfig, String)` to run the child under it, through every
-   check `Context.runNode` makes; and `NodeExecutionState.childRuns()` with
+   run id, as ADK's own handoffs do; the private static
+   `NodeRunner.startChild(Context, Node, Object, RunNodeConfig, String)`
+   (what `runChild` defers to) to run the child under it, through every
+   check `Context.runNode` makes, with its claim of the caller's output made
+   at once and the child's run returned unsubscribed; and `NodeExecutionState.childRuns()` with
    the private `NodeRunner.SharedChildRun.result` for the child's `Context`
    once it succeeded (ADK keeps a successful run's entry, so that a later
    call with the same id shares it). From that context the public
    `requireNodeState().selectedRoutes()` and `invocationContext().branch()`
-   follow. Since slice 3 a fifth member: the private
-   `NodeExecutionState.outputState` (an `AtomicReference`) and its
-   `NO_OUTPUT` constant. Before a terminal run that may claim the caller's
-   output again, `ChildRuns` sets the caller's output state to `NO_OUTPUT`,
-   keeping the earlier one, and puts the earlier one back when the run ends
-   with no output (ADK keeps that delegation, with no value: it releases a
-   claim only when the child fails); the net runs one such child at a time
-   (`wf/outputClaim`). `AdkSeamsTest`'s
-   `a_reclaiming_child_run_delegates_again_and_a_plain_claim_is_refused`
+   follow. Since slice 3 the private `NodeExecutionState.outputState` (an
+   `AtomicReference`) and its `NO_OUTPUT` constant, of the private nested
+   type `NodeExecutionState.OutputState` (resolved by its binary name), and
+   since slice 4 the
+   package-private `outputEmitted()`, `markOutputEmitted()` and
+   `isDelegatedToANode()`. Each terminal attempt sets the caller's output
+   state to `NO_OUTPUT` and claims it with `startChild`, both under the
+   turn's output lock, so terminal runs may overlap and each claim finds
+   the output free. The child's input decoding runs as it claims, on the
+   orchestrator thread and outside the node's timeout (decision 3), the
+   child's run outside the lock. The lock orders only
+   these claims. ADK writes the caller's output state off it in two
+   places: a sibling terminal's attempt that fails withdraws the current
+   claim (`releaseOutputDelegation`, a compare-and-set against the one
+   `DELEGATED_OUTPUT` value, so it withdraws another terminal's claim as
+   well), and a sibling's emitted output is recorded on the caller
+   (`recordDelegatedOutput`). Either may land between a replayed
+   terminal's claim and ADK's adoption of its replayed output
+   (`adoptReplayedOutput`), which then fails with an
+   `IllegalStateException`. `ChildRuns.run` takes the replayed output all
+   the same when ADK holds the run as finished with an output no event
+   carried, since the net writes the turn's output itself
+   (`a_siblings_failure_between_a_replayed_claim_and_its_adoption_keeps_the_output`).
+   As the turn ends,
+   `ChildRuns.finishTurn` writes the net's output as
+   `Scheduler.finalizeRun` does: it resets the output state, calls the
+   public `produceOutput` and marks the output emitted unless the
+   terminal's event did not carry it (ADK replayed it) and the caller
+   delegates to a node. `AdkSeamsTest`'s
+   `a_child_run_with_the_output_lock_claims_again_and_a_plain_claim_is_refused`
    pins the claim, `PetriWorkflowRouteParityTest`'s
    `a_terminal_with_no_output_after_one_that_answered_keeps_the_answer` the
-   output kept, as a child node whose successor takes it. The events are those `Context.runNode` gives, and the child is
+   output kept, as a child node whose successor takes it, and
+   `PetriWorkflowParityTest`'s
+   `a_replayed_terminal_output_is_sent_for_a_delegating_caller_as_natively`
+   the replayed output left unmarked for a delegating caller.
+   For a node's retries, `NodeAttempts` reads the package-private
+   `RetryConfig.shouldRetry(Exception, int)` and `delayFor(int, Random)`,
+   so the net retries exactly when ADK would and waits ADK's delay; the
+   private `FunctionNode.body`, to wrap an attempt's body; and the private
+   final `NodeExecutionState.attemptCount`, which the wrapper writes, and
+   `childRunCounts` and `childRuns`, which it carries from the earlier
+   attempt, so an attempt counts up and its body's children would take the
+   next run ids, as ADK's own attempts do (no compiled workflow reaches
+   the carry while rerun-on-resume nodes are refused, decision 5; it is
+   pinned at seam level only). `compile` checks these members only for a
+   workflow with a node that retries, so a workflow without retries never
+   depends on them (`a_workflow_without_retries_compiles_when_a_retry_seam_moved`,
+   which renames `shouldRetry` in a class loader of its own). Writing a
+   final field through reflection works on Java 25 for a non-static,
+   non-record field; a JDK that enforces JEP 500 will refuse it unless
+   final-field mutation is enabled, so a public seam is the way out. Such a
+   refusal can show only at the write, inside an attempt; the attempt then
+   fails with a `WorkflowConfigurationException` naming the member, which
+   ADK's `shouldRetry` never retries
+   (`a_write_refused_inside_an_attempt_names_the_seam_and_is_not_retried`),
+   and a retry decision that throws fails the turn rather than leaving it
+   open (`TurnRunsTest.a_retry_decision_that_throws_fails_the_turn`).
+   `attempts_run_one_at_a_time_give_the_events_of_adks_own_retry_loop`
+   pins the attempts against ADK's own loop, and
+   `a_childs_failure_passed_on_is_not_the_nodes_own` the own-failure check. The events are those `Context.runNode` gives, and the child is
    a dynamic child to ADK, as one `Context.runNode` starts is, which is
    why a resume by invocation id is refused and why, on an enclosing
    workflow's retry, a node that finished with no output after sending an
@@ -484,11 +717,23 @@ delegates its output once per run; `Runner.close()` walks only agents and
    fails with an `IllegalStateException` naming the member when an ADK
    release moved one, and a missing registry entry fails the node's run.
    `AdkSeamsTest` pins that the members resolve and that a child run
-   reports the right run id, branch, routes and output. It cannot test
-   `check()` failing or the missing-entry path without a broken ADK, and
-   `getDeclaredMethod` matches parameter types only, so a changed return
-   type of `runChild` would surface only when a run is invoked (as
-   `AdkSeamsTest`'s child runs are). This is reflection, not a fork (design
+   reports the right run id, branch, routes and output. It tests
+   `NodeAttempts.check()` and `ChildRuns.check()` failing with ADK's
+   classes loaded anew and one member renamed
+   (`isDelegatedToANode` for `ChildRuns`); it does not test the
+   missing-entry path. Both classes resolve through one resolver
+   (`AdkMembers`), which checks every method's parameter and return types
+   (`startChild` a `Maybe`, `outputEmitted()` and `isDelegatedToANode()`
+   a `boolean`, `markOutputEmitted()` `void`, `nextChildRunId` a `String`,
+   `childRuns()` a `ConcurrentMap`, `shouldRetry` a `boolean`, `delayFor`
+   a `Duration`) and every field's declared type (`FunctionNode.body` a
+   `NodeBody`, `SharedChildRun.result` a `SingleSubject`,
+   `childRunCounts` and `childRuns` `ConcurrentMap`s,
+   `attemptCount` an `int`, `outputState` an `AtomicReference`,
+   `NO_OUTPUT` the private nested `NodeExecutionState.OutputState`), and
+   makes each member accessible as it resolves it, so a changed type or a
+   refused access fails `check()` naming that member. This is
+   reflection, not a fork (design
    principle 4); an upstream request for a public seam is drafted, and the
    reflection goes when ADK has one. Re-check it on every ADK bump
    (ADR 0002).
@@ -502,11 +747,15 @@ delegates its output once per run; `Runner.close()` walks only agents and
    cases of decision 5), Python's `multi_route='first'`, the route-coverage
    lint, and Python's `_check_cycles` gap (decision 5).
 2. ~~`JoinNode` and `maxConcurrency`~~ (slice 2, decision 5).
-3. Retries. ADK's child runner already retries a node under its own policy
-   inside `Context.runNode`; keep them with ADK and fold them into the run
-   for proofs.
+3. ~~Retries~~ (slice 4, decision 5): in the net, as in Python. Left: the
+   workflow's own retry policy, which needs a replay of the nodes that
+   finished, its timeout, which needs a turn timed as the native one, and
+   dropping a disposed turn's or a closed session's pending retry (the
+   abort family, item 4).
 4. `requestInput` park and resume, and agent nodes (`LlmAgent` single turn),
-   with the abort family.
+   with the abort family: `Wf_AbortTurn` plus `Wf_N_DropRetry_*`, so a
+   disposed turn and a close no longer wait out a pending backoff, and a
+   closed session's remaining attempts no longer run.
 5. Registry parity with Python: shared registries with a key scope, an idle
    sweep, a hold while a turn runs, close on collection, turn helpers shared
    with `PetriAgent`.
@@ -520,6 +769,15 @@ delegates its output once per run; `Runner.close()` walks only agents and
 
 ## Consequences
 
+- A node's retry policy and timeout give the native events and outcome
+  (`PetriWorkflowRetryParityTest`: a retry, out of attempts, a failure the
+  policy does not name, timeouts, retried terminals and join
+  predecessors, retried nodes on a cycle, a sibling's failure cancelling a
+  backoff, terminals running at the same time), except for known
+  difference 1 (a rejected input's error events), which it pins. The
+  backoff's timing is pinned on a virtual clock
+  (`PetriWorkflowRetryClockTest`). The workflow's own retry policy and
+  timeout are refused.
 - A compiled linear workflow gives the native `Workflow`'s events turn for
   turn: authors, node paths, `outputFor`, outputs, error events (except on
   a rejected input, on the finished turn's resume and on an enclosing

@@ -43,6 +43,90 @@ class TurnRunsTest {
         assertThat(subscribed.get()).isEqualTo(0);
     }
 
+    /**
+     * A retried failure holds the run: it writes the retry token, hands no
+     * idle token back and fails nothing, so a sibling goes on running.
+     */
+    @Test
+    void a_held_run_hands_nothing_back_and_fails_no_sibling() {
+        var runs = new TurnRuns();
+        var given = new AtomicInteger();
+        var a = runs.run(given::incrementAndGet);
+        var b = runs.run(given::incrementAndGet);
+        Disposable bChild = Disposable.empty();
+        a.start(Disposable::empty);
+        b.start(() -> bChild);
+        var outputs = new AtomicInteger();
+        assertThat(a.hold(outputs::incrementAndGet)).isTrue();
+        assertThat(outputs.get()).isEqualTo(1);
+        assertThat(a.done().isDone()).isTrue();
+        assertThat(given.get()).isEqualTo(0);
+        assertThat(b.done().isDone()).isFalse();
+        assertThat(bChild.isDisposed()).isFalse();
+        assertThat(runs.run(NONE).start(Disposable::empty)).isTrue();
+        // Held, the run has ended: a late end or failure does nothing.
+        assertThat(a.end(outputs::incrementAndGet)).isFalse();
+        a.fail(outputs::incrementAndGet);
+        assertThat(outputs.get()).isEqualTo(1);
+        assertThat(b.done().isDone()).isFalse();
+    }
+
+    /**
+     * A retry decision that throws (an ADK member that moved) fails the
+     * turn with that throw: the run ends, hands its idle token back and
+     * cancels its siblings, where the throw would otherwise reach only
+     * RxJava's error handler and leave the turn open for good
+     * ({@link WorkflowCompiler#settle}, the run's error consumer).
+     */
+    @Test
+    void a_retry_decision_that_throws_fails_the_turn() {
+        var runs = new TurnRuns();
+        var given = new AtomicInteger();
+        var a = runs.run(given::incrementAndGet);
+        var b = runs.run(given::incrementAndGet);
+        Disposable bChild = Disposable.empty();
+        a.start(Disposable::empty);
+        b.start(() -> bChild);
+        var moved = new ClassCastException("shouldRetry returns int");
+        var failures = new java.util.ArrayList<WorkflowCompiler.WorkflowFailure>();
+        var retried = new AtomicInteger();
+        WorkflowCompiler.settle(a, "a", new IllegalStateException("a fails"), () -> {
+            throw moved;
+        }, retried::incrementAndGet, failures::add);
+        assertThat(a.done().isDone()).isTrue();
+        assertThat(failures).containsExactly(new WorkflowCompiler.WorkflowFailure("a", moved));
+        assertThat(retried.get()).isEqualTo(0);
+        assertThat(bChild.isDisposed()).isTrue();
+        assertThat(given.get()).isEqualTo(2);
+    }
+
+    /**
+     * A hold and a cancel race on the one end: whichever comes first decides.
+     * A cancelled run's retry is not held, and its idle token goes back once;
+     * a held run is not cancelled, and hands nothing back.
+     */
+    @Test
+    void a_hold_and_a_cancel_are_decided_by_the_one_end() {
+        var runs = new TurnRuns();
+        var given = new AtomicInteger();
+        var held = runs.run(given::incrementAndGet);
+        held.start(Disposable::empty);
+        var retries = new AtomicInteger();
+        assertThat(held.hold(retries::incrementAndGet)).isTrue();
+        runs.failTurn();
+        assertThat(given.get()).isEqualTo(0);
+        assertThat(retries.get()).isEqualTo(1);
+
+        var later = new TurnRuns();
+        var cancelled = later.run(given::incrementAndGet);
+        cancelled.start(Disposable::empty);
+        later.failTurn();
+        assertThat(given.get()).isEqualTo(1);
+        assertThat(cancelled.hold(retries::incrementAndGet)).isFalse();
+        assertThat(retries.get()).isEqualTo(1);
+        assertThat(given.get()).isEqualTo(1);
+    }
+
     /** A cancelled run's error that comes late writes nothing and cancels nothing more. */
     @Test
     void a_late_error_of_a_cancelled_run_is_ignored() {

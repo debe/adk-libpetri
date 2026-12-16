@@ -18,8 +18,8 @@ The repo follows libpetri's multi-language layout: `java/` and `python/`
 (ADK Python 2.x, `adk_libpetri`), eventually `typescript/` and `rust/`. The
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
 an ADK 2 graph `Workflow` into a net; Java compiles graphs of function nodes
-and `JoinNode`s with routes, several terminals and cycles so far
-(`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
+and `JoinNode`s with routes, several terminals, cycles, and a node's retries
+and timeout so far (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
 fixtures both ports golden-check live in `spec/`.
 
 ## Build and test commands
@@ -107,9 +107,10 @@ which no test pins: `ParallelAgent.runAsyncImpl` is
 is a non-volatile field read only in `BaseAgent` and `BaseLlmFlow`; and
 `Functions` uses `concatMapEager`/`concatMapMaybe` and never reads
 `endInvocation`. Update the README's "ADK 2.0.0" mentions with them. The
-reflective members `ChildRuns` reads (ADR 0014 decision 7) are pinned by
-`AdkSeamsTest`; if a new ADK offers a public seam for a child run's routes,
-move to it and drop the reflection.
+reflective members `ChildRuns` and `NodeAttempts` read (ADR 0014 decision
+7; `NodeAttempts`' only for a workflow with a node that retries) are
+pinned by `AdkSeamsTest`; if a new ADK offers a public seam for a child
+run's routes, attempts or output, move to it and drop the reflection.
 
 ## Architecture
 
@@ -159,7 +160,8 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   (`@Experimental` drain-then-save on teardown / `resumeFrom`
   checkpoints) and `SessionKey`.
 - **`workflow/`** (`@Experimental`, graphs of function nodes and
-  `JoinNode`s with routes, several terminals and cycles, ADR 0014):
+  `JoinNode`s with routes, several terminals, cycles, and a node's retries
+  as a loop in the net, ADR 0014):
   `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
   compiler's names; every other construct refused with a
   `WorkflowTranslationException` naming it), `CompiledWorkflow` (with its
@@ -167,10 +169,14 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   `NetNodeBase` that runs the net as an ADK node, plus `verify(k)` and
   `Builder.backEdgeBudget`), `LoopBudgetExhaustedException`, and the
   package-private `TurnScope`, `TurnRuns` (one turn's runs in flight and
-  whether it is failing, new per turn) and `ChildRuns` (a child run's id,
-  branch and routes, and the reset that lets terminal runs take turns at
-  the caller's output, read from ADK's classes through reflection until
-  ADK has a public seam, ADR 0014 decision 7).
+  whether it is failing, new per turn), `ChildRuns` (a child run's id,
+  branch and routes, each terminal's claim of the caller's output and the
+  turn's output written as ADK's scheduler writes it) and `NodeAttempts`
+  (a node's attempts: ADK's retry decision and delay, the attempt count and
+  the child runs carried between attempts, a carry no compiled workflow
+  reaches while rerun-on-resume nodes are refused), both reading ADK's classes
+  through reflection, through one resolver (`AdkMembers`, which checks each
+  member's types), until ADK has a public seam, ADR 0014 decision 7).
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
   Which property is proved on which net is listed in

@@ -24,7 +24,8 @@ import org.libpetri.core.Token;
  *                  back edges and budgeted edges (Kahn's, from START, edges
  *                  in order)
  * @param budgets   the traversals each budgeted edge allows per turn (ADR 0007)
- * @param structure the net, every transition a passthrough
+ * @param structure the net, every transition a passthrough, its retry loops
+ *                  included ({@code verify} proves it with them folded away)
  */
 @Experimental
 public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge, Integer> budgets,
@@ -76,10 +77,8 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
 
     /**
      * The marking a fresh session starts from: every node idle, the quiet
-     * token, the {@code maxConcurrency} permits if the workflow sets one, and
-     * the output claim if there are several terminals or one may run more
-     * than once a turn. The
-     * runner adds the turn permit.
+     * token, and the {@code maxConcurrency} permits if the workflow sets one.
+     * The runner adds the turn permit.
      */
     public Map<Place<?>, List<Token<?>>> initialMarking() {
         var marking = new LinkedHashMap<Place<?>, List<Token<?>>>();
@@ -89,9 +88,6 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
         marking.put(WorkflowCompiler.QUIET, List.of(Token.unit()));
         workflow.maxConcurrency().ifPresent(k -> marking.put(WorkflowCompiler.CONCURRENCY,
                 Collections.<Token<?>>nCopies(k, Token.unit())));
-        if (graph().reclaims()) {
-            marking.put(WorkflowCompiler.OUTPUT_CLAIM, List.of(Token.unit()));
-        }
         return marking;
     }
 
@@ -102,9 +98,6 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
         nodes.forEach(node -> sinks.add(WorkflowCompiler.idle(node.name())));
         if (workflow.maxConcurrency().isPresent()) {
             sinks.add(WorkflowCompiler.CONCURRENCY);
-        }
-        if (graph().reclaims()) {
-            sinks.add(WorkflowCompiler.OUTPUT_CLAIM);
         }
         return List.copyOf(sinks);
     }

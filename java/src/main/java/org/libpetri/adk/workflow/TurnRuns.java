@@ -1,5 +1,6 @@
 package org.libpetri.adk.workflow;
 
+import com.google.adk.workflow.NodeExecutionState;
 import io.reactivex.rxjava3.disposables.Disposable;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -37,6 +38,8 @@ final class TurnRuns {
 
     private final Set<Run> running = new LinkedHashSet<>();
     private final Map<String, Object> outputs = new ConcurrentHashMap<>();
+    private final Map<String, NodeExecutionState> attempts = new ConcurrentHashMap<>();
+    private final Object outputLock = new Object();
     private boolean failing;
 
     /** A new run of this turn; {@code giveBack} hands its idle token (and permit) back. */
@@ -73,9 +76,35 @@ final class TurnRuns {
     }
 
     /**
+     * Records {@code state} as the latest attempt of the run at
+     * {@code path}, and returns the attempt before it, if any: a retried
+     * attempt continues that one's child runs, as ADK's attempts of a run
+     * share them. It decides nothing the net decides.
+     */
+    @Nullable NodeExecutionState attempted(String path, NodeExecutionState state) {
+        return attempts.put(path, state);
+    }
+
+    /**
+     * The lock under which this turn's terminal runs clear and claim the
+     * workflow node's output ({@link ChildRuns#run}): they run at the same
+     * time, and each claim must find the output free. It orders only these
+     * claims, not ADK's own writes of the output state. Every claim starts
+     * on the net's one orchestrator thread, so the lock is uncontended; ADK
+     * decodes the child's input as it claims, on that thread, so a slow
+     * decoding holds up the whole net, under this lock or not
+     * ({@link ChildRuns#run}).
+     */
+    Object outputLock() {
+        return outputLock;
+    }
+
+    /**
      * One node run's end, whichever comes first: the child settling, a
-     * failure, or a cancel because a sibling failed. Only the first writes
-     * outputs, and every end hands the idle token back.
+     * failure, a failure that the node's retry policy retries, or a cancel
+     * because a sibling failed. Only the first writes outputs, and every end
+     * but a retried failure hands the idle token back: the retry token the
+     * net then holds keeps it until the last attempt ends.
      */
     final class Run {
         private final AtomicBoolean ended = new AtomicBoolean();
@@ -119,7 +148,21 @@ final class TurnRuns {
             if (!ended.compareAndSet(false, true)) {
                 return false;
             }
-            finish(outputs);
+            finish(true, outputs);
+            return true;
+        }
+
+        /**
+         * Ends the run with a retry's {@code outputs}, the retry token, and
+         * hands nothing back: the turn goes on, as natively a node waiting
+         * to retry cancels nothing. A run that had already ended (cancelled
+         * by a sibling's failure) does nothing.
+         */
+        boolean hold(Runnable outputs) {
+            if (!ended.compareAndSet(false, true)) {
+                return false;
+            }
+            finish(false, outputs);
             return true;
         }
 
@@ -135,7 +178,7 @@ final class TurnRuns {
             synchronized (TurnRuns.this) {
                 failing = true;
             }
-            finish(failure);
+            finish(true, failure);
             failTurn();
         }
 
@@ -151,12 +194,14 @@ final class TurnRuns {
             if (started != null) {
                 started.dispose();
             }
-            finish(() -> { });
+            finish(true, () -> { });
         }
 
-        private void finish(Runnable outputs) {
+        private void finish(boolean handsBack, Runnable outputs) {
             try {
-                giveBack.run();
+                if (handsBack) {
+                    giveBack.run();
+                }
                 outputs.run();
             } finally {
                 synchronized (TurnRuns.this) {

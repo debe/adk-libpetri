@@ -479,7 +479,9 @@ ADK 2.0's graph API also carries the first, experimental slices of Java's
 move to the Python port's architecture: `PetriWorkflow` (package
 `workflow`, `@Experimental`) compiles a `Workflow` of function nodes and
 joins (fan-out and fan-in, routed edges, several terminal nodes, cycles with
-or without a back-edge budget, `maxConcurrency`) into a net, runs it as an ADK node (`App.rootNode`, or a child node) and
+or without a back-edge budget, `maxConcurrency`, a node's timeout, and its
+retry policy as a loop in the net) into a net, runs it as an ADK node
+(`App.rootNode`, or a child node) and
 proves it with Z3 (`verify(k)`); every other construct is refused with a
 `WorkflowTranslationException`. See
 [ADR 0014](../docs/adr/0014-java-node-architecture.md).
@@ -520,7 +522,9 @@ src/main/java/org/libpetri/adk/
 │   ├── WorkflowCompiler.java              # Workflow graph to net; refuses every other construct
 │   ├── CompiledWorkflow.java              # source, nodes in topological order, budgets, net structure
 │   ├── LoopBudgetExhaustedException.java  # a back edge past its budget
-│   ├── ChildRuns.java                     # package-private: a child run's id, branch, routes, output claim (reflection)
+│   ├── ChildRuns.java                     # package-private: a child run's id, branch, routes, output claim, the turn's output (reflection)
+│   ├── NodeAttempts.java                  # package-private: a node's attempts, ADK's retry decision and delay (reflection)
+│   ├── AdkMembers.java                    # package-private: resolves the reflected ADK members, checking their types
 │   ├── PetriWorkflow.java                 # the net as an ADK node, plus verify(k)
 │   ├── TurnScope.java                     # package-private link from a session's net to the turn
 │   ├── TurnRuns.java                      # package-private: one turn's runs in flight and whether it is failing

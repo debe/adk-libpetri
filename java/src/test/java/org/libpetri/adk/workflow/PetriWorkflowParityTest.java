@@ -30,6 +30,7 @@ import io.reactivex.rxjava3.subscribers.TestSubscriber;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.adk.runner.PetriRunner;
 import org.libpetri.adk.runner.SessionKey;
@@ -45,6 +46,9 @@ import org.libpetri.adk.runner.SessionKey;
  * output value still matches.
  */
 class PetriWorkflowParityTest {
+
+    @RegisterExtension
+    final NetHealth health = new NetHealth();
 
     private ExecutorService executor;
     private PetriWorkflow petri;
@@ -123,7 +127,7 @@ class PetriWorkflowParityTest {
     @Test
     void linear_two_turns_match_native() {
         var nativeTurns = run(linear(greet(), shout()), "ada", "bob");
-        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = run(petri, "ada", "bob");
 
         assertThat(petriTurns).hasSize(2);
@@ -154,10 +158,10 @@ class PetriWorkflowParityTest {
         var built = new java.util.concurrent.atomic.AtomicInteger();
         var precompiled = org.libpetri.adk.runner.PetriRunner.ExecutorFactory.precompiled();
         petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor)
-                .executorFactory(spec -> {
+                .executorFactory(health.factory(spec -> {
                     built.incrementAndGet();
                     return precompiled.build(spec);
-                })
+                }))
                 .build();
         var petriTurns = run(petri, "ada", "bob");
         for (int t = 0; t < 2; t++) {
@@ -168,7 +172,7 @@ class PetriWorkflowParityTest {
 
     @Test
     void one_net_serves_every_turn_of_a_session() {
-        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var sessions = new InMemorySessionService();
         var r = runner(petri, sessions);
         sessions.createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
@@ -246,7 +250,7 @@ class PetriWorkflowParityTest {
     @Test
     void a_failing_node_fails_the_turn_as_natively() {
         var nativeTurns = outcomes(linear(greetFailingOnAda(), shout()), "ada", "bob");
-        petri = PetriWorkflow.builder(linear(greetFailingOnAda(), shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(greetFailingOnAda(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = outcomes(petri, "ada", "bob");
 
         for (int t = 0; t < 2; t++) {
@@ -276,7 +280,7 @@ class PetriWorkflowParityTest {
     void a_rejected_input_fails_as_natively_with_the_error_at_the_workflows_path() {
         var count = FunctionNodes.of("greet", Integer.class, String.class, (ctx, in) -> "n" + in);
         var nativeTurn = outcomes(linear(count, shout()), "ada").get(0);
-        petri = PetriWorkflow.builder(linear(count, shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(count, shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurn = outcomes(petri, "ada").get(0);
 
         assertThat(nativeTurn.traces()).containsExactly(
@@ -293,7 +297,7 @@ class PetriWorkflowParityTest {
         var quiet = FunctionNodes.of("greet", Content.class, String.class, (ctx, in) -> null);
         var after = FunctionNodes.of("shout", Object.class, String.class, (ctx, in) -> "after " + in);
         var nativeTurns = run(linear(quiet, after), "ada");
-        petri = PetriWorkflow.builder(linear(quiet, after)).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(quiet, after)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = run(petri, "ada");
         assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0))).inOrder();
         assertThat(traces(nativeTurns.get(0)).stream().map(Trace::output).toList()).contains("after null");
@@ -307,7 +311,7 @@ class PetriWorkflowParityTest {
     @Test
     void a_child_workflow_runs_on_a_null_input_as_natively() {
         var nativeTurns = run(outer(linear(nullTolerantGreet(), shout())), "ada");
-        petri = PetriWorkflow.builder(linear(nullTolerantGreet(), shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(nullTolerantGreet(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = run(outer(petri), "ada");
         assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0))).inOrder();
         assertThat(traces(nativeTurns.get(0)).stream().map(Trace::output).toList()).contains("HELLO NULL");
@@ -358,7 +362,7 @@ class PetriWorkflowParityTest {
         var gate = new CountDownLatch(1);
         gates.add(gate);
         petri = PetriWorkflow.builder(linear(slowGreet(started, gate), shout()))
-                .orchestratorExecutor(executor).build();
+                .orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var sessions = new InMemorySessionService();
         var r1 = runner(petri, sessions);
         var r2 = runner(petri, sessions);
@@ -409,7 +413,7 @@ class PetriWorkflowParityTest {
             }
             return "hello " + in.text();
         });
-        petri = PetriWorkflow.builder(linear(greet, shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(greet, shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var sessions = new InMemorySessionService();
         var r = runner(petri, sessions);
         sessions.createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
@@ -431,7 +435,7 @@ class PetriWorkflowParityTest {
     void a_node_asking_for_input_fails_the_turn() {
         var asking = FunctionNodes.of("greet", Content.class, String.class,
                 (ctx, in) -> FunctionNodes.requestInput("q1", "name?"));
-        petri = PetriWorkflow.builder(linear(asking, shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(asking, shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var error = assertThrows(RuntimeException.class, () -> run(petri, "ada"));
         assertThat(error).isInstanceOf(WorkflowCompiler.NotInterruptibleException.class);
     }
@@ -445,7 +449,7 @@ class PetriWorkflowParityTest {
     void answering_an_input_request_is_refused() {
         var asking = FunctionNodes.of("greet", Content.class, String.class,
                 (ctx, in) -> FunctionNodes.requestInput("q1", "name?"));
-        petri = PetriWorkflow.builder(linear(asking, shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(asking, shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var r = runner(petri, new InMemorySessionService());
         r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
         assertThrows(WorkflowCompiler.NotInterruptibleException.class,
@@ -491,7 +495,7 @@ class PetriWorkflowParityTest {
     @Test
     void resuming_a_finished_turn_by_id_writes_one_more_output_event() {
         var nativeRun = resumedById(linear(greet(), shout()));
-        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriRun = resumedById(petri);
         assertThat(petriRun.get(0)).isEqualTo(nativeRun.get(0));
         assertThat(nativeRun.get(1)).isEmpty();
@@ -521,7 +525,7 @@ class PetriWorkflowParityTest {
 
         var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
                 new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
-        petri = PetriWorkflow.builder(sideThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(sideThenFailingOnce(petriRuns)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var r = runner(petri, new InMemorySessionService());
         r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
         var turn = r.runAsync("u", "s", user("ada"), RunConfig.builder().build())
@@ -555,7 +559,7 @@ class PetriWorkflowParityTest {
         var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
                 new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
         var nativeTurns = run(retrying(greetThenFailingOnce(nativeRuns)), "ada");
-        petri = PetriWorkflow.builder(greetThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(greetThenFailingOnce(petriRuns)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = run(retrying(petri), "ada");
         assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0))).inOrder();
         assertThat(traces(nativeTurns.get(0)).get(traces(nativeTurns.get(0)).size() - 1).output())
@@ -576,10 +580,256 @@ class PetriWorkflowParityTest {
         var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
                 new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
         var nativeTurns = run(rerunning(greetThenFailingOnce(nativeRuns)), "ada");
-        petri = PetriWorkflow.builder(greetThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(greetThenFailingOnce(petriRuns)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = run(rerunning(petri), "ada");
         assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0))).inOrder();
         assertThat(petriRuns[1].get()).isEqualTo(2);
+    }
+
+    /**
+     * A node that delegates its output to an enclosing workflow, whose retry
+     * runs the compiled workflow again: the terminal that answered on the
+     * first run replays its output, which no event of this run carries, so
+     * the workflow sends it as an output event of its own, as ADK's
+     * scheduler does for a native workflow ({@code Scheduler.finalizeRun}).
+     */
+    @Test
+    void a_replayed_terminal_output_is_sent_for_a_delegating_caller_as_natively() {
+        var nativeRuns = new java.util.concurrent.atomic.AtomicInteger();
+        var petriRuns = new java.util.concurrent.atomic.AtomicInteger();
+        var nativeGreets = new java.util.concurrent.atomic.AtomicInteger();
+        var petriGreets = new java.util.concurrent.atomic.AtomicInteger();
+        var nativeTurns = run(delegating(answerBesideFailingOnce(nativeRuns, nativeGreets)), "ada");
+        petri = PetriWorkflow.builder(answerBesideFailingOnce(petriRuns, petriGreets)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
+        var petriTurns = run(delegating(petri), "ada");
+        assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0)));
+        // greet's event once, the workflow's replayed output once: greet replayed, not run again.
+        assertThat(traces(nativeTurns.get(0)).stream().filter(t -> "hello ada".equals(t.output())).map(Trace::path)
+                .toList()).containsExactly("p@1/outer@1/wf@1/greet@1", "p@1/outer@1/wf@1");
+        assertThat(nativeGreets.get()).isEqualTo(1);
+        assertThat(petriGreets.get()).isEqualTo(1);
+        assertThat(petriRuns.get()).isEqualTo(2);
+    }
+
+    /**
+     * The replay above, with the sibling's retried failure landing between
+     * the replayed terminal's claim and ADK's adoption of its output: the
+     * failure withdraws the claim (ADK's {@code releaseOutputDelegation}
+     * matches any claim), so ADK's adoption fails. The net writes the turn's
+     * output itself, so the replayed output stands and the turn succeeds,
+     * as natively. The terminal's input decoding (a record constructor,
+     * which ADK runs between the claim and the adoption) holds the race
+     * open until the withdrawal has landed.
+     */
+    @Test
+    void a_siblings_failure_between_a_replayed_claim_and_its_adoption_keeps_the_output() {
+        var nativeRuns = new java.util.concurrent.atomic.AtomicInteger();
+        var petriRuns = new java.util.concurrent.atomic.AtomicInteger();
+        var nativeGreets = new java.util.concurrent.atomic.AtomicInteger();
+        var petriGreets = new java.util.concurrent.atomic.AtomicInteger();
+        var nativeTurns = run(delegating(replayBesideRetried(nativeRuns, nativeGreets, null)), "ada");
+        var race = new Race();
+        gates.add(race.claimed);
+        petri = PetriWorkflow.builder(replayBesideRetried(petriRuns, petriGreets, race)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
+        var log = java.util.logging.Logger.getLogger(ChildRuns.class.getName());
+        var records = new java.util.concurrent.CopyOnWriteArrayList<String>();
+        var capture = new java.util.logging.Handler() {
+            @Override
+            public void publish(java.util.logging.LogRecord r) {
+                records.add(r.getMessage());
+            }
+
+            @Override
+            public void flush() { }
+
+            @Override
+            public void close() { }
+        };
+        var level = log.getLevel();
+        log.setLevel(java.util.logging.Level.FINE);
+        log.addHandler(capture);
+        RACE.set(race);
+        List<List<Event>> petriTurns;
+        try {
+            petriTurns = run(delegating(petri), "ada");
+        } finally {
+            RACE.set(null);
+            log.removeHandler(capture);
+            log.setLevel(level);
+        }
+        assertThat(race.withdrawn).isTrue();
+        // greet replayed in the outer retry (its body ran once), and the recovery took its output.
+        assertThat(records.stream().filter(m -> m.startsWith(
+                "took the replayed output of greet@1 under p@1/outer@1/wf@1 after ADK's adoption failed"))
+                .count()).isEqualTo(1);
+        assertThat(nativeGreets.get()).isEqualTo(1);
+        assertThat(petriGreets.get()).isEqualTo(1);
+        assertThat(traces(nativeTurns.get(0)).stream().filter(t -> "hello ada".equals(t.output())).map(Trace::path)
+                .toList()).containsExactly("p@1/outer@1/wf@1/greet@1", "p@1/outer@1/wf@1");
+        assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0)));
+        assertThat(traces(petriTurns.get(0)).stream().filter(t -> t.errorCode() != null).map(Trace::path)
+                .toList()).containsExactly("p@1/outer@1/wf@1/quiet@1", "p@1/outer@1/wf@1/quiet@1");
+        assertThat(petriRuns.get()).isEqualTo(3);
+    }
+
+    /** The race the record constructor holds open; armed once quiet's first run has failed. */
+    private static final java.util.concurrent.atomic.AtomicReference<Race> RACE =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    /** Holds a replayed terminal's input decoding until a sibling's failure withdrew its claim. */
+    static final class Race {
+        final CountDownLatch claimed = new CountDownLatch(1);
+        final CompletableFuture<java.util.concurrent.atomic.AtomicReference<?>> callerOutput =
+                new CompletableFuture<>();
+        volatile boolean armed;
+        volatile boolean withdrawn;
+
+        /** In greet's input decoding, after its claim: waits until the claim was withdrawn. */
+        void decoding() throws Exception {
+            if (!armed) {
+                return;
+            }
+            armed = false;
+            claimed.countDown();
+            var output = callerOutput.get(5, TimeUnit.SECONDS);
+            var none = com.google.adk.workflow.NodeExecutionState.class.getDeclaredField("NO_OUTPUT");
+            none.setAccessible(true);
+            long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (output.get() != none.get(null) && System.nanoTime() < until) {
+                Thread.onSpinWait();
+            }
+            withdrawn = output.get() == none.get(null);
+        }
+
+        /** In quiet's body: hands over the caller's output state, then waits for greet's claim. */
+        void failing(com.google.adk.agents.Context ctx) throws Exception {
+            var state = ctx.requireNodeState();
+            var parent = com.google.adk.workflow.NodeExecutionState.class.getDeclaredMethod("outputParent");
+            parent.setAccessible(true);
+            var field = com.google.adk.workflow.NodeExecutionState.class.getDeclaredField("outputState");
+            field.setAccessible(true);
+            callerOutput.complete((java.util.concurrent.atomic.AtomicReference<?>) field.get(parent.invoke(state)));
+            claimed.await(5, TimeUnit.SECONDS);
+        }
+    }
+
+    /** What greet reads; ADK's input decoding runs its constructor. */
+    record Name(String text) {
+        Name {
+            Race race = RACE.get();
+            if (race != null) {
+                try {
+                    race.decoding();
+                } catch (Exception e) {
+                    throw new IllegalStateException(e);
+                }
+            }
+        }
+    }
+
+    /** A failure quiet's policy retries. */
+    static final class Flaky extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        Flaky() {
+            super("quiet flaky");
+        }
+    }
+
+    /**
+     * START to name to greet, and START to quiet, both terminals. On its
+     * first run quiet fails once greet's output event is stored, with a
+     * failure its policy does not retry; on its second it fails with one it
+     * retries (with {@code race}, once greet's replay has claimed the
+     * output); then it answers nothing. {@code greets} counts greet's runs.
+     */
+    private static Workflow replayBesideRetried(java.util.concurrent.atomic.AtomicInteger runs,
+                                                java.util.concurrent.atomic.AtomicInteger greets,
+                                                @javax.annotation.Nullable Race race) {
+        var name = FunctionNodes.of("name", Content.class, Map.class, (ctx, in) -> Map.of("text", in.text()));
+        var greet = FunctionNodes.of("greet", Name.class, String.class, (ctx, in) -> {
+            greets.incrementAndGet();
+            return "hello " + in.text();
+        });
+        var quiet = FunctionNodes.builder(Content.class, String.class).name("quiet")
+                .config(com.google.adk.workflow.NodeConfig.builder().retryConfig(
+                        com.google.adk.workflow.RetryConfig.builder().maxAttempts(2)
+                                .initialDelay(java.time.Duration.ZERO).maxDelay(java.time.Duration.ZERO).jitter(0)
+                                .exceptionClasses(com.google.common.collect.ImmutableList.of(Flaky.class))
+                                .build()).build())
+                .body((ctx, in) -> {
+                    switch (runs.getAndIncrement()) {
+                        case 0 -> {
+                            awaitStored(ctx, "greet");
+                            if (race != null) {
+                                race.armed = true;
+                            }
+                            throw new IllegalArgumentException("quiet failed");
+                        }
+                        case 1 -> {
+                            if (race != null) {
+                                race.failing(ctx);
+                            }
+                            throw new Flaky();
+                        }
+                        default -> {
+                            return null;
+                        }
+                    }
+                }).build();
+        return Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, name), new Edge(name, greet),
+                new Edge(Start.INSTANCE, quiet)).build();
+    }
+
+    /**
+     * Waits until the session holds the output event of {@code node}'s first
+     * run beside the caller: from then on a sibling's failure cannot cancel
+     * it, and an enclosing retry replays it rather than running it again.
+     */
+    private static void awaitStored(com.google.adk.agents.Context ctx, String node) throws InterruptedException {
+        String path = ctx.requireNodeState().nodePath();
+        String sibling = path.substring(0, path.lastIndexOf('/') + 1) + node + "@1";
+        long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (ctx.invocationContext().session().immutableEvents().stream().noneMatch(e ->
+                e.output().isPresent() && e.nodeInfo().map(i -> i.path().equals(sibling)).orElse(false))) {
+            if (System.nanoTime() > until) {
+                throw new IllegalStateException(sibling + "'s output event was never stored");
+            }
+            Thread.sleep(1);
+        }
+    }
+
+    /** A node that delegates its output to a retrying workflow whose one node is {@code child}. */
+    private static Node delegating(Node child) {
+        var outer = Workflow.builder().name("outer")
+                .config(com.google.adk.workflow.NodeConfig.builder().retryConfig(
+                        com.google.adk.workflow.RetryConfig.builder().maxAttempts(2)
+                                .initialDelay(java.time.Duration.ZERO).maxDelay(java.time.Duration.ZERO)
+                                .jitter(0).build()).build())
+                .edges(new Edge(Start.INSTANCE, child)).build();
+        var cfg = com.google.adk.workflow.RunNodeConfig.builder().useAsOutput(true).build();
+        return new AdkSeamsTest.Probe("p", true, (ctx, in) -> ctx.runNode(outer, in, cfg).toFlowable());
+    }
+
+    /**
+     * START to greet and to quiet, both terminals: quiet fails on its first
+     * run, once greet's output event is stored, then answers nothing.
+     */
+    private static Workflow answerBesideFailingOnce(java.util.concurrent.atomic.AtomicInteger runs,
+                                                    java.util.concurrent.atomic.AtomicInteger greets) {
+        var greet = FunctionNodes.of("greet", Content.class, String.class, (ctx, in) -> {
+            greets.incrementAndGet();
+            return "hello " + in.text();
+        });
+        var quiet = FunctionNodes.of("quiet", Content.class, String.class, (ctx, in) -> {
+            if (runs.getAndIncrement() == 0) {
+                awaitStored(ctx, "greet");
+                throw new IllegalArgumentException("quiet failed");
+            }
+            return null;
+        });
+        return Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, greet), new Edge(Start.INSTANCE, quiet))
+                .build();
     }
 
     /**
@@ -591,7 +841,7 @@ class PetriWorkflowParityTest {
     void a_resume_by_id_under_an_enclosing_retry_is_refused_on_every_attempt() {
         var runs = new java.util.concurrent.atomic.AtomicInteger[] {
                 new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
-        petri = PetriWorkflow.builder(greetThenFailing(runs, 3)).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(greetThenFailing(runs, 3)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var r = runner(retrying(petri), new InMemorySessionService());
         r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
         var turn = r.runAsync("u", "s", user("ada"), RunConfig.builder().build())
@@ -627,7 +877,7 @@ class PetriWorkflowParityTest {
         var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
                 new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
         var nativeTurns = run(retrying(sideThenFailingOnce(nativeRuns)), "ada");
-        petri = PetriWorkflow.builder(sideThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(sideThenFailingOnce(petriRuns)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriTurns = run(retrying(petri), "ada");
         java.util.function.Function<List<Event>, Object> last = events ->
                 traces(events).get(traces(events).size() - 1).output();
@@ -649,7 +899,7 @@ class PetriWorkflowParityTest {
                 FunctionNodes.of("quiet", String.class, String.class, (ctx, in) -> null));
         var nativeRun = resumedById(wf.get());
         assertThat(nativeRun.get(1)).isEmpty();
-        petri = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var error = assertThrows(RuntimeException.class, () -> resumedById(petri));
         assertThat(error).isInstanceOf(UnsupportedOperationException.class);
     }
@@ -661,7 +911,7 @@ class PetriWorkflowParityTest {
     @Test
     void resuming_a_turn_with_events_only_at_the_workflows_path_is_refused() {
         var count = FunctionNodes.of("count", Integer.class, String.class, (ctx, in) -> "n" + in);
-        petri = PetriWorkflow.builder(linear(count, shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(count, shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var r = runner(petri, new InMemorySessionService());
         r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
         var turn = r.runAsync("u", "s", user("ada"), RunConfig.builder().build())
@@ -724,7 +974,7 @@ class PetriWorkflowParityTest {
     /** A resumable app is refused at the turn, before the net sees anything. */
     @Test
     void a_resumable_app_is_refused() {
-        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var r = Runner.builder()
                 .app(App.builder().name("app").rootNode(petri)
                         .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build()).build())

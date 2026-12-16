@@ -52,9 +52,12 @@ exemplars). Anything outside this list can change freely without affecting us:
   `Workflow`, `Edge`, `Start`, `FunctionNode`, `JoinNode`, `NodeConfig`,
   `RunNodeConfig`, `Route`, `NodeRunner`, `NodeExecutionState` (with
   `nodePath()`), `NodeInfo` (with `path()`, whose `parent/name@runId`
-  format the resume refusal's prefix match assumes); tests only:
-  `FunctionNodes`, `DynamicNodeFailedException`, `RequestInput`,
-  `RetryConfig`. `ResumeScan`, `Scheduler`, `Graph` and `GraphValidation`
+  format the resume refusal's prefix match assumes), and since slice 4
+  `DynamicNodeFailedException` (`errorNodePath()`, `error()`),
+  `RetryConfig`, `NodeBody`, `NodeInputValidationException` (the net
+  retries it because it is not a `WorkflowConfigurationException`, which
+  `shouldRetry` never retries) and `WorkflowConfigurationException`;
+  tests only: `FunctionNodes`, `RequestInput`. `ResumeScan`, `Scheduler`, `Graph` and `GraphValidation`
   are not imported, but ADR 0014's finished-turn resume difference, its
   enclosing-retry difference and its refusal of a resume by invocation id
   rest on them, and so does slice 3's compiler: its route firing mirrors
@@ -66,9 +69,23 @@ exemplars). Anything outside this list can change freely without affecting us:
   one), its join refusals rest on `Scheduler.enqueueBarrierTrigger`, and
   the terminal conflict raises `WorkflowConfigurationException` with
   `Scheduler.finalizeRun`'s message ("Workflow '%s': multiple terminal
-  nodes produced output (%d). ..."). Five non-public members of
-  `NodeRunner` and `NodeExecutionState` are read through reflection (ADR
-  0014 decision 7, `AdkSeamsTest`).
+  nodes produced output (%d). ..."), and the net writes the turn's output
+  as `finalizeRun` does (`produceOutput`, then `markOutputEmitted` unless
+  the output was not carried and the workflow delegates to a node). Slice 4
+  runs a node's retries in the net: each attempt is one child run, under
+  one run id, of a copy of the node without its policy, which relies on
+  `NodeRunner.sharedChildRun` dropping a failed run's entry (so the same
+  id runs again), `runAttempts` and `newContext` carrying an attempt's
+  `attemptCount`, `childRunCounts` and `childRuns` into the next (which
+  the net mirrors), `Activation.retries` (only the node's own failure, and
+  `RetryConfig.shouldRetry`), `backoff` (`delayFor(attempt - 1, random)`,
+  pinned against the compiled backoffs on a virtual scheduler by
+  `the_compiled_backoffs_are_the_waits_of_adks_own_runner`),
+  `withTimeout` (an attempt fails with `NodeTimeoutException`), and
+  `NodeRunner` being the only reader of `NodeConfig.retryConfig()`
+  (children do not inherit a workflow's policy). Non-public members of
+  `NodeRunner`, `NodeExecutionState`, `FunctionNode` and `RetryConfig` are
+  read through reflection (ADR 0014 decision 7, `AdkSeamsTest`).
 - `com.google.genai`: `Client`, `AsyncSession`, `ResponseStream`, plus
   `types.{Content, Part, FunctionCall, FunctionResponse, LiveServerMessage,
   LiveServerContent, VoiceActivity, Blob, ...}`
@@ -220,19 +237,49 @@ Cheap, ordered, and stops early when nothing on our surface moved.
    `google-adk-<old>-sources.jar` and `google-adk-<new>-sources.jar` from
    Central, unzip both, `diff -rq` them, and intersect the changed-file list
    with "The touched surface" above. Files outside it need no reading.
-   For `NodeRunner` and `NodeExecutionState`, also read the five members
-   `ChildRuns` reaches through reflection (ADR 0014 decision 7):
-   `NodeExecutionState.nextChildRunId`, `NodeRunner.runChild`,
-   `NodeExecutionState.childRuns()` with the private
-   `SharedChildRun.result`, and since slice 3 the private
-   `NodeExecutionState.outputState` with its `NO_OUTPUT` constant. For the last, re-read what the restore relies on:
-   `claimOutputDelegation` accepts only `NO_OUTPUT`, a child that ends with
-   no output leaves the delegation in place (only a failure calls
-   `releaseOutputDelegation`), and `recordDelegatedOutput` replaces a
-   delegated output. Re-read `Graph.nodesTriggeredBy`, `GraphValidation`'s
-   edge checks, `Scheduler`'s `nodeOutputs`, `Scheduler.finalizeRun`'s
-   conflict message and `Scheduler.enqueueBarrierTrigger` (ADR 0014
-   decision 5 rests on them). `AdkSeamsTest` resolves the members and runs a
+   Also read each member `ChildRuns` and `NodeAttempts` reach through
+   reflection (through `AdkMembers`, ADR 0014 decision 7): `NodeExecutionState.nextChildRunId`,
+   the private static `NodeRunner.startChild` (its claim made at once, its
+   input decoded before it returns, the child's run returned
+   unsubscribed), `NodeExecutionState.childRuns()` with the private
+   `SharedChildRun.result`, the private `NodeExecutionState.outputState`
+   with its `NO_OUTPUT` constant and that constant's private nested type
+   `NodeExecutionState.OutputState` (resolved by its binary name),
+   `outputEmitted()`, `markOutputEmitted()`
+   (it records the emit on the delegating ancestors) and
+   `isDelegatedToANode()`, the private `FunctionNode.body`, the private
+   final `NodeExecutionState.attemptCount`, `childRunCounts` and
+   `childRuns`, and the package-private `RetryConfig.shouldRetry(Exception,
+   int)` and `delayFor(int, Random)`. For the output state, re-read what
+   the claim relies on: `claimOutputDelegation` accepts only `NO_OUTPUT`,
+   only a failure calls `releaseOutputDelegation`, and
+   `adoptReplayedOutput` needs `DELEGATED_OUTPUT`; and that ADK writes
+   the output state off our lock in two places, which the lock does not
+   order: `releaseOutputDelegation` (a sibling's failed attempt, a
+   compare-and-set against the one `DELEGATED_OUTPUT` value, so it
+   withdraws another terminal's claim) and `recordDelegatedOutput` (a
+   sibling's emit). Either can land between a replayed terminal's claim
+   and its `adoptReplayedOutput`, which then throws an
+   `IllegalStateException`; `ChildRuns.run` takes the replayed output all
+   the same (pinned by
+   `a_siblings_failure_between_a_replayed_claim_and_its_adoption_keeps_the_output`),
+   so re-check that a successful run keeps its `childRuns` entry and that
+   `adoptReplayedOutput` still fails that way. The members' return and
+   field types are checked as they resolve (ADR 0014 decision 7 lists
+   them); check also that `NodeExecutionState` is still a plain class with
+   a writable `attemptCount`. ADK's `startChild` decodes the child's input
+   as it claims, on the net's orchestrator thread and outside the node's
+   timeout (ADR 0014 decisions 3 and 5), so re-check where it still reads
+   the input. The retry members are read only for a workflow
+   with a node that retries. Re-read
+   `Graph.nodesTriggeredBy`, `GraphValidation`'s edge checks,
+   `Scheduler`'s `nodeOutputs`, `Scheduler.finalizeRun` (its conflict
+   message and how it writes the output) and
+   `Scheduler.enqueueBarrierTrigger` (ADR 0014 decision 5 rests on them),
+   and `NodeRunner.runAttempts`, `newContext`, `Activation.retries`,
+   `backoff`, `sharedChildRun`, `withTimeout` and every reader of
+   `retryConfig()` (slice 4: still none that passes a workflow's policy to
+   its children). `AdkSeamsTest` resolves the members and runs a
    child through them, which catches a moved member or a changed
    signature, not every change of meaning; the parity tests catch some
    changes of meaning.

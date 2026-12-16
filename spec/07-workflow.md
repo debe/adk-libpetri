@@ -5,21 +5,27 @@ transitions run the ADK nodes through ADK's own node runner.
 
 The Java port (`PetriWorkflow`, ADR 0014) covers graphs of function nodes
 and `JoinNode`s so far: fan-out and fan-in, routed edges, up to 8 terminal
-nodes, cycles with or without a back-edge budget (WF-007), and
-`maxConcurrency`. It refuses a routed edge into a `JoinNode`, a join whose
-arrival may come again other than once for each of its runs (ADK Java's
-barrier is status-based; the check is conservative), and everything
-else outside that scope (ADR 0014 decision 5). Its terminal runs are serialized, where natively they may
-overlap. Of WF-008 it does not prove "at most one terminal node with output":
-as natively, two terminals with an output fail the turn at run time (ADK's
-`WorkflowConfigurationException`). It has no interrupts or aborts, and it refuses a resume by
-invocation id of an invocation in which the node already ran (its session
-holds the node's events from it: a failed turn, or a finished one with no
-output), on every attempt in that call; reruns within one Runner call, such
-as an enclosing workflow's retry, are served, given a session service that
-returns a new `Session` per fetch (ADR 0014 decision 2). On such a retry a
-node that finished with no output after sending an event runs again, where
-natively it is replayed (ADR 0014 decision 5).
+nodes, cycles with or without a back-edge budget (WF-007), `maxConcurrency`,
+and a node's retry policy (a loop in the net, as in Python, WF-005) and
+timeout. It refuses the workflow's own retry policy and timeout, more than
+8 attempts or a retry delay longer than a net can time, a routed edge into
+a `JoinNode`, a join whose arrival may come
+again other than once for each of its runs (ADK Java's barrier is
+status-based; the check is conservative), node names that would give two
+parts of the net one name (a node `Edge_x` beside a budgeted edge
+`x->Run`, or two budgeted edges `a -> b->c` and `a->b -> c`), and
+everything else outside that scope (ADR 0014 decision 5). Its terminal runs run at the same time, as
+natively, and the net writes the turn's output as ADK's scheduler does.
+Of WF-008 it does not prove "at most one terminal node with output": as
+natively, two terminals with an output fail the turn at run time (ADK's
+`WorkflowConfigurationException`). It has no interrupts or aborts, and it
+refuses a resume by invocation id of an invocation in which the node already
+ran (its session holds the node's events from it: a failed turn, or a
+finished one with no output), on every attempt in that call; reruns within
+one Runner call, such as an enclosing workflow's retry, are served, given a
+session service that returns a new `Session` per fetch (ADR 0014 decision
+2). On such a retry a node that finished with no output after sending an
+event runs again, where natively it is replayed (ADR 0014 decision 5).
 `coverage-matrix.md` lists what each Java test covers.
 
 - **WF-001** A compiled workflow and the native `Workflow` give the same
@@ -53,6 +59,37 @@ natively it is replayed (ADR 0014 decision 5).
   rebuild the net when `retry_config` is assigned in place.
   Child `timeout` stays with ADK;
   `from_compiled` does not translate a source root `Workflow`'s timeout.
+  Java: ADK Java's children do not inherit the `Workflow`'s policy, and
+  the compiler refuses the workflow's own retry policy and timeout. A
+  node's own policy compiles to Python's loop (`wf/N/retryI`,
+  `wf/N/again`, `Wf_N_Retry`, `Wf_N_BackoffI`, `Wf_N_CancelRetry_*`):
+  each attempt is one ADK child run of the node without its policy, its
+  timeout kept, under the same run id (same path, `ctx.attemptCount()`
+  counting up), with ADK's retry decision (`RetryConfig.shouldRetry`,
+  only the node's own failure) and ADK's delay with its draw fixed at 0.5
+  (`delayFor`: the middle of the jitter range for a jitter of at most 1).
+  The attempts would carry a body's own children, which take the next run
+  ids natively, but no compiled node can run children yet: `ctx.runNode`
+  needs a node that reruns on resume, which the compiler refuses, so the
+  carry is pinned at seam level only. Proofs fold the loop into the run;
+  the run net with its loops gets the same verdicts, checked at k = 1 and
+  2 on sample workflows (the fold argument is in `PetriWorkflow.verify`).
+  A rejected input is retried too, silently: an attempt the net retries
+  leaves no event, and a turn the rejection fails sends one error event at
+  the workflow's path, where natively each rejected attempt sends one at
+  the node's path (ADR 0014 decision 5). Each attempt keeps the node's
+  timeout, but it does not bound the decoding of the node's input, which
+  ADK does in the caller as it starts the child, where natively the
+  timeout bounds it (a known difference). A disposed turn's net waits out
+  a pending backoff, since Java has no abort family, and the session's
+  next turn waits that long; the next attempt starts nothing. A
+  session-end close waits until the net is quiescent: during a backoff of
+  a running turn it waits for the rest of the turn (the node's remaining
+  attempts and backoffs, and the nodes after it, run); after the turn was
+  disposed it waits only for the pending backoff. Under ADK's default
+  policy the backoffs add up to at most 15 s. Python's nested net nodes,
+  parallel workers, transfer-capable agents and `from_compiled` have no
+  Java counterpart yet.
 - **WF-006** A `RequestInput` parks the node; the turn ends with the pending
   interrupt ids; the next turn's function response resumes the node. A
   resumed run that fails retries under its effective policy (WF-005) as the

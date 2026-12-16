@@ -5,7 +5,9 @@
 - **Scope:** Python `0.1.0`, `from_workflow` (stable since `1.0.0`). Amends
   design commitment 6. Java follows it since ADR 0014's slice 3
   (`PetriWorkflow.Builder.backEdgeBudget`, `LoopBudgetExhaustedException`),
-  with the same names and arcs.
+  with the same names and arcs. The one exception is the retry loop of
+  ADR 0014's slice 4: Java's `Wf_N_BackoffI` takes no `wf/quiet` (see
+  Consequences).
 
 ## Context
 
@@ -56,5 +58,10 @@ loop it bounds.
 - A bookkeeping transition that consumes one place and produces another holds
   its token in no place while it fires. The verifier found that this let a
   turn end mid-retry. Every such transition (budgeted edges, the resume match,
-  and the retry backoff of the first compiler, which unrolled retries) therefore takes and returns a seeded `wf/quiet` token, which
-  every turn end reads.
+  and the retry backoff of the first compiler, which unrolled retries)
+  therefore takes and returns a seeded `wf/quiet` token, which every turn
+  end reads. Java's retry backoff takes no `wf/quiet`: a pending retry
+  holds the node's idle token, which every end reads, so no end can fire
+  mid-retry anyway, and a timed transition that another firing disables
+  restarts its clock (libpetri TIME-012), which a shared `wf/quiet` would
+  do to every backoff (ADR 0014 decisions 4 and 5).

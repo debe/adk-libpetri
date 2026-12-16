@@ -14,11 +14,9 @@ import static org.libpetri.adk.workflow.WorkflowCompilerTest.refused;
 import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.JoinNode;
 import com.google.adk.workflow.Node;
-import com.google.adk.workflow.NodeConfig;
 import com.google.adk.workflow.Route;
 import com.google.adk.workflow.Start;
 import com.google.adk.workflow.Workflow;
-import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -83,8 +81,8 @@ class WorkflowCompilerRoutesTest {
     /**
      * One alternative per set of places a selection reaches, over every subset
      * of the labels: none (DEFAULT, d), x (p), y (q), both (p and q). Three
-     * terminals take the output claim, and each set of two or more has its
-     * conflict end, with the other terminals as inhibitors.
+     * terminals run at the same time (no claim token), and each set of two
+     * or more has its conflict end, with the other terminals as inhibitors.
      */
     @Test
     void a_router_has_one_alternative_per_reachable_set_and_a_conflict_end_per_subset() {
@@ -100,15 +98,14 @@ class WorkflowCompilerRoutesTest {
                 Arc.Out.and(ir), Arc.Out.and(ir, failed)));
         assertThat(compiled.terminals().stream().map(Node::name).toList()).containsExactly("p", "q", "d").inOrder();
 
-        var claim = WorkflowCompiler.OUTPUT_CLAIM;
-        assertThat(claim.name()).isEqualTo("wf/outputClaim");
+        // Terminal runs run at the same time, as natively: no claim token.
         var ip = WorkflowCompiler.idle("p");
         var op = WorkflowCompiler.terminal("p");
-        assertArcs(t.get("Wf_p_Run"), 0, List.of(tp, ip, claim), List.of(), List.of(failed), List.of(op));
+        assertArcs(t.get("Wf_p_Run"), 0, List.of(tp, ip), List.of(), List.of(failed), List.of(op));
         assertThat(t.get("Wf_p_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(ip, claim, op), Arc.Out.and(ip, claim), Arc.Out.and(ip, claim, failed)));
-        assertThat(compiled.initialMarking()).containsKey(claim);
-        assertThat(compiled.sinks()).contains(claim);
+                Arc.Out.and(ip, op), Arc.Out.and(ip), Arc.Out.and(ip, failed)));
+        assertThat(compiled.structure().places().stream().map(Place::name).toList())
+                .doesNotContain("wf/outputClaim");
 
         assertThat(t.keySet().stream().filter(n -> n.startsWith("Wf_EndTurnConflict_")).toList())
                 .containsExactly("Wf_EndTurnConflict_p_q", "Wf_EndTurnConflict_p_d",
@@ -151,8 +148,6 @@ class WorkflowCompilerRoutesTest {
             assertThat(t.get(end).inhibitors().stream().map(Arc.Inhibitor::place).toList())
                     .doesNotContain(unmatched);
         }
-        // One terminal that runs once a turn: no output claim.
-        assertThat(compiled.initialMarking()).doesNotContainKey(WorkflowCompiler.OUTPUT_CLAIM);
     }
 
     /**
@@ -255,10 +250,9 @@ class WorkflowCompilerRoutesTest {
         var t = transitions(WorkflowCompiler.compile(Workflow.builder().name("wf").edges(
                 new Edge(Start.INSTANCE, r), new Edge(r, p, tag("x")), new Edge(r, p, tag("y"))).build()));
         var ip = WorkflowCompiler.idle("p");
-        var claim = WorkflowCompiler.OUTPUT_CLAIM;
         assertThat(t.get("Wf_p_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(ip, claim, WorkflowCompiler.newOutput("p")), Arc.Out.and(ip, claim),
-                Arc.Out.and(ip, claim, WorkflowCompiler.FAILED)));
+                Arc.Out.and(ip, WorkflowCompiler.newOutput("p")), Arc.Out.and(ip),
+                Arc.Out.and(ip, WorkflowCompiler.FAILED)));
         assertThat(t.get("Wf_p_Run").resets()).isEmpty();
         var replace = t.get("Wf_NewOutput_p");
         assertArcs(replace, 40, List.of(WorkflowCompiler.newOutput("p"), WorkflowCompiler.QUIET), List.of(),
@@ -269,7 +263,7 @@ class WorkflowCompilerRoutesTest {
                 .contains(WorkflowCompiler.newOutput("p"));
     }
 
-    /** Fan-in to a node that is not a join: each arrival is a trigger, so c may run twice and claims. */
+    /** Fan-in to a node that is not a join: each arrival is a trigger, so c may run twice. */
     @Test
     void fan_in_to_a_function_node_compiles_with_a_trigger_per_arrival() {
         var a = fn("a");
@@ -282,7 +276,8 @@ class WorkflowCompilerRoutesTest {
                 Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.trigger("c")),
                 Arc.Out.and(WorkflowCompiler.idle("a")),
                 Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.FAILED)));
-        assertThat(compiled.initialMarking()).containsKey(WorkflowCompiler.OUTPUT_CLAIM);
+        assertThat(compiled.initialMarking().keySet().stream().map(Place::name).toList())
+                .containsExactly("wf/a/idle", "wf/b/idle", "wf/c/idle", "wf/quiet");
     }
 
     /**
@@ -318,13 +313,13 @@ class WorkflowCompilerRoutesTest {
     @Test
     void a_node_on_or_after_a_cycle_is_checked() {
         var a = fn("a");
-        var b = fn("b", x -> x.config(NodeConfig.builder().timeout(Duration.ofSeconds(1)).build()));
-        var c = fn("c", x -> x.config(NodeConfig.builder().timeout(Duration.ofSeconds(1)).build()));
+        var b = fn("b", x -> x.waitForOutput(true));
+        var c = fn("c", x -> x.waitForOutput(true));
         var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
                 Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a), new Edge(a, b),
                         new Edge(b, a, tag("again")), new Edge(b, c, tag("done"))).build()));
         assertThat(e.problems().stream().map(p -> p.construct() + " " + p.node()).toList())
-                .containsExactly("timeout b", "timeout c").inOrder();
+                .containsExactly("waitForOutput b", "waitForOutput c").inOrder();
     }
 
     // -- refusals -------------------------------------------------------------
@@ -498,8 +493,9 @@ class WorkflowCompilerRoutesTest {
     void a_router_with_three_terminals_proves_every_claim() {
         var results = verify(WorkflowCompiler.compile(router3()));
         assertThat(results.keySet()).containsAtLeast("p keeps one output", "q keeps one output",
-                "d keeps one output", "one terminal run at a time", "deadlock free", "one end per input");
+                "d keeps one output", "deadlock free", "one end per input");
         assertThat(results).doesNotContainKey("one terminal output");
+        assertThat(results).doesNotContainKey("one terminal run at a time");
         assertProven(results);
     }
 
@@ -508,7 +504,7 @@ class WorkflowCompilerRoutesTest {
     void a_budgeted_loop_proves_every_claim() {
         var results = verify(WorkflowCompiler.compile(loop(), Map.of(new BackEdge("b", "a"), 3)));
         assertThat(results.keySet()).containsAtLeast("the budget of b->a is seeded once", "one terminal output",
-                "one terminal run at a time", "deadlock free", "one end per input");
+                "deadlock free", "one end per input");
         assertProven(results);
     }
 
@@ -535,9 +531,8 @@ class WorkflowCompilerRoutesTest {
     }
 
     /**
-     * Each new claim catches the net that breaks it: b minting budget, a
-     * terminal run that skips the claim, and a terminal run twice that keeps
-     * its earlier output.
+     * Each new claim catches the net that breaks it: b minting budget, and a
+     * terminal run twice that keeps its earlier output.
      */
     @Test
     @EnabledIf("z3Available")
@@ -555,10 +550,6 @@ class WorkflowCompilerRoutesTest {
         var p = fn("p");
         CompiledWorkflow twice = WorkflowCompiler.compile(Workflow.builder().name("wf").edges(
                 new Edge(Start.INSTANCE, r), new Edge(r, p, tag("x")), new Edge(r, p, tag("y"))).build());
-        // p runs without taking the claim, and gives it back: two claims.
-        assertViolated(mutant(twice, "Wf_p_Run", t -> rebuilt(t, t.inputSpecs().stream()
-                .filter(in -> !in.place().equals(WorkflowCompiler.OUTPUT_CLAIM)).toArray(Arc.In[]::new),
-                t.outputSpec(), x -> true)), "one terminal run at a time");
         // p's new output no longer replaces its first.
         assertViolated(mutant(twice, "Wf_NewOutput_p", t -> {
             var b = Transition.builder(t.name()).inputs(inputsOf(t)).outputs(t.outputSpec())

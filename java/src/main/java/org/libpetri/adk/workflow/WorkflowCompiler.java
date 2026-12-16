@@ -6,13 +6,13 @@ import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.FunctionNode;
 import com.google.adk.workflow.JoinNode;
 import com.google.adk.workflow.Node;
-import com.google.adk.workflow.NodeConfig;
 import com.google.adk.workflow.NodeRunner;
 import com.google.adk.workflow.Route;
 import com.google.adk.workflow.RunNodeConfig;
 import com.google.adk.workflow.Start;
 import com.google.adk.workflow.Workflow;
 import com.google.adk.workflow.WorkflowConfigurationException;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -24,10 +24,14 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 import javax.annotation.Nullable;
@@ -38,6 +42,7 @@ import org.libpetri.adk.workflow.CompiledWorkflow.BackEdge;
 import org.libpetri.core.Arc;
 import org.libpetri.core.PetriNet;
 import org.libpetri.core.Place;
+import org.libpetri.core.Timing;
 import org.libpetri.core.Transition;
 import org.libpetri.core.TransitionAction;
 import org.libpetri.core.TransitionContext;
@@ -53,16 +58,28 @@ import org.libpetri.core.TransitionContext;
  * <p>It compiles graphs of {@link FunctionNode}s and {@link JoinNode}s with
  * fan-out and fan-in, routed edges (a node's selection fires exactly the
  * edges ADK's {@code Graph.nodesTriggeredBy} fires), cycles (bounded by a
- * caller's back-edge budget or not, ADR 0007), up to 8 terminal nodes, and
- * {@link Workflow#maxConcurrency()}. Everything else is refused with a
+ * caller's back-edge budget or not, ADR 0007), up to 8 terminal nodes,
+ * {@link Workflow#maxConcurrency()}, a node's timeout (ADK's node runner
+ * times out each attempt) and a node's retry policy of up to 8 attempts,
+ * whose retry loop is the net's, as in the Python port: each attempt is one
+ * child run, and a failure the policy retries puts a retry token on
+ * {@code wf/N/retry1}, which holds the node's idle token through a timed
+ * backoff (ADK's delay with its draw fixed at 0.5, see
+ * {@code NodeAttempts.backoffs}) until the next
+ * attempt. ADK's {@code RetryConfig} decides each retry ({@code NodeAttempts}).
+ * Everything else is refused with a
  * {@link WorkflowTranslationException} that names each construct, never
  * approximated. Places and transitions carry the Python compiler's names:
  *
  * <pre>
  *   userIn + turnPermit --Wf_Start--> wf/turnActive + each START destination [+ each budget]
- *   wf/N/trigger + wf/N/idle [+ wf/concurrency] [+ wf/outputClaim] --Wf_N_Run-->
+ *   wf/N/trigger + wf/N/idle [+ wf/concurrency] --Wf_N_Run-->
  *       xor(give back + each destination set a selection reaches | give back + wf/N/unmatched
- *           | give back | give back + wf/failed)
+ *           [| wf/N/retry1] | give back | give back + wf/failed)
+ *   wf/N/again --Wf_N_Retry--> as Wf_N_Run, with wf/N/retry2 .. wf/N/retry{A-1}
+ *   wf/N/retryI --Wf_N_BackoffI (delayed: ADK's delay after attempt I)--> wf/N/again
+ *   wf/N/retryI, read wf/failed --Wf_N_CancelRetry_retryI (30)--> give back
+ *   wf/N/again, read wf/failed --Wf_N_CancelRetry_again (30)--> give back
  *   wf/J/from/P (one per predecessor, some read) + wf/J/idle --Wf_J_Run--> as above
  *   wf/edge/A->B + wf/budget/A->B + wf/quiet --Wf_Edge_A_B (10)--> B's place + wf/quiet
  *   wf/edge/A->B + wf/quiet --Wf_Edge_A_B_Exhausted (-10)--> wf/failed + wf/quiet
@@ -76,14 +93,19 @@ import org.libpetri.core.TransitionContext;
  *
  * A destination is {@code wf/S/trigger}, {@code wf/S/from/N} for a join
  * (START arrives as {@code __START__}) or {@code wf/edge/N->S} for a budgeted
- * edge. Every terminal run uses {@code useAsOutput}, so its output becomes
- * the workflow node's own, on the node's own event, as in a native run; two
- * terminals with an output fail the turn with ADK's
- * {@link WorkflowConfigurationException}. The first failure, an exhausted
- * budget included, cancels the node runs still in flight, as ADK's scheduler
- * does. The bookkeeping places and transitions (budgets, unmatched
- * selections, the again places, {@code Wf_NewOutput_T}, the output claim,
- * the conflict ends) appear only in a graph that needs them.
+ * edge. Every terminal run uses {@code useAsOutput}, so its event carries
+ * its output for the workflow node too, as in a native run, and terminal
+ * runs run at the same time, as natively; the turn's end gives the
+ * workflow node the output of the terminal that has one, as ADK's
+ * scheduler does, and two terminals with an output fail the turn with
+ * ADK's {@link WorkflowConfigurationException}. A pending retry's token
+ * stands for the node's idle token, which every turn end reads, so no turn
+ * ends while a retry is pending. The first failure,
+ * an exhausted budget included, cancels the node runs still in flight and
+ * the retries pending, as ADK's scheduler does. The bookkeeping places and
+ * transitions (budgets, unmatched selections, the again places,
+ * {@code Wf_NewOutput_T}, the conflict ends, the retry loops) appear only in
+ * a graph that needs them.
  */
 @Experimental
 public final class WorkflowCompiler {
@@ -102,17 +124,13 @@ public final class WorkflowCompiler {
     public static final Place<Void> QUIET = Place.of("wf/quiet", Void.class);
     /** The workflow's {@code maxConcurrency} permits, when it sets one. */
     public static final Place<Void> CONCURRENCY = Place.of("wf/concurrency", Void.class);
-    /**
-     * One terminal run at a time, when a terminal may run more than once a
-     * turn or there are several: a node run through {@code Context.runNode}
-     * delegates its output to one {@code useAsOutput} child at a time (Java only).
-     */
-    public static final Place<Void> OUTPUT_CLAIM = Place.of("wf/outputClaim", Void.class);
 
     /** The most route labels one node's edges may carry: the alternatives grow as 2^labels. */
     static final int MAX_LABELS = 10;
     /** The most terminal nodes: the conflict ends grow as 2^terminals. */
     static final int MAX_TERMINALS = 8;
+    /** The most attempts a node's retry policy may give: each adds a place and two transitions. */
+    static final int MAX_ATTEMPTS = 8;
 
     /**
      * A node run's input, with where its producer ran: the producer's branch
@@ -125,11 +143,33 @@ public final class WorkflowCompiler {
         }
     }
 
-    /** A terminal node's output. */
-    public record NodeOutput(String node, @Nullable Object output) {}
+    /**
+     * A terminal node's output, and whether the terminal run's own event
+     * carried it (false for an output ADK replayed from an earlier run in the
+     * invocation), which decides how the turn's end records it, as ADK's
+     * {@code Scheduler.finalizeRun} decides for a workflow.
+     */
+    public record NodeOutput(String node, @Nullable Object output, boolean carried) {
+        /** An output its run's event carried. */
+        public NodeOutput(String node, @Nullable Object output) {
+            this(node, output, true);
+        }
+    }
 
     /** A node run that failed, and why; the error is rethrown as the turn's. */
     public record WorkflowFailure(String node, Throwable error) {}
+
+    /**
+     * A failed attempt of a node run that its retry policy retries: the
+     * run's trigger, its run id, which each attempt runs under, and the
+     * number of the attempt that failed.
+     */
+    public record Retry(WfToken trigger, String runId, int attempt) {
+        public Retry {
+            Objects.requireNonNull(trigger, "trigger");
+            Objects.requireNonNull(runId, "runId");
+        }
+    }
 
     /** A node that asked for input; a compiled workflow cannot wait yet. */
     public static final class NotInterruptibleException extends IllegalStateException {
@@ -202,6 +242,31 @@ public final class WorkflowCompiler {
         return "Wf_" + node + "_Run";
     }
 
+    /** A failed attempt {@code i} of a node run, waiting out its backoff. */
+    public static Place<Retry> retry(String node, int i) {
+        return Place.of("wf/" + node + "/retry" + i, Retry.class);
+    }
+
+    /** A node run whose backoff is over, waiting to run its next attempt (Python's {@code wf/N/again}). */
+    public static Place<Retry> nextAttempt(String node) {
+        return Place.of("wf/" + node + "/again", Retry.class);
+    }
+
+    /** The transition that runs a node run's next attempt. */
+    public static String retryTransition(String node) {
+        return "Wf_" + node + "_Retry";
+    }
+
+    /** The timed transition that waits out the backoff after a node run's attempt {@code i}. */
+    public static String backoffTransition(String node, int i) {
+        return "Wf_" + node + "_Backoff" + i;
+    }
+
+    /** The transition that hands the node back when a failure cancels the retry on {@code stage}. */
+    public static String cancelRetryTransition(String node, Place<Retry> stage) {
+        return "Wf_" + node + "_CancelRetry_" + stage.name().substring(stage.name().lastIndexOf('/') + 1);
+    }
+
     public static String edgeTransition(String from, String to) {
         return "Wf_Edge_" + from + "_" + to;
     }
@@ -247,15 +312,19 @@ public final class WorkflowCompiler {
      * with {@link LoopBudgetExhaustedException}.
      *
      * @throws WorkflowTranslationException listing every construct it does not
-     *                                      compile, and every budget that names
-     *                                      no edge or is below 1
+     *                                      compile, every budget that names
+     *                                      no edge or is below 1, and node
+     *                                      names that would give two parts of
+     *                                      the net one name
      * @throws IllegalStateException        if this ADK release moved a member
      *                                      the compiled net reads (ADR 0014)
      */
     public static CompiledWorkflow compile(Workflow workflow, Map<BackEdge, Integer> budgets) {
         ChildRuns.check();
         Graph graph = plan(workflow, budgets);
-        return new CompiledWorkflow(workflow, graph.order(), budgets, structure(workflow, graph));
+        PetriNet structure = structure(workflow, graph);
+        refuseClashes(workflow, graph, structure);
+        return new CompiledWorkflow(workflow, graph.order(), budgets, structure);
     }
 
     // -- the graph ------------------------------------------------------------
@@ -282,11 +351,6 @@ public final class WorkflowCompiler {
 
         boolean budgeted(Edge edge) {
             return budgets.containsKey(new BackEdge(edge.from().name(), edge.to().name()));
-        }
-
-        /** Whether terminal runs take turns at the workflow node's output. */
-        boolean reclaims() {
-            return terminals.size() > 1 || terminals.stream().anyMatch(repeats::contains);
         }
 
         /** Whether {@code node} is a predecessor of a join, whose input takes its latest output. */
@@ -589,6 +653,7 @@ public final class WorkflowCompiler {
         var problems = new ArrayList<WorkflowTranslationException.Problem>();
         refuseWorkflowOptions(workflow, problems);
         refuseBudgets(workflow, budgets, problems);
+        refusePlaceClashes(workflow, budgets, problems);
         if (budgets.values().stream().anyMatch(Objects::isNull)) {
             throw new WorkflowTranslationException(workflow.name(), problems);
         }
@@ -612,10 +677,16 @@ public final class WorkflowCompiler {
         return graph;
     }
 
-    private static void refuseBudgets(Workflow workflow, Map<BackEdge, Integer> budgets,
-                                      List<WorkflowTranslationException.Problem> out) {
+    /** The workflow's edges, as the budgets name them. */
+    private static Set<BackEdge> edges(Workflow workflow) {
         var named = new HashSet<BackEdge>();
         workflow.edges().forEach(e -> named.add(new BackEdge(e.from().name(), e.to().name())));
+        return named;
+    }
+
+    private static void refuseBudgets(Workflow workflow, Map<BackEdge, Integer> budgets,
+                                      List<WorkflowTranslationException.Problem> out) {
+        Set<BackEdge> named = edges(workflow);
         budgets.forEach((edge, k) -> {
             if (!named.contains(edge)) {
                 out.add(problem("budget", edge.from(), "the budget of " + edge + " names no edge"));
@@ -629,7 +700,19 @@ public final class WorkflowCompiler {
 
     private static void refuseWorkflowOptions(Workflow wf, List<WorkflowTranslationException.Problem> out) {
         String n = wf.name();
-        refuseConfig(wf.config(), n, out);
+        // The workflow's own policy would apply to the compiled node, which
+        // does not match the native workflow (ADR 0014 decision 5): ADK does
+        // not retry a failure a node passes on from a child it runs, and a
+        // compiled turn also waits at the session's turn gate.
+        if (wf.config().retryConfig().isPresent()) {
+            out.add(problem("retry", n, n + " has a retry policy: ADK does not retry a failure passed on"
+                    + " from a child run, so the compiled workflow would not retry its nodes' own"
+                    + " failures, where ADK reruns " + n + " replaying the nodes that finished"));
+        }
+        if (wf.config().timeout().isPresent()) {
+            out.add(problem("timeout", n, n + " has a timeout: a compiled turn waits at the session's"
+                    + " turn gate, so it may time out where " + n + " does not"));
+        }
         if (wf.outputSchema().isPresent()) {
             out.add(problem("outputSchema", n, "the workflow has an output schema"));
         }
@@ -657,7 +740,7 @@ public final class WorkflowCompiler {
             return;
         }
         refuseLabels(node, graph, out);
-        refuseConfig(node.config(), n, out);
+        refuseRetries(node, out);
         if (node.rerunOnResume()) {
             out.add(problem("rerunOnResume", n, n + " reruns on resume (a confirmation)"));
         }
@@ -711,6 +794,23 @@ public final class WorkflowCompiler {
                 && !repeats(join, graph.out(), e -> e.to() != join).contains(pred);
     }
 
+    private static void refuseRetries(Node node, List<WorkflowTranslationException.Problem> out) {
+        int attempts = NodeAttempts.attempts(node);
+        if (attempts == 1) {
+            return;
+        }
+        // Only a node that retries reads the retry seams, so only it needs them.
+        NodeAttempts.check();
+        if (attempts > MAX_ATTEMPTS) {
+            out.add(problem("retry", node.name(), node.name() + "'s retry policy gives " + attempts
+                    + " attempts: a compiled workflow takes at most " + MAX_ATTEMPTS));
+            return;
+        }
+        NodeAttempts.backoffs(node).stream().filter(d -> d.compareTo(Timing.MAX_DURATION) > 0).findFirst()
+                .ifPresent(d -> out.add(problem("retry", node.name(), node.name() + "'s retry policy waits "
+                        + d + ", longer than a net's timing allows (" + Timing.MAX_DURATION + ")")));
+    }
+
     private static void refuseLabels(Node node, Graph graph, List<WorkflowTranslationException.Problem> out) {
         int labels = labels(graph.edgesOut(node)).size();
         if (labels > MAX_LABELS) {
@@ -719,14 +819,68 @@ public final class WorkflowCompiler {
         }
     }
 
-    private static void refuseConfig(NodeConfig config, String n,
-                                     List<WorkflowTranslationException.Problem> out) {
-        if (config.retryConfig().isPresent()) {
-            out.add(problem("retry", n, n + " has a retry policy"));
+    /**
+     * Refuses a workflow whose node names make two transition names one.
+     * ADK forbids only '/', '@' and '.' in a node name, so a node
+     * {@code Edge_x} beside a budgeted edge {@code x->Run} both give
+     * {@code Wf_Edge_x_Run} (and an {@code Edge_x} with a retry policy beside
+     * {@code x->Retry} both give {@code Wf_Edge_x_Retry}), and the actions
+     * bind by name. This runs after {@link #plan}, on the built net, so it
+     * covers every transition name the compiler generates (libpetri keeps two
+     * transitions of one name), and names each node whose name the clashing
+     * name holds between underscores. Places are checked before the net is
+     * built ({@link #refusePlaceClashes}), since libpetri merges two places
+     * of one name and type.
+     */
+    private static void refuseClashes(Workflow workflow, Graph graph, PetriNet net) {
+        var seen = new HashSet<String>();
+        var clashes = new TreeSet<String>();
+        net.transitions().forEach(t -> {
+            if (!seen.add(t.name())) {
+                clashes.add(t.name());
+            }
+        });
+        if (clashes.isEmpty()) {
+            return;
         }
-        if (config.timeout().isPresent()) {
-            out.add(problem("timeout", n, n + " has a timeout"));
+        var problems = new ArrayList<WorkflowTranslationException.Problem>();
+        for (String clash : clashes) {
+            List<String> nodes = graph.preds().keySet().stream().map(Node::name)
+                    .filter(n -> clash.contains("_" + n + "_") || clash.endsWith("_" + n))
+                    .sorted().toList();
+            problems.add(problem("names", workflow.name(), "the nodes " + nodes + " give two parts of"
+                    + " the net the one name " + clash + ": rename one of them"));
         }
+        throw new WorkflowTranslationException(workflow.name(), problems);
+    }
+
+    /**
+     * Refuses two budgeted edges whose places would get one name. A
+     * budgeted edge's places join its two node names with {@code ->}
+     * ({@link #edge}, {@link #budget}), which a node name may hold, so the
+     * edges {@code a -> b->c} and {@code a->b -> c} both give
+     * {@code wf/edge/a->b->c}, and libpetri would make them one place. No
+     * other place can clash: every other place name is {@code wf/} and one
+     * node's name followed by a fixed {@code /}-led suffix (its join
+     * arrivals too, {@code wf/J/from/P}), a destination's name with
+     * {@code /k}, or a fixed name, and a node name holds no {@code /}. Only
+     * a budget that names an edge counts: one that names none is refused
+     * on its own ({@link #refuseBudgets}) and gets no place.
+     */
+    private static void refusePlaceClashes(Workflow workflow, Map<BackEdge, Integer> budgets,
+                                           List<WorkflowTranslationException.Problem> out) {
+        Set<BackEdge> named = edges(workflow);
+        var byName = new TreeMap<String, List<BackEdge>>();
+        budgets.keySet().stream().filter(named::contains).forEach(e -> byName.computeIfAbsent(
+                edge(e.from(), e.to()).name(), k -> new ArrayList<>()).add(e));
+        byName.forEach((name, edges) -> {
+            if (edges.size() > 1) {
+                List<String> described = edges.stream().map(e -> "'" + e.from() + "' to '" + e.to() + "'")
+                        .sorted().toList();
+                out.add(problem("names", workflow.name(), "the budgeted edges " + String.join(" and ", described)
+                        + " give their places the one name " + name + ": rename one of the nodes"));
+            }
+        });
     }
 
     private static WorkflowTranslationException.Problem problem(String construct, String node,
@@ -836,6 +990,7 @@ public final class WorkflowCompiler {
         net.transition(start.build());
         for (Node node : graph.order()) {
             net.transition(runStructure(node, graph, capped));
+            retryStructure(node, graph, capped).forEach(net::transition);
         }
         for (BackEdge e : graph.budgets().keySet()) {
             net.transition(Transition.builder(edgeTransition(e.from(), e.to()))
@@ -900,34 +1055,103 @@ public final class WorkflowCompiler {
                 .build();
     }
 
+    /** What a node run holds while it runs, and hands back as it ends: its idle token [and a permit]. */
+    private static Place<?>[] giveBack(Node node, boolean capped) {
+        return capped ? new Place<?>[] {idle(node.name()), CONCURRENCY} : new Place<?>[] {idle(node.name())};
+    }
+
     private static Transition runStructure(Node node, Graph graph, boolean capped) {
         String n = node.name();
-        boolean isTerminal = graph.terminals().contains(node);
-        var giveBack = new ArrayList<Place<?>>(List.of(idle(n)));
-        if (capped) {
-            giveBack.add(CONCURRENCY);
-        }
-        if (isTerminal && graph.reclaims()) {
-            giveBack.add(OUTPUT_CLAIM);
-        }
+        Place<?>[] back = giveBack(node, capped);
         List<Node> kept = graph.kept(node);
         var inputs = new ArrayList<Arc.In>();
         arrivals(node, graph).stream().filter(p -> !keptPlaces(node, kept).contains(p))
                 .forEach(p -> inputs.add(Arc.In.one(p)));
-        giveBack.forEach(p -> inputs.add(Arc.In.one(p)));
-        Place<?>[] back = giveBack.toArray(Place<?>[]::new);
+        for (Place<?> p : back) {
+            inputs.add(Arc.In.one(p));
+        }
+        List<Place<Retry>> retries = NodeAttempts.attempts(node) > 1 ? List.of(retry(n, 1)) : List.of();
         var run = Transition.builder(runTransition(n))
                 .inputs(inputs.toArray(Arc.In[]::new))
-                .outputs(Arc.Out.xor(branches(node, graph, back).toArray(Arc.Out[]::new)))
+                .outputs(Arc.Out.xor(branches(node, graph, back, retries).toArray(Arc.Out[]::new)))
                 .inhibitor(FAILED);
         if (!kept.isEmpty()) {
             run.reads(keptPlaces(node, kept).toArray(Place<?>[]::new));
         }
-        if (isTerminal && !graph.repeats().contains(node)) {
-            // The run replaces the node's output (it has none: it runs once a turn).
-            run.reset(terminal(n));
-        }
+        replacesOutput(node, graph, run);
         return run.build();
+    }
+
+    private static void replacesOutput(Node node, Graph graph, Transition.Builder run) {
+        if (graph.terminals().contains(node) && !graph.repeats().contains(node)) {
+            // The run replaces the node's output (it has none: it runs once a turn).
+            run.reset(terminal(node.name()));
+        }
+    }
+
+    /**
+     * The retry loop of a node whose policy gives A > 1 attempts, as the
+     * Python port compiles it: a failure the policy retries puts the run on
+     * {@code wf/N/retryI}, whose {@code Wf_N_BackoffI} waits ADK's delay and
+     * moves it to {@code wf/N/again}, where {@code Wf_N_Retry} runs the next
+     * attempt with the same outputs as {@code Wf_N_Run}. The retry token
+     * stands for the idle token (and permit) the run took, so the loop takes
+     * neither again; {@code Wf_N_CancelRetry_*} hands them back once a
+     * failure stops the turn. No arc of the loop reads {@code wf/quiet}: a
+     * timed transition that another firing disables restarts its clock
+     * (libpetri TIME-012), and no turn end can fire while the idle token is
+     * out anyway.
+     */
+    private static List<Transition> retryStructure(Node node, Graph graph, boolean capped) {
+        int attempts = NodeAttempts.attempts(node);
+        if (attempts == 1) {
+            return List.of();
+        }
+        String n = node.name();
+        Place<?>[] back = giveBack(node, capped);
+        var loop = new ArrayList<Transition>();
+        var later = new ArrayList<Place<Retry>>();
+        for (int i = 2; i < attempts; i++) {
+            later.add(retry(n, i));
+        }
+        var again = Transition.builder(retryTransition(n))
+                .inputs(Arc.In.one(nextAttempt(n)))
+                .outputs(Arc.Out.xor(branches(node, graph, back, later).toArray(Arc.Out[]::new)))
+                .inhibitor(FAILED);
+        replacesOutput(node, graph, again);
+        loop.add(again.build());
+        List<Duration> backoffs = NodeAttempts.backoffs(node);
+        for (int i = 1; i < attempts; i++) {
+            loop.add(Transition.builder(backoffTransition(n, i))
+                    .inputs(Arc.In.one(retry(n, i)))
+                    .outputs(Arc.Out.and(nextAttempt(n)))
+                    .inhibitor(FAILED)
+                    .timing(Timing.delayed(backoffs.get(i - 1)))
+                    .build());
+        }
+        for (Place<Retry> stage : retryChain(node)) {
+            loop.add(Transition.builder(cancelRetryTransition(n, stage))
+                    .inputs(Arc.In.one(stage))
+                    .outputs(Arc.Out.and(back))
+                    .read(FAILED)
+                    .priority(30)
+                    .build());
+        }
+        return loop;
+    }
+
+    /** A node's retry places, in order, {@code wf/N/again} last: none with one attempt. */
+    static List<Place<Retry>> retryChain(Node node) {
+        int attempts = NodeAttempts.attempts(node);
+        if (attempts == 1) {
+            return List.of();
+        }
+        var chain = new ArrayList<Place<Retry>>();
+        for (int i = 1; i < attempts; i++) {
+            chain.add(retry(node.name(), i));
+        }
+        chain.add(nextAttempt(node.name()));
+        return List.copyOf(chain);
     }
 
     /** Where a terminal run's output goes: its own place, or {@link #newOutput} if it may run again. */
@@ -939,8 +1163,12 @@ public final class WorkflowCompiler {
         return kept.stream().map(q -> from(join.name(), q.name())).toList();
     }
 
-    /** A run's outputs: each destination set it may reach, then none and a failure, all with {@code back}. */
-    private static List<Arc.Out> branches(Node node, Graph graph, Place<?>[] back) {
+    /**
+     * A run's outputs: each destination set it may reach, with {@code back};
+     * each retry place, without it (the retry token holds it); then none and
+     * a failure, with {@code back}.
+     */
+    private static List<Arc.Out> branches(Node node, Graph graph, Place<?>[] back, List<Place<Retry>> retries) {
         var branches = new ArrayList<Arc.Out>();
         if (graph.terminals().contains(node)) {
             branches.add(Arc.Out.and(concat(back, new Place<?>[] {outputPlace(node, graph)})));
@@ -950,6 +1178,7 @@ public final class WorkflowCompiler {
                         ? new Place<?>[] {unmatched(node.name())} : dests.toArray(Place<?>[]::new))));
             }
         }
+        retries.forEach(r -> branches.add(Arc.Out.and(r)));
         branches.add(Arc.Out.and(back));
         branches.add(Arc.Out.and(concat(back, new Place<?>[] {FAILED})));
         return branches;
@@ -973,6 +1202,51 @@ public final class WorkflowCompiler {
         return List.copyOf(subsets);
     }
 
+    /**
+     * {@code net} with its retry loops folded away, as the Python port's
+     * verification net: no {@link Retry} place, no transition that takes
+     * from one, and no output branch that puts on one. It is the net the
+     * workflow compiles to with one attempt per node, since a run's
+     * hand-back branch already stands for a retried run that a failure
+     * cancels, and a pending retry for the run still in flight
+     * ({@code WorkflowCompilerTest} pins the fold, and checks that both
+     * nets prove the same claims on sample workflows).
+     */
+    static PetriNet fold(PetriNet net) {
+        var folded = PetriNet.builder(net.name());
+        net.places().stream().filter(p -> p.tokenType() != Retry.class).forEach(folded::place);
+        net.terminals().forEach(folded::terminal);
+        for (Transition t : net.transitions()) {
+            if (t.inputSpecs().stream().anyMatch(in -> in.place().tokenType() == Retry.class)) {
+                continue;
+            }
+            if (!(t.outputSpec() instanceof Arc.Out.Xor xor) || xor.children().stream().noneMatch(
+                    WorkflowCompiler::retries)) {
+                folded.transition(t);
+                continue;
+            }
+            var kept = xor.children().stream().filter(b -> !retries(b)).toArray(Arc.Out[]::new);
+            var b = Transition.builder(t.name()).inputs(t.inputSpecs().toArray(Arc.In[]::new))
+                    .outputs(Arc.Out.xor(kept)).timing(t.timing()).priority(t.priority());
+            t.reads().forEach(b::readArc);
+            t.inhibitors().forEach(b::inhibitorArc);
+            t.resets().forEach(b::resetArc);
+            folded.transition(b.build());
+        }
+        return folded.build();
+    }
+
+    /** Whether the output branch {@code out} puts a token on a {@link Retry} place. */
+    private static boolean retries(Arc.Out out) {
+        return switch (out) {
+            case Arc.Out.Place p -> p.place().tokenType() == Retry.class;
+            case Arc.Out.And and -> and.children().stream().anyMatch(WorkflowCompiler::retries);
+            case Arc.Out.Xor xor -> xor.children().stream().anyMatch(WorkflowCompiler::retries);
+            case Arc.Out.Timeout timeout -> retries(timeout.child());
+            case Arc.Out.ForwardInput forward -> forward.to().tokenType() == Retry.class;
+        };
+    }
+
     private static Place<?>[] concat(Place<?>[] a, Place<?>[] b) {
         var out = new Place<?>[a.length + b.length];
         System.arraycopy(a, 0, out, 0, a.length);
@@ -984,6 +1258,20 @@ public final class WorkflowCompiler {
 
     /** The run net: {@code compiled}'s structure with each transition's action bound to {@code scope}. */
     static PetriNet bind(CompiledWorkflow compiled, TurnScope scope) {
+        return bind(compiled.structure(), compiled, scope, false);
+    }
+
+    /**
+     * The verification net: {@code compiled}'s structure {@link #fold folded},
+     * with its actions bound; its runs' actions are the run net's, which the
+     * verifier never runs.
+     */
+    static PetriNet bindFolded(CompiledWorkflow compiled, TurnScope scope) {
+        return bind(fold(compiled.structure()), compiled, scope, true);
+    }
+
+    private static PetriNet bind(PetriNet structure, CompiledWorkflow compiled, TurnScope scope,
+                                 boolean folded) {
         Workflow workflow = compiled.workflow();
         Graph graph = compiled.graph();
         boolean capped = workflow.maxConcurrency().isPresent();
@@ -1001,7 +1289,10 @@ public final class WorkflowCompiler {
             return CompletableFuture.completedFuture(null);
         });
         for (Node node : graph.order()) {
-            actions.put(runTransition(node.name()), run(node, graph, capped, scope));
+            actions.put(runTransition(node.name()), run(node, graph, capped, scope, false));
+            if (!folded) {
+                retryActions(node, graph, capped, scope, actions);
+            }
         }
         budgets.forEach((e, k) -> {
             Place<WfToken> target = target(e, graph);
@@ -1033,7 +1324,12 @@ public final class WorkflowCompiler {
         }
         String name = workflow.name();
         for (Node t : graph.terminals()) {
-            actions.put(endOutput(t.name()), end(name));
+            actions.put(endOutput(t.name()), ctx -> {
+                // The workflow node's output, as ADK's Scheduler.finalizeRun gives a workflow its own.
+                NodeOutput out = ctx.input(terminal(t.name()));
+                scope.output(out.output(), out.carried());
+                return end(name).execute(ctx);
+            });
         }
         for (List<Node> outputs : conflicts(graph)) {
             actions.put(endConflict(outputs.stream().map(Node::name).toList()), ctx -> {
@@ -1041,17 +1337,55 @@ public final class WorkflowCompiler {
                 scope.fail(new WorkflowConfigurationException(String.format(
                         "Workflow '%s': multiple terminal nodes produced output (%d). A workflow"
                                 + " must have at most one terminal output.", name, outputs.size())));
+                scope.output(null, false);
                 return end(name).execute(ctx);
             });
         }
-        actions.put(END_EMPTY, end(name));
+        actions.put(END_EMPTY, ctx -> {
+            scope.output(null, false);
+            return end(name).execute(ctx);
+        });
         actions.put(END_FAILED, ctx -> {
             // The first failure is the turn's, as ADK's scheduler stops at it.
             List<WorkflowFailure> failures = ctx.inputs(FAILED);
             scope.fail(failures.get(0).error());
+            scope.output(null, false);
             return end(name).execute(ctx);
         });
-        return SubnetActions.bindComposed(compiled.structure(), actions);
+        return SubnetActions.bindComposed(structure, actions);
+    }
+
+    /** The actions of {@code node}'s retry loop ({@link #retryStructure}), if it has one. */
+    private static void retryActions(Node node, Graph graph, boolean capped, TurnScope scope,
+                                     Map<String, TransitionAction> actions) {
+        int attempts = NodeAttempts.attempts(node);
+        if (attempts == 1) {
+            return;
+        }
+        String n = node.name();
+        actions.put(retryTransition(n), run(node, graph, capped, scope, true));
+        for (int i = 1; i < attempts; i++) {
+            Place<Retry> waiting = retry(n, i);
+            actions.put(backoffTransition(n, i), ctx -> {
+                ctx.output(nextAttempt(n), ctx.input(waiting));
+                return CompletableFuture.completedFuture(null);
+            });
+        }
+        for (Place<Retry> stage : retryChain(node)) {
+            actions.put(cancelRetryTransition(n, stage), ctx -> {
+                // A failure stopped the turn: the next attempt never runs, as ADK cancels it.
+                ctx.input(stage);
+                giveBack(ctx, n, capped);
+                return CompletableFuture.completedFuture(null);
+            });
+        }
+    }
+
+    private static void giveBack(TransitionContext ctx, String node, boolean capped) {
+        ctx.output(idle(node), (Void) null);
+        if (capped) {
+            ctx.output(CONCURRENCY, (Void) null);
+        }
     }
 
     private static TransitionAction end(String workflow) {
@@ -1069,15 +1403,16 @@ public final class WorkflowCompiler {
     /** What a node run is handed: its input and where ADK runs it. */
     private record Call(@Nullable Object input, RunNodeConfig config) {}
 
-    /** The run's input and config, from its trigger or, for a join, from every arrival. */
-    private static Call call(TransitionContext ctx, Node node, Graph graph, boolean useAsOutput,
-                             Context turn, TurnRuns runs) {
+    /** The input and config of a run from {@code trigger}: a node that is not a join. */
+    private static Call call(WfToken trigger, boolean useAsOutput) {
+        return new Call(trigger.input(), RunNodeConfig.builder().useAsOutput(useAsOutput)
+                .useSubBranch(trigger.useSubBranch()).overrideBranch(trigger.branch()).build());
+    }
+
+    /** A join run's input and config, from every arrival. */
+    private static Call joinCall(TransitionContext ctx, Node node, Graph graph, boolean useAsOutput,
+                                 Context turn, TurnRuns runs) {
         var config = RunNodeConfig.builder().useAsOutput(useAsOutput);
-        if (!node.requiresAllPredecessors()) {
-            WfToken token = ctx.input(trigger(node.name()));
-            return new Call(token.input(), config.useSubBranch(token.useSubBranch())
-                    .overrideBranch(token.branch()).build());
-        }
         // ADK's barrier: each predecessor's output by name, in edge order, on
         // the common prefix of their branches (START's is the workflow's own).
         String own = turn.invocationContext().branch().orElse(null);
@@ -1116,54 +1451,91 @@ public final class WorkflowCompiler {
     }
 
     /**
-     * Runs {@code node} as a child of the turn's workflow node. The action
-     * never blocks: it subscribes to ADK's run and completes when it settles,
-     * writing its outputs first. The turn's first failure cancels its other
-     * runs in flight, which hand their idle token back with no outputs
-     * ({@link TurnRuns}).
+     * Runs one attempt of {@code node} as a child of the turn's workflow
+     * node: the first, from its trigger or arrivals, or with {@code again}
+     * the next, from {@code wf/N/again}, under the run id of the attempt that
+     * failed. The action never blocks: it subscribes to ADK's run and
+     * completes when it settles, writing its outputs first. A failure the
+     * node's policy retries puts the run on its retry place and hands
+     * nothing back; any other failure is the turn's first or comes after
+     * it. The turn's first failure cancels its other runs in flight, which
+     * hand their idle token back with no outputs ({@link TurnRuns}).
      */
-    private static TransitionAction run(Node node, Graph graph, boolean capped, TurnScope scope) {
+    private static TransitionAction run(Node node, Graph graph, boolean capped, TurnScope scope,
+                                        boolean again) {
         String name = node.name();
         boolean isTerminal = graph.terminals().contains(node);
-        boolean claims = isTerminal && graph.reclaims();
+        int attempts = NodeAttempts.attempts(node);
         return ctx -> {
             TurnRuns runs = scope.runs();
-            TurnRuns.Run run = runs.run(() -> {
-                ctx.output(idle(name), (Void) null);
-                if (capped) {
-                    ctx.output(CONCURRENCY, (Void) null);
-                }
-                if (claims) {
-                    ctx.output(OUTPUT_CLAIM, (Void) null);
-                }
-            });
+            Retry retried = again ? ctx.input(nextAttempt(name)) : null;
+            int attempt = retried == null ? 1 : retried.attempt() + 1;
+            TurnRuns.Run run = runs.run(() -> giveBack(ctx, name, capped));
             Context turn;
+            WfToken trigger;
             Call call;
+            Node attemptNode;
             try {
                 turn = scope.context();
-                call = call(ctx, node, graph, isTerminal, turn, runs);
+                trigger = retried != null ? retried.trigger()
+                        : node.requiresAllPredecessors() ? null : ctx.input(trigger(name));
+                call = trigger != null ? call(trigger, isTerminal)
+                        : joinCall(ctx, node, graph, isTerminal, turn, runs);
+                attemptNode = attempts == 1 ? node
+                        : NodeAttempts.attempt((FunctionNode<?, ?>) node, attempt, runs);
             } catch (RuntimeException refused) {
                 // What throws here is a scope with no turn open: it fails the
                 // node like any error, and no action of this net throws.
                 run.fail(() -> ctx.output(FAILED, new WorkflowFailure(name, refused)));
                 return run.done();
             }
-            boolean started = run.start(() -> ChildRuns.run(turn, node, call.input(), call.config(), claims)
-                    .subscribe(
-                            result -> run.end(() -> sendOn(ctx, node, graph, runs, result)),
-                            error -> {
-                                if (error instanceof CancellationException) {
-                                    run.end(() -> { });
-                                } else {
-                                    run.fail(() -> ctx.output(FAILED,
-                                            new WorkflowFailure(name, failure(name, error))));
-                                }
-                            }));
+            Object outputLock = isTerminal ? runs.outputLock() : null;
+            boolean started = run.start(() -> {
+                String runId = retried != null ? retried.runId() : ChildRuns.reserve(turn, name);
+                return ChildRuns.run(turn, attemptNode, call.input(), call.config(), runId, outputLock)
+                        .subscribe(
+                                result -> run.end(() -> sendOn(ctx, node, graph, runs, result)),
+                                error -> settle(run, name, error,
+                                        () -> attempt < attempts && NodeAttempts.retries(node, error,
+                                                ChildRuns.path(turn, name, runId), attempt),
+                                        () -> ctx.output(retry(name, attempt), new Retry(trigger, runId, attempt)),
+                                        failure -> ctx.output(FAILED, failure)));
+            });
             if (!started) {
                 run.end(() -> { });  // the turn is failing: run nothing
             }
             return run.done();
         };
+    }
+
+    /**
+     * Ends {@code run} of node {@code name} on its child's {@code error}: a
+     * cancel with no outputs; a failure that {@code retries} says the node's
+     * policy retries by holding the run with the {@code retry} token; any
+     * other failure by failing the turn with it. It never throws, as no
+     * action of this net throws: a decision that throws (a moved ADK
+     * member) fails the turn with that throw, where it would otherwise land
+     * only in RxJava's error handler and leave the run, and so the turn,
+     * open for good.
+     */
+    static void settle(TurnRuns.Run run, String name, Throwable error, BooleanSupplier retries,
+                       Runnable retry, Consumer<WorkflowFailure> failed) {
+        if (error instanceof CancellationException) {
+            run.end(() -> { });
+            return;
+        }
+        boolean retried;
+        try {
+            retried = retries.getAsBoolean();
+        } catch (RuntimeException decision) {
+            run.fail(() -> failed.accept(new WorkflowFailure(name, decision)));
+            return;
+        }
+        if (retried) {
+            run.hold(retry);
+        } else {
+            run.fail(() -> failed.accept(new WorkflowFailure(name, failure(name, error))));
+        }
     }
 
     /**
@@ -1179,7 +1551,7 @@ public final class WorkflowCompiler {
         }
         if (graph.terminals().contains(node)) {
             if (result.output() != null) {
-                ctx.output(outputPlace(node, graph), new NodeOutput(name, result.output()));
+                ctx.output(outputPlace(node, graph), new NodeOutput(name, result.output(), result.carried()));
             }
             return;
         }

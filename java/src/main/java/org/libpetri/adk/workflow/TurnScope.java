@@ -3,6 +3,7 @@ package org.libpetri.adk.workflow;
 import com.google.adk.agents.Context;
 import java.util.Objects;
 import java.util.Optional;
+import javax.annotation.Nullable;
 
 /**
  * One session's link between its long-lived net and the turn in flight: the
@@ -41,6 +42,17 @@ final class TurnScope {
 
     void fail(Throwable error) {
         this.failure = error;
+    }
+
+    /**
+     * Gives the open turn's workflow node its output, or none, as the turn
+     * ends ({@link ChildRuns#finishTurn}); with no turn open, nothing.
+     */
+    void output(@Nullable Object output, boolean carried) {
+        Context turn = context;
+        if (turn != null) {
+            ChildRuns.finishTurn(turn, output, carried);
+        }
     }
 
     /**

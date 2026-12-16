@@ -32,6 +32,7 @@ import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.libpetri.adk.runner.SessionKey;
 
 /**
@@ -44,6 +45,9 @@ import org.libpetri.adk.runner.SessionKey;
  * turn's events compare as a multiset unless the run is sequential.
  */
 class PetriWorkflowRouteParityTest {
+
+    @RegisterExtension
+    final NetHealth health = new NetHealth();
 
     private ExecutorService executor;
     private PetriWorkflow petri;
@@ -80,20 +84,20 @@ class PetriWorkflowRouteParityTest {
         }
     }
 
-    private static Content user(String text) {
+    static Content user(String text) {
         return Content.builder().role("user").parts(List.of(Part.fromText(text))).build();
     }
 
-    private static String text(Object in) {
+    static String text(Object in) {
         return in instanceof Content c ? c.text() : String.valueOf(in);
     }
 
-    private static FunctionNode<Object, String> fn(String name) {
+    static FunctionNode<Object, String> fn(String name) {
         return FunctionNodes.of(name, Object.class, String.class, (ctx, in) -> name + "(" + text(in) + ")");
     }
 
     /** A node that selects the routes {@code pick} gives for its input and outputs its name. */
-    private static FunctionNode<Object, String> router(String name, Function<String, List<Route>> pick) {
+    static FunctionNode<Object, String> router(String name, Function<String, List<Route>> pick) {
         return FunctionNodes.of(name, Object.class, String.class, (ctx, in) -> {
             List<Route> routes = pick.apply(text(in));
             if (routes != null) {
@@ -104,15 +108,15 @@ class PetriWorkflowRouteParityTest {
     }
 
     /** Selects the routes named by the input's characters: "xy" selects x and y. */
-    private static List<Route> byLetters(String in) {
+    static List<Route> byLetters(String in) {
         return in.chars().mapToObj(c -> (Route) new Route.Tag(String.valueOf((char) c))).toList();
     }
 
-    private static Route tag(String s) {
+    static Route tag(String s) {
         return new Route.Tag(s);
     }
 
-    private static List<Outcome> outcomes(Node root, String... turns) {
+    static List<Outcome> outcomes(Node root, String... turns) {
         var runner = Runner.builder()
                 .app(App.builder().name("app").rootNode(root).build())
                 .sessionService(new InMemorySessionService())
@@ -136,11 +140,11 @@ class PetriWorkflowRouteParityTest {
     }
 
     private List<Outcome> compiled(Workflow workflow, String... turns) {
-        return compiled(PetriWorkflow.builder(workflow).orchestratorExecutor(executor).build(), turns);
+        return compiled(PetriWorkflow.builder(workflow).orchestratorExecutor(executor).executorFactory(health.factory()).build(), turns);
     }
 
     /** Each turn's events as a multiset, and each error by type and message. */
-    private static void assertSameTurns(List<Outcome> petriTurns, List<Outcome> nativeTurns) {
+    static void assertSameTurns(List<Outcome> petriTurns, List<Outcome> nativeTurns) {
         assertThat(petriTurns).hasSize(nativeTurns.size());
         for (int t = 0; t < nativeTurns.size(); t++) {
             Outcome n = nativeTurns.get(t);
@@ -189,7 +193,7 @@ class PetriWorkflowRouteParityTest {
         // Both terminals of the fan-out ran on their own sub-branches.
         assertThat(petriTurns.get(4).traces().stream().map(Trace::branch).toList())
                 .containsAtLeast("p@1", "q@1");
-        assertThat(restingMarking().keySet()).containsExactly("turnPermit", "wf/quiet", "wf/outputClaim",
+        assertThat(restingMarking().keySet()).containsExactly("turnPermit", "wf/quiet",
                 "wf/r/idle", "wf/p/idle", "wf/q/idle", "wf/d/idle");
     }
 
@@ -251,7 +255,7 @@ class PetriWorkflowRouteParityTest {
         Function<Node, Workflow> outer = inner -> Workflow.builder().name("outer")
                 .edges(new Edge(Start.INSTANCE, inner), new Edge(inner, fn("next"))).build();
         var nativeNested = outcomes(outer.apply(wf.get()), "x");
-        petri = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         var petriNested = outcomes(outer.apply(petri), "x");
         assertSameTurns(petriNested, nativeNested);
         assertThat(nativeNested.get(0).traces().stream().map(Trace::output).toList())
@@ -324,8 +328,9 @@ class PetriWorkflowRouteParityTest {
 
     /**
      * Two edges from r into p, on routes x and y: selecting both runs p twice,
-     * serially, and p's latest output is the workflow's (the output claim is
-     * cleared between the runs).
+     * serially, and p's latest output is the workflow's (each run clears
+     * ADK's output delegation before it claims it, and the net writes the
+     * turn's output).
      */
     @Test
     void two_matched_edges_into_one_terminal_run_it_twice() {
@@ -375,7 +380,7 @@ class PetriWorkflowRouteParityTest {
     @Test
     void an_unbudgeted_loop_that_exits_matches_native() {
         var nativeTurns = outcomes(loop(2), "x");
-        var compiledLoop = PetriWorkflow.builder(loop(2)).orchestratorExecutor(executor).build();
+        var compiledLoop = PetriWorkflow.builder(loop(2)).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         assertThat(compiledLoop.compiled().unbudgetedCycles()).containsExactly(List.of("a", "b", "a"));
         var petriTurns = compiled(compiledLoop, "x");
         // A loop runs one node at a time: the order is the native order.
@@ -389,7 +394,7 @@ class PetriWorkflowRouteParityTest {
     void a_budgeted_loop_within_its_budget_matches_native_over_two_turns() {
         var nativeTurns = outcomes(loop(2), "x", "y");
         var compiledLoop = PetriWorkflow.builder(loop(2)).backEdgeBudget("b", "a", 2)
-                .orchestratorExecutor(executor).build();
+                .orchestratorExecutor(executor).executorFactory(health.factory()).build();
         assertThat(compiledLoop.compiled().unbudgetedCycles()).isEmpty();
         var petriTurns = compiled(compiledLoop, "x", "y");
         // Turn two: the counter is past 2, so b says "done" at once.
@@ -397,9 +402,9 @@ class PetriWorkflowRouteParityTest {
             assertThat(petriTurns.get(t).traces()).containsExactlyElementsIn(nativeTurns.get(t).traces()).inOrder();
             assertThat(petriTurns.get(t).error()).isNull();
         }
-        // t follows a node on the loop, so it may run more than once: it takes the claim.
+        // t follows a node on the loop, so it may run more than once (through wf/t/newOutput); no claim token rests.
         assertThat(restingMarking().keySet()).containsExactly(
-                "turnPermit", "wf/quiet", "wf/outputClaim", "wf/a/idle", "wf/b/idle", "wf/t/idle");
+                "turnPermit", "wf/quiet", "wf/a/idle", "wf/b/idle", "wf/t/idle");
     }
 
     /**
@@ -419,7 +424,7 @@ class PetriWorkflowRouteParityTest {
         var wf = Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a), new Edge(a, b),
                 new Edge(b, a, tag("again")), new Edge(b, fn("t"), tag("done"))).build();
         var petriTurns = compiled(PetriWorkflow.builder(wf).backEdgeBudget("b", "a", 1)
-                .orchestratorExecutor(executor).build(), "x", "y");
+                .orchestratorExecutor(executor).executorFactory(health.factory()).build(), "x", "y");
         Outcome failed = petriTurns.get(0);
         assertThat(failed.error()).isInstanceOf(LoopBudgetExhaustedException.class);
         assertThat(failed.error()).hasMessageThat().isEqualTo("back edge b->a exhausted its budget of 1");
@@ -432,9 +437,9 @@ class PetriWorkflowRouteParityTest {
         assertThat(petriTurns.get(1).error()).isNull();
         assertThat(petriTurns.get(1).paths().stream().distinct().toList()).containsExactly("wf@1/a@1",
                 "wf@1/b@1", "wf@1/a@2", "wf@1/b@2", "wf@1/t@1").inOrder();
-        // t follows a node on the loop, so it may run more than once: it takes the claim.
+        // t follows a node on the loop, so it may run more than once (through wf/t/newOutput); no claim token rests.
         assertThat(restingMarking().keySet()).containsExactly(
-                "turnPermit", "wf/quiet", "wf/outputClaim", "wf/a/idle", "wf/b/idle", "wf/t/idle");
+                "turnPermit", "wf/quiet", "wf/a/idle", "wf/b/idle", "wf/t/idle");
     }
 
     /** A loop with no terminal: the last selection fires nothing, and the turn has no output. */
@@ -448,7 +453,7 @@ class PetriWorkflowRouteParityTest {
                     new Edge(b, a, tag("again"))).build();
         };
         var nativeTurns = outcomes(wf.get(), "x");
-        var compiledWf = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).build();
+        var compiledWf = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         assertThat(compiledWf.compiled().terminals()).isEmpty();
         var petriTurns = compiled(compiledWf, "x");
         assertThat(petriTurns.get(0).traces()).containsExactlyElementsIn(nativeTurns.get(0).traces()).inOrder();
@@ -550,7 +555,7 @@ class PetriWorkflowRouteParityTest {
                 new Edge(a, b), new Edge(b, a, tag("again"))).build();
         long t0 = System.nanoTime();
         var turns = compiled(PetriWorkflow.builder(wf).backEdgeBudget("b", "a", 1)
-                .orchestratorExecutor(executor).build(), "x");
+                .orchestratorExecutor(executor).executorFactory(health.factory()).build(), "x");
         assertThat(turns.get(0).error()).isInstanceOf(LoopBudgetExhaustedException.class);
         assertThat(java.time.Duration.ofNanos(System.nanoTime() - t0)).isLessThan(java.time.Duration.ofSeconds(4));
         assertThat(turns.get(0).traces().stream().map(Trace::output).toList()).doesNotContain("slow");

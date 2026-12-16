@@ -4,8 +4,8 @@
  * Python port's {@code adk_libpetri.workflow} (ADR 0014).
  *
  * <p>Experimental: it compiles graphs of function nodes and joins, with
- * fan-out and fan-in, routed edges, several terminal nodes and cycles, and
- * refuses everything else ({@code WorkflowCompiler} lists both); it may
- * change in any release.
+ * fan-out and fan-in, routed edges, several terminal nodes, cycles, node
+ * timeouts, and node retries as a loop in the net, and refuses everything
+ * else ({@code WorkflowCompiler} lists both); it may change in any release.
  */
 package org.libpetri.adk.workflow;

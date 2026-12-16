@@ -35,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 
 /**
  * The resume refusal over a session service that hands back one shared
@@ -43,6 +44,9 @@ import org.junit.jupiter.api.Test;
  * fresh turns that follow on the same object.
  */
 class SharedSessionResumeTest {
+
+    @RegisterExtension
+    final NetHealth health = new NetHealth();
 
     private final ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor();
 
@@ -115,14 +119,14 @@ class SharedSessionResumeTest {
         var shouts = new AtomicInteger();
         sessions.createSession("app", "u", (ConcurrentMap<String, Object>) null, "s").blockingGet();
         // A failed turn, then a restart: a new node instance, the same cached object.
-        try (var before = PetriWorkflow.builder(workflow(shouts)).orchestratorExecutor(executor).build()) {
+        try (var before = PetriWorkflow.builder(workflow(shouts)).orchestratorExecutor(executor).executorFactory(health.factory()).build()) {
             var r1 = Runner.builder().app(App.builder().name("app").rootNode(before).build())
                     .sessionService(sessions).build();
             var failed = call(r1.runAsync("u", "s", user("ada"), RunConfig.builder().build()));
             assertThat(failed.stream().anyMatch(Notification::isOnError)).isTrue();
             String invocation = failed.stream().filter(Notification::isOnNext)
                     .map(n -> n.getValue().invocationId()).findFirst().orElseThrow();
-            try (var after = PetriWorkflow.builder(workflow(shouts)).orchestratorExecutor(executor).build()) {
+            try (var after = PetriWorkflow.builder(workflow(shouts)).orchestratorExecutor(executor).executorFactory(health.factory()).build()) {
                 var r2 = Runner.builder().app(App.builder().name("app").rootNode(after).build())
                         .sessionService(sessions).build();
                 var resumed = call(r2.runAsync("u", "s", invocation, null, RunConfig.builder().build(), null));

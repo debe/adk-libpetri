@@ -30,6 +30,7 @@ import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.RegisterExtension;
 import org.libpetri.adk.runner.SessionKey;
 
 /**
@@ -40,6 +41,9 @@ import org.libpetri.adk.runner.SessionKey;
  * compared as a multiset unless the workflow runs one node at a time.
  */
 class PetriWorkflowDagParityTest {
+
+    @RegisterExtension
+    final NetHealth health = new NetHealth();
 
     private ExecutorService executor;
     private PetriWorkflow petri;
@@ -113,7 +117,7 @@ class PetriWorkflowDagParityTest {
     }
 
     private List<Outcome> compiled(Workflow workflow, String... turns) {
-        petri = PetriWorkflow.builder(workflow).orchestratorExecutor(executor).build();
+        petri = PetriWorkflow.builder(workflow).orchestratorExecutor(executor).executorFactory(health.factory()).build();
         return outcomes(petri, turns);
     }
 
