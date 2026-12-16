@@ -65,7 +65,9 @@ existed.
   turn or between turns, discards the session's net and fails the turn open
   when it comes; the next turn runs on a new net. `runner/NetNodeBase` holds
   the turn logic (turn gate, end marker, failure teardown) a later net node
-  reuses.
+  reuses. `PetriWorkflow.Builder.executorFactory` picks the libpetri
+  executor each session's net runs on (default `bitmap()`), as
+  `PetriRunner.Builder.executorFactory` does.
 - **A session's turns wait for each other.** `PetriAgent` admits one turn
   per session at a time, in subscription order. ADK's `Runner` sequences a
   session's runs only per `Runner` instance and lets the next one go as soon

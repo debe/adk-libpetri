@@ -144,6 +144,28 @@ class PetriWorkflowParityTest {
                 .inOrder();
     }
 
+    /**
+     * A caller's executor factory builds each session's net, here libpetri's
+     * precompiled executor, and the turns still match native.
+     */
+    @Test
+    void a_supplied_executor_factory_runs_each_sessions_net() {
+        var nativeTurns = run(linear(greet(), shout()), "ada", "bob");
+        var built = new java.util.concurrent.atomic.AtomicInteger();
+        var precompiled = org.libpetri.adk.runner.PetriRunner.ExecutorFactory.precompiled();
+        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor)
+                .executorFactory(spec -> {
+                    built.incrementAndGet();
+                    return precompiled.build(spec);
+                })
+                .build();
+        var petriTurns = run(petri, "ada", "bob");
+        for (int t = 0; t < 2; t++) {
+            assertThat(traces(petriTurns.get(t))).containsExactlyElementsIn(traces(nativeTurns.get(t))).inOrder();
+        }
+        assertThat(built.get()).isEqualTo(1);  // one net for the session's two turns
+    }
+
     @Test
     void one_net_serves_every_turn_of_a_session() {
         petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).build();

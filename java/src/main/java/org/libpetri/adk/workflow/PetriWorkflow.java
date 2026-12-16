@@ -61,20 +61,30 @@ import org.libpetri.smt.SmtVerifier;
  * as {@link PetriRunner}'s is. Function nodes run their bodies on the
  * invocation's scheduler (ADK's default); a {@code Runner} built with an
  * inline scheduler would run them on the orchestrator thread instead.
+ *
+ * <p>Each session's net runs on the libpetri executor that
+ * {@link Builder#executorFactory} builds, {@link PetriRunner.ExecutorFactory#bitmap()}
+ * by default. A turn hands work between threads four times or more (the
+ * input, each node's result, the end; ADR 0014, Benchmarks), about 4 to
+ * 6 µs each; a caller who needs less can supply an executor that fires
+ * differently.
  */
 @Experimental
 public final class PetriWorkflow extends NetNodeBase<TurnScope> {
 
     private final CompiledWorkflow compiled;
     private final ExecutorService orchestrator;
+    private final PetriRunner.ExecutorFactory executors;
 
-    private PetriWorkflow(CompiledWorkflow compiled, ExecutorService orchestrator) {
+    private PetriWorkflow(CompiledWorkflow compiled, ExecutorService orchestrator,
+                          PetriRunner.ExecutorFactory executors) {
         super(compiled.workflow().name(), compiled.workflow().description(),
                 compiled.workflow().config(),
                 compiled.workflow().inputSchema().orElse(null),
                 compiled.workflow().stateSchema().orElse(null));
         this.compiled = compiled;
         this.orchestrator = orchestrator;
+        this.executors = executors;
     }
 
     /** Starts building a node for {@code workflow}, which is compiled on {@link Builder#build()}. */
@@ -103,6 +113,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
                 .environmentPlace(WorkflowCompiler.INPUT)
                 .initialMarking(compiled.initialMarking())
                 .orchestratorExecutor(orchestrator)
+                .executorFactory(executors)
                 .start();
     }
 
@@ -207,6 +218,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
     public static final class Builder {
         private final CompiledWorkflow compiled;
         private ExecutorService orchestrator;
+        private PetriRunner.ExecutorFactory executors = PetriRunner.ExecutorFactory.bitmap();
 
         private Builder(CompiledWorkflow compiled) {
             this.compiled = Objects.requireNonNull(compiled, "compiled");
@@ -218,11 +230,22 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
             return this;
         }
 
+        /**
+         * The libpetri executor each session's net runs on (default
+         * {@link PetriRunner.ExecutorFactory#bitmap()}), as
+         * {@link PetriRunner.Builder#executorFactory} takes it, with its
+         * obligations.
+         */
+        public Builder executorFactory(PetriRunner.ExecutorFactory factory) {
+            this.executors = Objects.requireNonNull(factory, "factory");
+            return this;
+        }
+
         public PetriWorkflow build() {
             if (orchestrator == null) {
                 throw new IllegalStateException("orchestratorExecutor(...) is required");
             }
-            return new PetriWorkflow(compiled, orchestrator);
+            return new PetriWorkflow(compiled, orchestrator, executors);
         }
     }
 }

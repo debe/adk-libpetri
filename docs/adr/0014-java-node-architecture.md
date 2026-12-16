@@ -538,3 +538,11 @@ The turn's release on a thread of its own runs alongside ADK's tail and is
 off the turn's path. The per-node hand-off would show as about 6 µs more
 per node in sequence; the diamond's two nodes in parallel hand off at the
 same time, so their cost overlaps.
+
+Against a model call of hundreds of milliseconds the hand-offs do not
+matter, so the default stays. The executor is the caller's to choose:
+`PetriWorkflow.Builder.executorFactory` takes a `PetriRunner.ExecutorFactory`
+(default `bitmap()`), so an application that needs fewer hand-offs can
+supply a libpetri executor that fires differently
+(`a_supplied_executor_factory_runs_each_sessions_net` runs one on
+`precompiled()`).
