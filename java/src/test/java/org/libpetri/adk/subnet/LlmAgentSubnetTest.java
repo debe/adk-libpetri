@@ -595,11 +595,15 @@ class LlmAgentSubnetTest {
 
     /**
      * An abort while the turn's LLM call is in flight ends the turn for its
-     * caller, but the call still lands later. The aborted turn keeps the
-     * permit until its late answer has been dropped, so the next input, which
-     * arrived meanwhile, runs after it and answers with its own reply. The
-     * abort used to return the permit at once: the late answer then waited
-     * on {@code ANSWER} and the next turn emitted it as its own.
+     * caller, and with the stock bindings it also cancels the call, so the
+     * permit comes back as soon as the cancellation lands (the subnet's
+     * javadoc, Abort). The next input, which may arrive before or after that,
+     * runs and answers with its own reply, and the call's late answer, which
+     * arrives after the next turn has answered, reaches no turn. The abort
+     * used to return the permit at once without dropping what the call still
+     * owed: the late answer then waited on {@code ANSWER} and the next turn
+     * emitted it as its own. That the permit is held while a result is owed
+     * is proved for aborts at any point by {@code StockSubnetProofsTest}.
      */
     @Test
     void an_aborted_turns_late_answer_never_reaches_the_next_turn() throws Exception {
@@ -635,11 +639,9 @@ class LlmAgentSubnetTest {
             assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
             runner.signal(AdkColours.TURN_ABORT).get(5, TimeUnit.SECONDS);
             runner.inject(AdkColours.USER_IN, userMessage("turn-2 user")).get(5, TimeUnit.SECONDS);
-            // The aborted turn's call is still in flight: it keeps the permit.
-            assertThat(runner.snapshot().marking()).doesNotContainKey(AdkColours.TURN_PERMIT.name());
-
-            releaseFirst.complete(textResponse("turn-1 late answer"));
             events.awaitCount(1);
+            // The aborted call answers only now, after the next turn has.
+            releaseFirst.complete(textResponse("turn-1 late answer"));
             awaitResting(runner, Map.of(AdkColours.TURN_PERMIT.name(), 1));
             assertThat(events.values().stream().map(e -> e.content().get().text()).toList())
                     .containsExactly("turn-2 answer");
