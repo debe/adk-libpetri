@@ -66,7 +66,7 @@ import org.libpetri.core.TransitionContext;
  *   wf/J/from/P (one per predecessor, some read) + wf/J/idle --Wf_J_Run--> as above
  *   wf/edge/A->B + wf/budget/A->B + wf/quiet --Wf_Edge_A_B (10)--> B's place + wf/quiet
  *   wf/edge/A->B + wf/quiet --Wf_Edge_A_B_Exhausted (-10)--> wf/failed + wf/quiet
- *   D/k + wf/quiet --Wf_Again_<D/k> (10)--> D + wf/quiet   (D a trigger, arrival or budgeted edge)
+ *   D/k + wf/quiet --Wf_Again_&lt;D/k&gt; (10)--> D + wf/quiet   (D a trigger, arrival or budgeted edge)
  *   wf/T/newOutput + wf/quiet --Wf_NewOutput_T (40), resets wf/T/terminalOutput--> wf/T/terminalOutput + wf/quiet
  *   wf/turnActive + wf/T/terminalOutput --Wf_EndTurnOutput_T (-100)--> eventOut + turnPermit
  *   wf/turnActive + 2 or more outputs --Wf_EndTurnConflict_T1_T2.. (-95)--> eventOut + turnPermit
