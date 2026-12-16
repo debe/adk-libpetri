@@ -6,18 +6,20 @@ import java.util.Optional;
 
 /**
  * One session's link between its long-lived net and the turn in flight: the
- * turn's node {@link Context}, which run actions run children on, and the
- * turn's failure. The turn gate admits one turn per session at a time, so
- * each field belongs to that turn.
+ * turn's node {@link Context}, which run actions run children on, the turn's
+ * failure, and the turn's {@link TurnRuns}, new for each turn. The turn gate
+ * admits one turn per session at a time, so each field belongs to that turn.
  */
 final class TurnScope {
 
     private volatile Context context;
     private volatile Throwable failure;
+    private volatile TurnRuns runs = new TurnRuns();
 
     void open(Context turn) {
         this.context = Objects.requireNonNull(turn, "turn");
         this.failure = null;
+        this.runs = new TurnRuns();
     }
 
     Context context() {
@@ -26,6 +28,15 @@ final class TurnScope {
             throw new IllegalStateException("no turn is open");
         }
         return turn;
+    }
+
+    /**
+     * The open turn's runs. A run action takes them as it fires, while its
+     * turn is open: a turn ends only once every node is idle, so no action of
+     * an ended turn is still to fire when the next opens.
+     */
+    TurnRuns runs() {
+        return runs;
     }
 
     void fail(Throwable error) {

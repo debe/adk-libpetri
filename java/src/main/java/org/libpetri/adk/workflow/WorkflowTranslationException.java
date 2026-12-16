@@ -16,7 +16,7 @@ public final class WorkflowTranslationException extends IllegalArgumentException
     /**
      * One construct the compiler refused.
      *
-     * @param construct what it is, for example {@code route} or {@code join}
+     * @param construct what it is, for example {@code route} or {@code fan-in}
      * @param node      the node (or the workflow) that has it
      * @param detail    a sentence for people
      */
@@ -30,7 +30,11 @@ public final class WorkflowTranslationException extends IllegalArgumentException
         this.problems = List.copyOf(problems);
     }
 
-    /** Every construct that was refused, in graph order. */
+    /**
+     * Every construct that was refused: the workflow's options first, then
+     * its routed edges, then the graph's (no edge from START, a cycle), then
+     * each node's in edge order, then the terminal count.
+     */
     public List<Problem> problems() {
         return problems;
     }

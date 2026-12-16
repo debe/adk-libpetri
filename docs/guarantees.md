@@ -30,7 +30,7 @@ what the README calls "ADK side pinned by a test". Read
 | [Silence escalation ladder](#g5-escalation-ladders-timed-recovery-as-places) | `delayed` rungs under `inhibitor(MODEL_ACTIVE)` | Not modelled | Behavioural | Clock tests, to the millisecond |
 | [Voice composition deadlock-free](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | Env places modelled `bounded(1)` | Not modelled | Proven, no foil | `deadlock_free` only |
 | [VAD edges recovered](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | `VadTapGemini` plus the `Vad` window | ADK Java 2.0.0 maps them to an error | Behavioural + foil | Java only; ADK Python keeps the edges |
-| [Compiled workflow safety](../README.md#compile-a-workflow) | Turn permit, idle place per node, terminal-conflict place (Python; a linear graph has one terminal) | Raises at finalize; ends the branch on an unmatched route | Proven, no foil | Python; Java for linear graphs only ([ADR 0014](adr/0014-java-node-architecture.md), `PetriWorkflow.verify(k)`) |
+| [Compiled workflow safety](../README.md#compile-a-workflow) | Turn permit, idle place per node, terminal-conflict place (Python; Java refuses several terminals, since ADK lets only one child per turn take the output) | Raises at finalize; ends the branch on an unmatched route | Proven, no foil | Python; Java for route-free DAGs with one terminal and fan-in only through a `JoinNode` ([ADR 0014](adr/0014-java-node-architecture.md), `PetriWorkflow.verify(k)`) |
 | [Blueprint claims](../README.md#write-the-net-in-yaml-or-json) | The claims in `prove:` | Not modelled | Proven, no foil | Python only; per the claim's printed scope |
 
 Unless a row says otherwise, both ports run the same proof.
@@ -109,15 +109,17 @@ Python's `Workflow` does not model it either.
 
 **At run time.** The adapters admit one turn per session at a time, in
 arrival order: `PetriAgent` and `PetriWorkflow` in both ports (Java's
-`PetriWorkflow` compiles linear graphs only, ADR 0014), and `PetriNet` in
-Python. One exception: in Java's `PetriWorkflow`, a turn that waited behind
-a transition failure runs on the session's next net, behind any turn that
+`PetriWorkflow` compiles route-free DAGs with fan-in only through a
+`JoinNode` and one terminal node, ADR 0014), and `PetriNet` in Python.
+One exception: in Java's `PetriWorkflow`, a turn that waited behind a
+transition failure runs on the session's next net, behind any turn that
 reached that net first. An invocation that goes away before its answer
 aborts its turn (Python: ADK's server sets `abort_signal` and cancels the
 task when the client presses stop or goes away; Java's `PetriAgent`: a
 disposed `Flowable`), and the session keeps serving. Java's `PetriWorkflow`
 has no abort family yet: a disposed turn drains, since ADK cancels the node
-it was running, and the next turn is admitted once the net has ended it; a
+runs in flight (the turn's first failure likewise cancels all of them), and
+the next turn is admitted once the net has ended it; a
 transition failure there, during a turn or between turns, discards the
 session's net and fails the turn open when it comes. Otherwise every
 transition failure signals `TURN_ABORT`, then `TURN_FAILED`. The next turn
@@ -493,7 +495,7 @@ its tests in both ports.
 | One commit and one event per turn; exclusive verdicts; each deadlock-free | Patterns A, B, C | `Pattern{A,B,C}_*DemoTest`, YAML twins | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
 | The race permit never stacks across turns | Pattern A, two arrivals | `PatternA_SpeculativeRaceDemoTest` | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
 | Every safety claim, deadlock freedom and recovery from an abort on sample DAGs (linear, router, fan-join, retrying, concurrent, budgeted cycle) | compiled workflows | Python: `tests/workflow/test_compile.py` | [Compile a Workflow](../README.md#compile-a-workflow) |
-| One turn at a time, the permit never doubles, one terminal output, each node serial; with exactly k inputs, deadlock-free and one end per input; four mutants (a second idle token, a minted permit, a start without the permit, an empty end that does not wait for idle nodes) each violate the claim their guard upholds | compiled linear workflows, `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
+| One turn at a time, the permit never doubles, one terminal output, each node serial, each join arrival single, with `maxConcurrency` K the permits never exceed K; with exactly k inputs, deadlock-free and one end per input; blind to priorities (what a priority orders rests on the arcs `WorkflowCompilerTest` pins); five mutants each violate the claim their guard upholds: on a chain a second idle token, a minted permit, a start without the permit, an empty end that does not wait for idle nodes; on a capped diamond a run that takes no permit but gives one back ("the permits never exceed 1"); a sixth, an arrival `Wf_Start` injects on the capped diamond, violates "j takes one arrival from a" as a non-vacuity check, not a broken guard (the claim is guarded twice, by `Wf_Start`'s inhibitor and the turn ends' resets, and removing only one leaves it proven) | compiled route-free DAGs (a chain, a diamond, and a nested fan-out with two joins and a cap), `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
 | Each blueprint's `prove:` claims, including a composed net that mounts the race twice and an `llm_agent` | YAML blueprints | Python: `tests/net`, `demos/patterns/yaml` | [YAML or JSON](../README.md#write-the-net-in-yaml-or-json) |
 | One answer at rest, no stranded reply, and a join only on matching names | Search and recommendations (one turn for count, two for orphan checks) | Python: `tests/net/test_authoring.py` | [Motif](../python/src/adk_libpetri/net/AUTHORING.md#search-and-recommendations-assemble-only-matching-replies) |
 | Rest counts and marked sinks; at most one name; isolated arrival and result contracts | Small blueprint nets with positive and negative cases | Python: `tests/net/test_prove_{count,alignment,contract}.py` | [Authoring guide](../python/src/adk_libpetri/net/AUTHORING.md) |

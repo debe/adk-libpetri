@@ -12,33 +12,42 @@ import org.libpetri.core.Place;
 import org.libpetri.core.Token;
 
 /**
- * A {@link Workflow} compiled by {@link WorkflowCompiler}: the source, the
- * nodes in run order, and the net's structure (no actions bound; a
+ * A {@link Workflow} compiled by {@link WorkflowCompiler}: the source, its
+ * nodes in topological order, and the net's structure (no actions bound; a
  * {@link PetriWorkflow} binds them per session).
  *
  * @param workflow  the compiled workflow
- * @param chain     its nodes, START's successor first
+ * @param nodes     its nodes in topological order (Kahn's, from START,
+ *                  edges in order), the terminal node last
  * @param structure the net, every transition a passthrough
  */
 @Experimental
-public record CompiledWorkflow(Workflow workflow, List<Node> chain, PetriNet structure) {
+public record CompiledWorkflow(Workflow workflow, List<Node> nodes, PetriNet structure) {
 
     public CompiledWorkflow {
         Objects.requireNonNull(workflow, "workflow");
-        chain = List.copyOf(chain);
+        nodes = List.copyOf(nodes);
         Objects.requireNonNull(structure, "structure");
     }
 
+    /** The node whose output is the workflow's. */
+    public Node terminal() {
+        return nodes.get(nodes.size() - 1);
+    }
+
     /**
-     * The marking a fresh session starts from: every node idle and the quiet
-     * token. The runner adds the turn permit.
+     * The marking a fresh session starts from: every node idle, the quiet
+     * token, and the {@code maxConcurrency} permits if the workflow sets one.
+     * The runner adds the turn permit.
      */
     public Map<Place<?>, List<Token<?>>> initialMarking() {
         var marking = new java.util.LinkedHashMap<Place<?>, List<Token<?>>>();
-        for (Node node : chain) {
+        for (Node node : nodes) {
             marking.put(WorkflowCompiler.idle(node.name()), List.of(Token.unit()));
         }
         marking.put(WorkflowCompiler.QUIET, List.of(Token.unit()));
+        workflow.maxConcurrency().ifPresent(k -> marking.put(WorkflowCompiler.CONCURRENCY,
+                java.util.Collections.<Token<?>>nCopies(k, Token.unit())));
         return marking;
     }
 
@@ -46,7 +55,10 @@ public record CompiledWorkflow(Workflow workflow, List<Node> chain, PetriNet str
     public List<Place<?>> sinks() {
         var sinks = new java.util.ArrayList<Place<?>>(List.of(
                 AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT, WorkflowCompiler.QUIET));
-        chain.forEach(node -> sinks.add(WorkflowCompiler.idle(node.name())));
+        nodes.forEach(node -> sinks.add(WorkflowCompiler.idle(node.name())));
+        if (workflow.maxConcurrency().isPresent()) {
+            sinks.add(WorkflowCompiler.CONCURRENCY);
+        }
         return List.copyOf(sinks);
     }
 }

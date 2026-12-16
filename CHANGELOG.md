@@ -16,25 +16,56 @@ existed.
 
 ### Java
 
-- **`PetriWorkflow` (`@Experimental`, new `workflow` package): a linear ADK
-  `Workflow` compiled into a net.** The first slice of Java's move to the
-  Python port's architecture (ADR 0014). `WorkflowCompiler.compile` turns a
-  chain of function nodes into the Python compiler's net (same place and
-  transition names); every other construct is refused with a
-  `WorkflowTranslationException` naming it. `PetriWorkflow` runs the net as
-  an ADK node (`App.rootNode`, or a child node), one long-lived net per
-  session, and gives the native run's events. Two known differences: an
-  input a node's port rejects records its error event at the workflow's
-  path, and resuming a finished invocation by id writes the workflow's
-  output once more, as an event at the workflow's path (natively ADK writes
-  nothing). Resuming a failed invocation by id reruns the net and matches
-  the native resume event for event. A run with resume inputs (answering
-  an earlier turn's input request) and an app with a `ResumabilityConfig`
-  are refused. A transition failure, during a turn or between turns,
-  discards the session's net and fails the turn open when it comes; the
-  next turn runs on a new net. `verify(k)` proves the net with Z3.
-  `runner/NetNodeBase` holds the turn logic (turn gate, end marker,
-  failure teardown) a later net node reuses.
+- **`PetriWorkflow` (`@Experimental`, new `workflow` package): a route-free
+  ADK `Workflow` compiled into a net.** The first slices of Java's move to
+  the Python port's architecture (ADR 0014). `WorkflowCompiler.compile`
+  turns a DAG of function nodes and `JoinNode`s into the Python compiler's
+  net (same place and transition names): fan-out from START and from nodes,
+  fan-in only through a `JoinNode` (its input is each predecessor's output
+  by name, on their common branch), `Workflow.maxConcurrency`
+  (`wf/concurrency` permits) and exactly one terminal node. Every other
+  construct is refused with a `WorkflowTranslationException` naming it: any
+  node that is not a `FunctionNode` or `JoinNode` (agent nodes, nested
+  workflows, a custom node that requires all predecessors), confirmations
+  and nodes that wait for output, fan-in to a node that is not a join and
+  several terminal nodes (a turn can hand only one `useAsOutput` child its
+  output), cycles, routes, retries and timeouts (on a node or the workflow),
+  a workflow with no edge from START, and the workflow options this release
+  does not compile (an output schema, waiting for output, not rerunning on
+  resume). `PetriWorkflow` runs the net as an ADK node (`App.rootNode`, or a
+  child node), one long-lived net per session, and gives the native run's
+  events, branches and run ids included; the first failure cancels the node
+  runs in flight and starts no other, as ADK's scheduler does. `verify(k)`
+  proves the net with Z3: one turn at a time, the permit never doubles, one
+  terminal output, each node serial, each join takes one arrival from each
+  predecessor, with `maxConcurrency` K the permits never exceed K, and, with
+  exactly `k` inputs, deadlock freedom and one end per input. ADK Java 2.0
+  has no public API for a child run's id, branch or routes, so the
+  package-private `ChildRuns` runs each node through ADK's
+  `NodeRunner.runChild` and reads them from ADK's classes through
+  reflection, for now (ADR 0014 decision 7, pinned by `AdkSeamsTest`);
+  `compile` fails naming the member if an ADK release moves one. Three known
+  event differences: an input a node's port rejects records its error event
+  at the workflow's path; resuming by id a finished invocation that recorded
+  an output writes the workflow's output once more, as an event at the
+  workflow's path (natively ADK writes nothing); and on an enclosing
+  workflow's retry a node that finished with no output after sending an
+  event runs again, where natively it is replayed (the outputs match). A
+  resume by invocation id of an invocation in which the node already ran
+  (its session holds the node's events from it: a failed turn, or a finished
+  one with no output) is refused on every attempt in that call; reruns
+  within one Runner call, such as an enclosing workflow's retry, are served
+  (given a session service that returns a new `Session` per fetch, as
+  `InMemorySessionService` does). ADK runs the net's nodes as dynamic
+  children, which it replays by other rules than its scheduler's, so such a
+  resume would differ from the native one (a node that sent an event and
+  left no output ran again, and a join's input could change). A run with
+  resume inputs (answering an earlier turn's input request) and an app with
+  a `ResumabilityConfig` are refused too. A transition failure, during a
+  turn or between turns, discards the session's net and fails the turn open
+  when it comes; the next turn runs on a new net. `runner/NetNodeBase` holds
+  the turn logic (turn gate, end marker, failure teardown) a later net node
+  reuses.
 - **A session's turns wait for each other.** `PetriAgent` admits one turn
   per session at a time, in subscription order. ADK's `Runner` sequences a
   session's runs only per `Runner` instance and lets the next one go as soon

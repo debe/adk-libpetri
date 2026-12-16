@@ -37,11 +37,12 @@ import org.openjdk.jmh.annotations.TearDown;
 import org.openjdk.jmh.annotations.Warmup;
 
 /**
- * Turn cost of a linear two-node {@link Workflow} run natively by ADK's
- * scheduler, against the same workflow compiled into a net and run as a
- * {@link PetriWorkflow} (ADR 0014). Both are the root node of an
- * {@code App} under the stock {@code Runner}, with the same two function
- * nodes.
+ * Turn cost of a {@link Workflow} run natively by ADK's scheduler, against
+ * the same workflow compiled into a net and run as a {@link PetriWorkflow}
+ * (ADR 0014), for two shapes: {@code linear} (two function nodes in a chain)
+ * and {@code diamond} (START fans out to two function nodes, a
+ * {@code JoinNode} joins them, a function node reads the join). Both are
+ * the root node of an {@code App} under the stock {@code Runner}.
  *
  * <p>Hand-run, not part of CI:
  *
@@ -68,6 +69,9 @@ public class WorkflowTurnBench {
     @Param({"1", "10"})
     public int turns;
 
+    @Param({"linear", "diamond"})
+    public String shape;
+
     private ExecutorService executor;
     private PetriWorkflow petri;
     private Runner runner;
@@ -79,9 +83,11 @@ public class WorkflowTurnBench {
                 (ctx, in) -> "hello " + in.text());
         FunctionNode<String, String> shout = FunctionNodes.of("shout", String.class, String.class,
                 (ctx, in) -> in.toUpperCase(Locale.ROOT));
-        Workflow workflow = Workflow.builder().name("wf")
-                .edges(new Edge(Start.INSTANCE, greet), new Edge(greet, shout))
-                .build();
+        Workflow workflow = shape.equals("linear")
+                ? Workflow.builder().name("wf")
+                        .edges(new Edge(Start.INSTANCE, greet), new Edge(greet, shout))
+                        .build()
+                : diamond();
         Node root = workflow;
         if (runtime.equals("compiled")) {
             executor = Executors.newVirtualThreadPerTaskExecutor();
@@ -91,6 +97,21 @@ public class WorkflowTurnBench {
         runner = Runner.builder()
                 .app(App.builder().name("app").rootNode(root).build())
                 .sessionService(new InMemorySessionService())
+                .build();
+    }
+
+    private static Workflow diamond() {
+        FunctionNode<Content, String> a = FunctionNodes.of("a", Content.class, String.class,
+                (ctx, in) -> "a " + in.text());
+        FunctionNode<Content, String> b = FunctionNodes.of("b", Content.class, String.class,
+                (ctx, in) -> "b " + in.text());
+        var join = com.google.adk.workflow.JoinNode.create("j");
+        FunctionNode<Map<String, Object>, String> last = FunctionNodes.of("t",
+                new com.fasterxml.jackson.core.type.TypeReference<Map<String, Object>>() {}, String.class,
+                (ctx, in) -> in.get("a") + " " + in.get("b"));
+        return Workflow.builder().name("wf")
+                .edges(new Edge(Start.INSTANCE, a), new Edge(Start.INSTANCE, b), new Edge(a, join),
+                        new Edge(b, join), new Edge(join, last))
                 .build();
     }
 

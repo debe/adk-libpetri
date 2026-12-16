@@ -32,7 +32,7 @@ import org.libpetri.core.Transition;
 import org.libpetri.smt.SmtVerifier;
 
 /**
- * The compiler's net for a linear workflow, arc for arc; its refusals, one
+ * The compiler's net for a linear workflow and for a join, arc for arc; its refusals, one
  * construct each; and the Z3 proofs {@link PetriWorkflow#verify(int)} runs.
  */
 class WorkflowCompilerTest {
@@ -104,6 +104,72 @@ class WorkflowCompilerTest {
         }
     }
 
+    /** START -> (a, j); a -> j; j -> t, capped at one run: arrivals, permits and START's fan-out. */
+    @Test
+    void a_join_net_takes_one_arrival_per_predecessor_and_a_permit_per_run() {
+        var a = fn("a");
+        var join = JoinNode.create("j");
+        var last = fn("t");
+        PetriNet net = WorkflowCompiler.compile(Workflow.builder().name("wf").maxConcurrency(1)
+                .edges(new Edge(Start.INSTANCE, a), new Edge(Start.INSTANCE, join),
+                        new Edge(a, join), new Edge(join, last)).build()).structure();
+        Map<String, Transition> t = net.transitions().stream()
+                .collect(Collectors.toMap(Transition::name, x -> x));
+        assertThat(t.keySet()).containsExactly("Wf_Start", "Wf_a_Run", "Wf_j_Run", "Wf_t_Run",
+                "Wf_EndTurnOutput_t", "Wf_EndTurnEmpty", "Wf_EndTurnFailed");
+        var fromStart = WorkflowCompiler.from("j", "__START__");
+        var fromA = WorkflowCompiler.from("j", "a");
+        assertThat(fromStart.name()).isEqualTo("wf/j/from/__START__");
+        var permit = WorkflowCompiler.CONCURRENCY;
+        assertThat(permit.name()).isEqualTo("wf/concurrency");
+        var ia = WorkflowCompiler.idle("a");
+        var ij = WorkflowCompiler.idle("j");
+        var it = WorkflowCompiler.idle("t");
+        var ta = WorkflowCompiler.trigger("a");
+        var tt = WorkflowCompiler.trigger("t");
+        var out = WorkflowCompiler.terminal("t");
+        var failed = WorkflowCompiler.FAILED;
+        var work = List.<Place<?>>of(ta, tt);
+        var pending = List.<Place<?>>of(fromStart, fromA);
+
+        assertThat(t.get("Wf_Start").outputSpec())
+                .isEqualTo(Arc.Out.and(WorkflowCompiler.TURN_ACTIVE, ta, fromStart));
+        assertArcs(t.get("Wf_Start"), 0, List.of(WorkflowCompiler.INPUT, AdkColours.TURN_PERMIT),
+                List.of(ia, ij, it), concatAll(concatAll(work, pending), List.of(out, failed)), List.of());
+        assertArcs(t.get("Wf_a_Run"), 0, List.of(ta, ia, permit), List.of(), List.of(failed), List.of());
+        assertThat(t.get("Wf_a_Run").outputSpec()).isEqualTo(Arc.Out.xor(
+                Arc.Out.and(ia, permit, fromA), Arc.Out.and(ia, permit), Arc.Out.and(ia, permit, failed)));
+        assertArcs(t.get("Wf_j_Run"), 0, List.of(fromStart, fromA, ij, permit), List.of(),
+                List.of(failed), List.of());
+        assertThat(t.get("Wf_j_Run").outputSpec()).isEqualTo(Arc.Out.xor(
+                Arc.Out.and(ij, permit, tt), Arc.Out.and(ij, permit), Arc.Out.and(ij, permit, failed)));
+        assertArcs(t.get("Wf_EndTurnEmpty"), -100, List.of(WorkflowCompiler.TURN_ACTIVE),
+                List.of(WorkflowCompiler.QUIET, ia, ij, it), concatAll(work, List.of(out, failed)),
+                pending);
+        assertArcs(t.get("Wf_EndTurnOutput_t"), -100, List.of(WorkflowCompiler.TURN_ACTIVE, out),
+                List.of(WorkflowCompiler.QUIET, ia, ij, it), concatAll(work, List.of(failed)), pending);
+        assertArcs(t.get("Wf_EndTurnFailed"), -90, List.of(WorkflowCompiler.TURN_ACTIVE, failed),
+                List.of(WorkflowCompiler.QUIET, ia, ij, it), List.of(),
+                concatAll(concatAll(work, pending), List.of(out)));
+    }
+
+    @Test
+    void common_branch_prefix_follows_adks_scheduler() {
+        assertThat(WorkflowCompiler.commonBranchPrefix(java.util.Arrays.asList("a@1.c@1", "a@1.d@1")))
+                .isEqualTo("a@1");
+        assertThat(WorkflowCompiler.commonBranchPrefix(java.util.Arrays.asList("a@1", "x@1"))).isNull();
+        assertThat(WorkflowCompiler.commonBranchPrefix(java.util.Arrays.asList(null, "a@1"))).isNull();
+        assertThat(WorkflowCompiler.commonBranchPrefix(java.util.Arrays.asList("p", "p.a@1", "p.b@1")))
+                .isEqualTo("p");
+        assertThat(WorkflowCompiler.commonBranchPrefix(java.util.Arrays.asList("ab.c", "a.c"))).isNull();
+    }
+
+    private static List<Place<?>> concatAll(List<Place<?>> a, List<Place<?>> b) {
+        var out = new java.util.ArrayList<Place<?>>(a);
+        out.addAll(b);
+        return out;
+    }
+
     private static void assertArcs(Transition t, int priority, List<Place<?>> inputs,
                                    List<Place<?>> reads, List<Place<?>> inhibitors,
                                    List<Place<?>> resets) {
@@ -134,57 +200,98 @@ class WorkflowCompilerTest {
                 .isEqualTo("route");
     }
 
+    /** A fan-out that never rejoins has several terminal nodes, and a turn takes one output. */
     @Test
-    void fan_out_is_refused() {
+    void several_terminal_nodes_are_refused() {
         var a = fn("a");
         assertThat(refused(Workflow.builder().name("wf")
                 .edges(new Edge(Start.INSTANCE, a), new Edge(a, fn("b")), new Edge(a, fn("c"))).build()))
-                .isEqualTo("fan-out");
+                .isEqualTo("terminals");
+        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
+                Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, fn("a")),
+                        new Edge(Start.INSTANCE, fn("b"))).build()));
+        assertThat(e.problems().get(0).detail()).contains("2 terminal nodes [a, b]");
     }
 
     @Test
-    void fan_out_from_start_is_refused() {
-        assertThat(refused(Workflow.builder().name("wf")
-                .edges(new Edge(Start.INSTANCE, fn("a")), new Edge(Start.INSTANCE, fn("b"))).build()))
-                .isEqualTo("fan-out");
-    }
-
-    @Test
-    void fan_in_is_refused() {
+    void fan_in_to_a_node_that_is_not_a_join_is_refused() {
         var a = fn("a");
         var b = fn("b");
         var c = fn("c");
         var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
                 Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a),
                         new Edge(Start.INSTANCE, b), new Edge(a, c), new Edge(b, c)).build()));
-        assertThat(e.problems().stream().map(WorkflowTranslationException.Problem::construct).toList())
-                .containsExactly("fan-out", "fan-in");
+        assertThat(e.problems()).hasSize(1);
+        assertThat(e.problems().get(0).construct()).isEqualTo("fan-in");
+        assertThat(e.problems().get(0).detail()).isEqualTo("c has 2 predecessors and is not a JoinNode");
     }
 
+    /** A node of its own that waits for every predecessor is not a {@link JoinNode}. */
     @Test
-    void a_join_is_refused() {
+    void a_custom_join_node_is_refused() {
+        var custom = new com.google.adk.workflow.BaseNode("j", "", false, false,
+                NodeConfig.builder().build(), null, null, null) {
+            @Override
+            public boolean requiresAllPredecessors() {
+                return true;
+            }
+
+            @Override
+            public io.reactivex.rxjava3.core.Flowable<?> runNode(com.google.adk.agents.Context ctx, Object in) {
+                return io.reactivex.rxjava3.core.Flowable.just(in);
+            }
+        };
         var a = fn("a");
-        var join = JoinNode.create("j");
-        assertThat(refused(Workflow.builder().name("wf")
-                .edges(new Edge(Start.INSTANCE, a), new Edge(a, join)).build()))
-                .isEqualTo("join");
-        assertThat(join.requiresAllPredecessors()).isTrue();
+        var b = fn("b");
+        assertThat(refused(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a),
+                new Edge(Start.INSTANCE, b), new Edge(a, custom), new Edge(b, custom)).build()))
+                .isEqualTo("node type");
+        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
+                Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a),
+                        new Edge(Start.INSTANCE, b), new Edge(a, custom), new Edge(b, custom)).build()));
+        assertThat(e.problems().get(0).detail()).isEqualTo("j is a " + custom.getClass().getName()
+                + " that requires all predecessors, not a FunctionNode or JoinNode");
     }
 
     /**
      * ADK's own graph validation refuses a cycle without a routed edge, so a
-     * cycle reaches the compiler only through a route. It always enters
-     * through a node with two predecessors, so it is reported three ways.
+     * cycle reaches the compiler only through a route: its nodes never come
+     * up in the topological order, so it is reported as the route and the cycle.
      */
     @Test
     void a_cycle_is_refused() {
         var a = fn("a");
-        var b = fn("b");
+        // A node on the cycle never comes up in the topological order; its own
+        // constructs are still named.
+        var b = fn("b", t -> t.config(NodeConfig.builder().timeout(Duration.ofSeconds(1)).build()));
         var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
                 Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a), new Edge(a, b),
                         new Edge(b, a, new Route.Tag("again"))).build()));
         assertThat(e.problems().stream().map(WorkflowTranslationException.Problem::construct).toList())
-                .containsExactly("route", "fan-in", "cycle");
+                .containsExactly("route", "cycle", "fan-in", "timeout").inOrder();
+    }
+
+    /**
+     * Nodes after a cycle are never ordered: the cycle is named after a node
+     * on it, and terminals after it are counted.
+     */
+    @Test
+    void a_cycle_is_named_after_a_node_on_it_and_nodes_after_it_are_checked() {
+        var a = fn("a");
+        var b = fn("b");
+        var c = fn("c");
+        var d = fn("d");
+        var f = fn("f");
+        // d's edge first, so d leads the unordered nodes; it is not on the
+        // cycle, and it has a successor.
+        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
+                Workflow.builder().name("wf").edges(new Edge(b, d), new Edge(d, f), new Edge(Start.INSTANCE, a),
+                        new Edge(a, b), new Edge(b, a, new Route.Tag("again")), new Edge(b, c)).build()));
+        var cycle = e.problems().stream().filter(p -> p.construct().equals("cycle")).toList();
+        assertThat(cycle).hasSize(1);
+        assertThat(cycle.get(0).node()).isIn(List.of("a", "b"));
+        assertThat(e.problems().stream().map(WorkflowTranslationException.Problem::construct).toList())
+                .contains("terminals");
     }
 
     @Test
@@ -200,8 +307,6 @@ class WorkflowCompilerTest {
     @Test
     void workflow_options_are_refused() {
         var a = fn("a");
-        assertThat(refused(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a))
-                .maxConcurrency(2).build())).isEqualTo("maxConcurrency");
         assertThat(refused(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a))
                 .config(NodeConfig.builder().timeout(Duration.ofSeconds(1)).build()).build()))
                 .isEqualTo("timeout");
@@ -252,6 +357,81 @@ class WorkflowCompilerTest {
             results.forEach((claim, result) ->
                     assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue());
         }
+    }
+
+    /**
+     * The nested fan-out of the parity test plus an edge START -> j2, capped
+     * at two runs: every claim proven.
+     */
+    @Test
+    @EnabledIf("z3Available")
+    void a_compiled_dag_with_joins_and_a_cap_proves_every_claim() {
+        var a = fn("a");
+        var x = fn("x");
+        var c = fn("c");
+        var d = fn("d");
+        var j = JoinNode.create("j");
+        var j2 = JoinNode.create("j2");
+        var t = FunctionNodes.of("t", Object.class, String.class, (ctx, in) -> "t");
+        var wf = Workflow.builder().name("wf").maxConcurrency(2).edges(new Edge(Start.INSTANCE, a),
+                new Edge(Start.INSTANCE, x), new Edge(Start.INSTANCE, j2), new Edge(a, c),
+                new Edge(a, d), new Edge(c, j), new Edge(d, j), new Edge(j, j2), new Edge(x, j2),
+                new Edge(j2, t)).build();
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = PetriWorkflow.builder(wf).orchestratorExecutor(executor).build().verify(2);
+            assertThat(results.keySet()).containsAtLeast("j takes one arrival from c",
+                    "j takes one arrival from d", "j2 takes one arrival from __START__",
+                    "j2 takes one arrival from j", "j2 takes one arrival from x", "t is serial",
+                    "deadlock free", "one end per input");
+            results.forEach((claim, result) ->
+                    assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue());
+        }
+    }
+
+    /** START -> (a, b) -> j -> t, uncapped: no permit arcs, every claim proven. */
+    @Test
+    @EnabledIf("z3Available")
+    void a_compiled_diamond_proves_every_claim() {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var results = PetriWorkflow.builder(diamond(b -> b)).orchestratorExecutor(executor).build().verify(2);
+            assertThat(results.keySet()).containsAtLeast("j takes one arrival from a",
+                    "j takes one arrival from b", "deadlock free", "one end per input");
+            assertThat(results.keySet().stream().filter(k -> k.startsWith("the permits")).toList()).isEmpty();
+            results.forEach((claim, result) ->
+                    assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue());
+        }
+    }
+
+    /**
+     * The DAG claims catch the nets that break them: a run that mints a
+     * permit, and an arrival {@code Wf_Start} injects. The injected arrival
+     * is a non-vacuity check, not a broken guard: the join-arrival claim is
+     * guarded twice ({@code Wf_Start}'s inhibitor and the turn ends'
+     * resets), so removing only one guard leaves it proven.
+     */
+    @Test
+    @EnabledIf("z3Available")
+    void each_dag_claim_catches_the_net_that_breaks_it() {
+        CompiledWorkflow compiled = WorkflowCompiler.compile(diamond(b -> b.maxConcurrency(1)));
+        // A turn starts with a's arrival at j already there: a's run stacks a second.
+        assertViolated(mutant(compiled, WorkflowCompiler.START, t -> rebuilt(t, inputsOf(t), Arc.Out.and(
+                WorkflowCompiler.TURN_ACTIVE, WorkflowCompiler.trigger("a"), WorkflowCompiler.trigger("b"),
+                WorkflowCompiler.from("j", "a")), p -> true)), "j takes one arrival from a");
+        // j takes no permit but gives one back: the permits multiply.
+        String runJ = WorkflowCompiler.runTransition("j");
+        assertViolated(mutant(compiled, runJ, t -> rebuilt(t, t.inputSpecs().stream()
+                .filter(in -> !in.place().equals(WorkflowCompiler.CONCURRENCY)).toArray(Arc.In[]::new),
+                t.outputSpec(), p -> true)), "the permits never exceed 1");
+    }
+
+    /** START -> (a, b) -> j -> t. */
+    private static Workflow diamond(UnaryOperator<Workflow.Builder> tweak) {
+        var a = fn("a");
+        var b = fn("b");
+        var j = JoinNode.create("j");
+        var t = FunctionNodes.of("t", Object.class, String.class, (ctx, in) -> "t");
+        return tweak.apply(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a),
+                new Edge(Start.INSTANCE, b), new Edge(a, j), new Edge(b, j), new Edge(j, t))).build();
     }
 
     /**
@@ -310,7 +490,7 @@ class WorkflowCompilerTest {
         for (Transition t : compiled.structure().transitions()) {
             net.transition(t.name().equals(name) ? change.apply(t) : t);
         }
-        return new CompiledWorkflow(compiled.workflow(), compiled.chain(), net.build());
+        return new CompiledWorkflow(compiled.workflow(), compiled.nodes(), net.build());
     }
 
     private static void assertViolated(CompiledWorkflow mutant, String... claims) {

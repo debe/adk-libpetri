@@ -2,9 +2,11 @@ package org.libpetri.adk.runner;
 
 import com.google.adk.agents.Context;
 import com.google.adk.events.Event;
+import com.google.adk.sessions.Session;
 import com.google.adk.workflow.BaseNode;
 import com.google.adk.workflow.NodeConfig;
 import com.google.genai.types.Schema;
+import com.google.common.collect.MapMaker;
 import io.reactivex.rxjava3.core.Completable;
 import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
@@ -15,6 +17,8 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
 import org.libpetri.adk.Experimental;
@@ -69,9 +73,20 @@ import org.libpetri.adk.Experimental;
  * <p>A net keeps its own state in its marking and does not take part in
  * ADK's resume protocol yet, so an app with a {@code ResumabilityConfig} is
  * refused, and so is a rerun with resume inputs (answering an earlier turn's
- * input request; ADK resumes node roots on any app). A resume by invocation
- * id carries no resume inputs: it reruns the node, and the net serves it as
- * a turn.
+ * input request; ADK resumes node roots on any app), and a resume by
+ * invocation id (a later Runner call) of an invocation that already ran the
+ * node (its session holds events of the node's path, or below it, from that
+ * invocation): ADK runs the net's children as dynamic children, which it
+ * replays by other rules than its scheduler's, so the net cannot give the
+ * native resume. A rerun within one Runner call is served: an enclosing
+ * workflow's retry, or a caller reusing a run id, runs the turn again on
+ * the session's net. A {@code Runner} fetches the session on each call and
+ * keeps that object for the call, so the node decides on the call's first
+ * entry at a node path, and keeps the verdict for every later entry there
+ * in the call: a refused resume stays refused on a retry. That needs a session
+ * service that returns a new object per fetch, as
+ * {@code InMemorySessionService} does; with one shared object a later
+ * resume is not refused.
  *
  * @param <S> the per-session state a subclass binds to each turn
  */
@@ -99,6 +114,20 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      * sees the close or installs a runner the close then ends.
      */
     private final Object closing = new Object();
+
+    /**
+     * Whether a turn at a node path is a resume by invocation id, decided on
+     * the first entry at that path in that invocation and kept, per
+     * {@code Session} object. A
+     * {@code Runner} fetches the session on each call and keeps that object
+     * for the whole call, so a later entry at the path on the same object is
+     * a rerun within the call (an enclosing workflow's retry, a caller
+     * reusing a run id) and gets the first entry's verdict: served if that
+     * was served, refused if it was refused. Weak, identity keys: an entry
+     * goes with its call.
+     */
+    private final ConcurrentMap<Session, ConcurrentMap<String, Boolean>> resumes =
+            new MapMaker().weakKeys().makeMap();
 
     /** A turn in flight: its end, and what listens for it. */
     private record Turn(CompletableFuture<Void> ended, CompositeDisposable listening) {}
@@ -245,6 +274,39 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
         return registry.find(key);
     }
 
+    /**
+     * Whether this turn resumes an invocation that already ran the node:
+     * decided on the call's first entry at the node's path, and the same for
+     * every later entry there in the call. Keyed by invocation too: with a
+     * session service that hands back one shared object, a refused resume
+     * does not refuse the next invocation's turns.
+     */
+    private boolean resumes(Context context) {
+        return resumes.computeIfAbsent(context.invocationContext().session(), session -> new ConcurrentHashMap<>())
+                .computeIfAbsent(context.invocationId() + '\n' + context.requireNodeState().nodePath(),
+                        key -> rerunsItsInvocation(context));
+    }
+
+    /**
+     * Whether ADK runs this node again in an invocation it already ran in, as
+     * a resume by invocation id does: the session holds events of this run's
+     * path from the same invocation. ADK runs the net's children as dynamic
+     * children, whose replay rules differ from its scheduler's (a node that
+     * sent an event and left no output runs again, where the scheduler
+     * replays it), so the net
+     * cannot give the native resume yet. One pass over the session's events,
+     * as ADK's {@code ResumeScan.scan} makes for the turn's first child run.
+     */
+    private static boolean rerunsItsInvocation(Context context) {
+        String path = context.requireNodeState().nodePath();
+        String invocation = context.invocationId();
+        return context.invocationContext().session().immutableEvents().stream()
+                .filter(e -> invocation.equals(e.invocationId()))
+                .flatMap(e -> e.nodeInfo().stream())
+                .map(info -> info.path())
+                .anyMatch(p -> p.equals(path) || p.startsWith(path + "/"));
+    }
+
     @Override
     public final Flowable<?> runNode(Context context, @Nullable Object nodeInput) {
         return run(context, nodeInput, null);
@@ -262,6 +324,12 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
                         "Node '" + name() + "' runs a net, which does not take part in ADK's "
                                 + "resume protocol yet: it cannot be resumed, nor run in an app "
                                 + "with a ResumabilityConfig."));
+            }
+            if (resumes(context)) {
+                return Flowable.error(new UnsupportedOperationException(
+                        "Node '" + name() + "' runs a net, which does not take part in ADK's "
+                                + "resume protocol yet: invocation " + context.invocationId()
+                                + " already ran it, and a resume by invocation id is refused."));
             }
             SessionKey key = sessionKey(context);
             PetriRunner runner;

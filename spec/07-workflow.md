@@ -3,8 +3,17 @@
 `from_workflow` compiles an ADK 2 graph `Workflow` into a net whose node
 transitions run the ADK nodes through ADK's own node runner.
 
-The Java port (`PetriWorkflow`, ADR 0014) covers a linear subset so far:
-function nodes in a chain, no routes, joins, retries, interrupts or aborts.
+The Java port (`PetriWorkflow`, ADR 0014) covers route-free DAGs so far:
+function nodes and `JoinNode`s, fan-out, fan-in only through a `JoinNode`,
+`maxConcurrency`, one terminal node; everything else is refused (ADR 0014
+decision 5). It has no interrupts or aborts, and it refuses a resume by
+invocation id of an invocation in which the node already ran (its session
+holds the node's events from it: a failed turn, or a finished one with no
+output), on every attempt in that call; reruns within one Runner call, such
+as an enclosing workflow's retry, are served, given a session service that
+returns a new `Session` per fetch (ADR 0014 decision 2). On such a retry a
+node that finished with no output after sending an event runs again, where
+natively it is replayed (ADR 0014 decision 5).
 `coverage-matrix.md` lists what each Java test covers.
 
 - **WF-001** A compiled workflow and the native `Workflow` give the same

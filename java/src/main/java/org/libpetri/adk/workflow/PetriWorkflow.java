@@ -40,13 +40,22 @@ import org.libpetri.smt.SmtVerifier;
  * <p>It has the workflow's name, so the events its nodes send carry the same
  * author and node paths as a native run. The net's transitions run the nodes
  * through ADK's own node runner, so schema checks, the events and the output
- * are ADK's. Two events differ (ADR 0014): when a node's port rejects its
- * input, ADK checks it in the caller, so the error event carries the
- * workflow's path, not the node's; and resuming a finished invocation by id
- * makes ADK write the workflow's output once more, which it does not for a
- * native {@code Workflow}. Java's compiler cannot see into a node's body,
- * so a node that reads session state is not refused, as the Python port's
- * is.
+ * are ADK's. Events differ in three cases (ADR 0014): when a node's port
+ * rejects its input, ADK checks it in the caller, so the error event carries
+ * the workflow's path, not the node's; resuming by id a finished invocation
+ * that recorded an output makes ADK write the workflow's output once more,
+ * which it does not for a native {@code Workflow}; and on an enclosing
+ * workflow's retry a node that finished with no output after sending an event
+ * runs again, where natively it is replayed. A resume by invocation id of an
+ * invocation in which the node already ran (its session holds the node's
+ * events from it: a failed turn, or a finished one with no output) is
+ * refused, on every attempt in that call ({@link NetNodeBase}); reruns within
+ * one Runner call, such as an enclosing retry, are served, given a session
+ * service that returns a new {@code Session} per fetch. The retry difference
+ * and the refusal have one cause: ADK runs the net's nodes as dynamic
+ * children, which it replays by other rules than its scheduler's. Java's
+ * compiler cannot see into a node's body, so a node that reads session state
+ * is not refused, as the Python port's is.
  *
  * <p>The orchestrator executor runs every session's net; it is the caller's,
  * as {@link PetriRunner}'s is. Function nodes run their bodies on the
@@ -118,20 +127,25 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      * <ul>
      *   <li>one turn at a time ({@code wf/turnActive} and the turn permit
      *       bounded by 1);</li>
-     *   <li>at most one terminal output, and every node serial (its idle
-     *       token bounded by 1);</li>
+     *   <li>at most one terminal output, every node serial (its idle token
+     *       bounded by 1), and each join arrival single ({@code wf/J/from/P}
+     *       bounded by 1: no arrival stacks, so the net keeps no "latest
+     *       arrival" bookkeeping), and, with {@code maxConcurrency} K, no
+     *       run minting a permit ({@code wf/concurrency} bounded by K; that
+     *       each run takes one is the net's arcs, which
+     *       {@code WorkflowCompilerTest} pins);</li>
      *   <li>deadlock freedom, and one end marker per input, when exactly
      *       {@code k} inputs arrive.</li>
      * </ul>
+     * The claims are blind to priorities: what a priority orders (a join
+     * firing before {@code Wf_EndTurnEmpty} may end the turn) rests on the
+     * compiled arcs and priorities, pinned arc by arc in
+     * {@code WorkflowCompilerTest}, not on a proof.
+     *
      * Each property gets its own verifier. Needs the {@code z3} binary
      * ({@link SmtVerifier}). Use {@code k >= 2}, as the Python port's default
      * does: with one input, no second turn can start while the first runs,
      * so "one turn at a time" holds trivially.
-     *
-     * <p>On a linear net "one terminal output" and "&lt;node&gt; is serial"
-     * follow from the structure; they start to carry weight with fan-out,
-     * retries and back edges. The slice's load-bearing claims are deadlock
-     * freedom, one end per input and the two turn bounds.
      *
      * @return each claim by name, with libpetri's result
      */
@@ -139,16 +153,27 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         if (k < 1) {
             throw new IllegalArgumentException("k must be at least 1: " + k);
         }
-        List<Node> chain = compiled.chain();
-        String last = chain.get(chain.size() - 1).name();
+        String last = compiled.terminal().name();
         var safety = new LinkedHashMap<String, SmtProperty>();
         safety.put("one turn at a time", SmtProperty.placeBound(WorkflowCompiler.TURN_ACTIVE, 1));
         safety.put("the permit never doubles", SmtProperty.placeBound(AdkColours.TURN_PERMIT, 1));
         safety.put("one terminal output", SmtProperty.placeBound(WorkflowCompiler.terminal(last), 1));
-        for (Node node : chain) {
+        for (Node node : compiled.nodes()) {
             safety.put(node.name() + " is serial",
                     SmtProperty.placeBound(WorkflowCompiler.idle(node.name()), 1));
         }
+        var graph = WorkflowCompiler.graph(compiled.workflow());
+        for (Node node : compiled.nodes()) {
+            if (node.requiresAllPredecessors()) {
+                for (Node pred : graph.predecessors(node)) {
+                    safety.put(node.name() + " takes one arrival from " + pred.name(),
+                            SmtProperty.placeBound(WorkflowCompiler.from(node.name(), pred.name()), 1));
+                }
+            }
+        }
+        compiled.workflow().maxConcurrency().ifPresent(cap -> safety.put(
+                "the permits never exceed " + cap,
+                SmtProperty.placeBound(WorkflowCompiler.CONCURRENCY, cap)));
         var results = new LinkedHashMap<String, SmtVerificationResult>();
         safety.forEach((label, property) -> results.put(label,
                 verifier(EnvironmentAnalysisMode.arrivals(k)).property(property).verify()));
@@ -171,7 +196,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         // produce its declared outputs.
         return SmtVerifier.forNet(WorkflowCompiler.bind(compiled, newScope()))
                 .initialMarking(b -> {
-                    compiled.initialMarking().keySet().forEach(place -> b.tokens(place, 1));
+                    compiled.initialMarking().forEach((place, tokens) -> b.tokens(place, tokens.size()));
                     b.tokens(AdkColours.TURN_PERMIT, 1);
                 })
                 .environmentPlaces(EnvironmentPlace.of(WorkflowCompiler.INPUT))

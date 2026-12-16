@@ -475,10 +475,11 @@ to ADK 1.10, [ADR 0011](../docs/adr/0011-adk-java-1.13.md) the move to
 move to 1.15, and [ADR 0013](../docs/adr/0013-adk-java-2.0.md) the move to
 2.0.
 
-ADK 2.0's graph API also carries the first, experimental slice of Java's
+ADK 2.0's graph API also carries the first, experimental slices of Java's
 move to the Python port's architecture: `PetriWorkflow` (package
-`workflow`, `@Experimental`) compiles a linear `Workflow` of function nodes
-into a net, runs it as an ADK node (`App.rootNode`, or a child node) and
+`workflow`, `@Experimental`) compiles a route-free `Workflow` of function
+nodes and joins (fan-out, fan-in only through a `JoinNode`,
+`maxConcurrency`, one terminal node) into a net, runs it as an ADK node (`App.rootNode`, or a child node) and
 proves it with Z3 (`verify(k)`); every other construct is refused with a
 `WorkflowTranslationException`. See
 [ADR 0014](../docs/adr/0014-java-node-architecture.md).
@@ -515,11 +516,13 @@ src/main/java/org/libpetri/adk/
 │   ├── SessionExecutorRegistry.java       # lazy Map<SessionKey, PetriRunner>
 │   ├── SessionCheckpointStore.java        # drain-then-save checkpoints for resumeFrom (experimental)
 │   └── SessionKey.java                    # (appName, userId, sessionId)
-├── workflow/                              # compiled linear Workflows (experimental, ADR 0014)
-│   ├── WorkflowCompiler.java              # linear Workflow to net; refuses every other construct
-│   ├── CompiledWorkflow.java              # source, node chain, net structure
+├── workflow/                              # compiled route-free Workflows (experimental, ADR 0014)
+│   ├── WorkflowCompiler.java              # route-free DAG to net; refuses every other construct
+│   ├── CompiledWorkflow.java              # source, nodes in topological order, net structure
+│   ├── ChildRuns.java                     # package-private: a child run's id, branch, routes (reflection)
 │   ├── PetriWorkflow.java                 # the net as an ADK node, plus verify(k)
 │   ├── TurnScope.java                     # package-private link from a session's net to the turn
+│   ├── TurnRuns.java                      # package-private: one turn's runs in flight and whether it is failing
 │   └── WorkflowTranslationException.java  # names each refused construct
 └── verify/AdkNetInvariants.java           # 3 structural checks + 2 SMT property factories
 ```

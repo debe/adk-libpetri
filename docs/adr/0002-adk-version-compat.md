@@ -27,14 +27,38 @@ exemplars). Anything outside this list can change freely without affecting us:
 
 - `com.google.adk.agents`: `BaseAgent` (a `workflow.BaseNode` since 1.12),
   `InvocationContext`, `RunConfig`, `LiveRequestQueue`, `LiveRequest`,
+  `Context` (since 2.0: `eventAuthor`, `requireNodeState` (with
+  `selectedRoutes()`), `invocationId`, `resumeInputs`, and through
+  `invocationContext()` the members `branch()`, `isResumable()`,
+  `scheduler()` and `session().immutableEvents()`),
   `LlmAgent` (demos only)
-- `com.google.adk.events`: `Event`, `EventActions`
+- `com.google.adk.events`: `Event` (since 2.0 also `invocationId()` and
+  `nodeInfo()`, which the resume refusal reads), `EventActions`
+- `com.google.adk.flows.llmflows`: `FileUris` (`filterCallerContent`, in
+  `CallerContent`)
 - `com.google.adk.models`: `BaseLlm`, `BaseLlmConnection`, `LlmRequest`,
   `LlmResponse`, `GeminiUtil`, `GeminiLlmConnection` (foil only)
-- `com.google.adk.runner`: `InMemoryRunner` (demos only)
+- `com.google.adk.apps`: `App`, `ResumabilityConfig` (tests only)
+- `com.google.adk.runner`: `InMemoryRunner` (demos only), `Runner`
+  (workflow tests)
 - `com.google.adk.sessions`: `BaseSessionService`, `Session`, `InMemorySessionService`
+  (`NetNodeBase` relies on `Runner` fetching the session once per call and
+  keeping that object for the call, and on `InMemorySessionService`
+  returning a copy per fetch: ADR 0014 decision 2's in-call exemption)
 - `com.google.adk.tools`: `BaseTool`, `ToolContext` (its call-scoped members
   live on `agents.Context` since 1.12)
+- `com.google.adk.workflow` (since 2.0, `NetNodeBase` and the `workflow`
+  package, [ADR 0014](0014-java-node-architecture.md)): `BaseNode`, `Node`,
+  `Workflow`, `Edge`, `Start`, `FunctionNode`, `JoinNode`, `NodeConfig`,
+  `RunNodeConfig`, `Route`, `NodeRunner`, `NodeExecutionState` (with
+  `nodePath()`), `NodeInfo` (with `path()`, whose `parent/name@runId`
+  format the resume refusal's prefix match assumes); tests only:
+  `FunctionNodes`, `DynamicNodeFailedException`, `RequestInput`,
+  `RetryConfig`. `ResumeScan` and `Scheduler` are not imported, but ADR
+  0014's finished-turn resume difference, its enclosing-retry difference
+  and its refusal of a resume by invocation id rest on them. Four non-public
+  members of `NodeRunner` and `NodeExecutionState` are read through
+  reflection (ADR 0014 decision 7, `AdkSeamsTest`).
 - `com.google.genai`: `Client`, `AsyncSession`, `ResponseStream`, plus
   `types.{Content, Part, FunctionCall, FunctionResponse, LiveServerMessage,
   LiveServerContent, VoiceActivity, Blob, ...}`
@@ -186,6 +210,11 @@ Cheap, ordered, and stops early when nothing on our surface moved.
    `google-adk-<old>-sources.jar` and `google-adk-<new>-sources.jar` from
    Central, unzip both, `diff -rq` them, and intersect the changed-file list
    with "The touched surface" above. Files outside it need no reading.
+   For `NodeRunner` and `NodeExecutionState`, also read the four members
+   `ChildRuns` reaches through reflection (ADR 0014 decision 7):
+   `AdkSeamsTest` resolves them and runs a child through them, which
+   catches a moved member or a changed signature, not every change of
+   meaning.
 2. **Re-resolve the transitive floors.** `./mvnw dependency:tree` and confirm
    the resolved `google-genai` and `protobuf-java` versions. protobuf must stay
    at or above ADK's own pin (gencode contract; see

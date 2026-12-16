@@ -1,0 +1,134 @@
+package org.libpetri.adk.workflow;
+
+import static com.google.common.truth.Truth.assertThat;
+import static org.mockito.Mockito.mock;
+
+import com.google.adk.agents.Context;
+import io.reactivex.rxjava3.disposables.Disposable;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The turn-scoped bookkeeping behind "the first failure cancels the runs in
+ * flight": each mechanism alone, without a net or ADK, so each test fails
+ * when its one mechanism is reverted.
+ */
+class TurnRunsTest {
+
+    private static final Runnable NONE = () -> { };
+
+    @Test
+    void a_failure_cancels_the_runs_in_flight_and_lets_no_other_start() {
+        var runs = new TurnRuns();
+        var given = new AtomicInteger();
+        var a = runs.run(given::incrementAndGet);
+        var b = runs.run(given::incrementAndGet);
+        Disposable bChild = Disposable.empty();
+        assertThat(a.start(Disposable::empty)).isTrue();
+        assertThat(b.start(() -> bChild)).isTrue();
+
+        var outputs = new AtomicInteger();
+        a.fail(outputs::incrementAndGet);
+        assertThat(outputs.get()).isEqualTo(1);
+        assertThat(b.done().isDone()).isTrue();
+        assertThat(bChild.isDisposed()).isTrue();
+        assertThat(given.get()).isEqualTo(2);  // both idle tokens back, once each
+
+        var late = runs.run(NONE);
+        var subscribed = new AtomicInteger();
+        assertThat(late.start(() -> {
+            subscribed.incrementAndGet();
+            return Disposable.empty();
+        })).isFalse();
+        assertThat(subscribed.get()).isEqualTo(0);
+    }
+
+    /** A cancelled run's error that comes late writes nothing and cancels nothing more. */
+    @Test
+    void a_late_error_of_a_cancelled_run_is_ignored() {
+        var runs = new TurnRuns();
+        var a = runs.run(NONE);
+        var b = runs.run(NONE);
+        a.start(Disposable::empty);
+        b.start(Disposable::empty);
+        a.fail(NONE);
+        var lateOutputs = new AtomicInteger();
+        b.fail(lateOutputs::incrementAndGet);
+        assertThat(b.end(lateOutputs::incrementAndGet)).isFalse();
+        assertThat(lateOutputs.get()).isEqualTo(0);
+    }
+
+    /**
+     * A callback of an ended turn reaches only that turn. Each turn gets its
+     * own {@link TurnRuns}, so a late failure neither refuses the next turn's
+     * runs nor cancels them.
+     */
+    @Test
+    void a_late_failure_of_an_ended_turn_does_not_reach_the_next() {
+        var scope = new TurnScope();
+        scope.open(mock(Context.class));
+        var old = scope.runs();
+        var stale = old.run(NONE);
+        stale.start(Disposable::empty);
+        scope.end();
+
+        scope.open(mock(Context.class));
+        var next = scope.runs().run(NONE);
+        Disposable nextChild = Disposable.empty();
+        assertThat(next.start(() -> nextChild)).isTrue();
+        stale.fail(NONE);  // the old turn's late failure
+        assertThat(next.done().isDone()).isFalse();
+        assertThat(nextChild.isDisposed()).isFalse();
+        assertThat(scope.runs().run(NONE).start(Disposable::empty)).isTrue();
+    }
+
+    /** A cancel that lands while a run subscribes ends it, and the started child is disposed. */
+    @Test
+    void a_cancel_while_a_run_subscribes_disposes_the_child() {
+        var runs = new TurnRuns();
+        var failer = runs.run(NONE);
+        failer.start(Disposable::empty);
+        var run = runs.run(NONE);
+        Disposable child = Disposable.empty();
+        assertThat(run.start(() -> {
+            failer.fail(NONE);  // a sibling fails mid-subscribe
+            return child;
+        })).isTrue();
+        assertThat(run.done().isDone()).isTrue();
+        assertThat(child.isDisposed()).isTrue();
+    }
+
+    /** A child that settles while it starts, on the starting thread, ends the run once. */
+    @Test
+    void a_child_that_settles_as_it_starts_ends_the_run() {
+        var runs = new TurnRuns();
+        var given = new AtomicInteger();
+        var outputs = new AtomicInteger();
+        var run = runs.run(given::incrementAndGet);
+        Disposable child = Disposable.empty();
+        assertThat(run.start(() -> {
+            run.end(outputs::incrementAndGet);
+            return child;
+        })).isTrue();
+        assertThat(run.done().isDone()).isTrue();
+        assertThat(given.get()).isEqualTo(1);
+        assertThat(outputs.get()).isEqualTo(1);
+        assertThat(child.isDisposed()).isTrue();
+    }
+
+    /** A child that fails as it starts, on the starting thread, cancels a sibling started earlier. */
+    @Test
+    void a_child_that_fails_as_it_starts_cancels_its_siblings() {
+        var runs = new TurnRuns();
+        var sibling = runs.run(NONE);
+        Disposable siblingChild = Disposable.empty();
+        sibling.start(() -> siblingChild);
+        var run = runs.run(NONE);
+        run.start(() -> {
+            run.fail(NONE);
+            return Disposable.empty();
+        });
+        assertThat(sibling.done().isDone()).isTrue();
+        assertThat(siblingChild.isDisposed()).isTrue();
+    }
+}

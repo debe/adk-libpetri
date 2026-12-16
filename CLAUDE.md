@@ -17,9 +17,10 @@ over `LiveConnection`. There is no ADK source fork.
 The repo follows libpetri's multi-language layout: `java/` and `python/`
 (ADK Python 2.x, `adk_libpetri`), eventually `typescript/` and `rust/`. The
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
-an ADK 2 graph `Workflow` into a net; Java has its first, linear slice of
-that (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet
-structure fixtures both ports golden-check live in `spec/`.
+an ADK 2 graph `Workflow` into a net; Java compiles route-free ones with
+fan-in only through a `JoinNode` and one terminal node so far
+(`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
+fixtures both ports golden-check live in `spec/`.
 
 ## Build and test commands
 
@@ -105,7 +106,10 @@ which no test pins: `ParallelAgent.runAsyncImpl` is
 `Flowable.merge(...).takeUntil(escalate)`; `InvocationContext.endInvocation`
 is a non-volatile field read only in `BaseAgent` and `BaseLlmFlow`; and
 `Functions` uses `concatMapEager`/`concatMapMaybe` and never reads
-`endInvocation`. Update the README's "ADK 2.0.0" mentions with them.
+`endInvocation`. Update the README's "ADK 2.0.0" mentions with them. The
+reflective members `ChildRuns` reads (ADR 0014 decision 7) are pinned by
+`AdkSeamsTest`; if a new ADK offers a public seam for a child run's routes,
+move to it and drop the reflection.
 
 ## Architecture
 
@@ -154,12 +158,17 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   per-session executor map), `SessionCheckpointStore`
   (`@Experimental` drain-then-save on teardown / `resumeFrom`
   checkpoints) and `SessionKey`.
-- **`workflow/`** (`@Experimental`, linear graphs only, ADR 0014):
+- **`workflow/`** (`@Experimental`, route-free DAGs with fan-in only
+  through a `JoinNode` and one terminal, ADR 0014):
   `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
   compiler's names; every other construct refused with a
   `WorkflowTranslationException` naming it), `CompiledWorkflow`,
   `PetriWorkflow` (a `NetNodeBase` that runs the net as an ADK node, plus
-  `verify(k)`) and the package-private `TurnScope`.
+  `verify(k)`) and the package-private `TurnScope`, `TurnRuns` (one
+  turn's runs in flight and whether it is failing, new per turn) and
+  `ChildRuns` (a child run's id, branch and routes, read from ADK's
+  classes through reflection until ADK has a public seam, ADR 0014
+  decision 7).
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
   Which property is proved on which net is listed in

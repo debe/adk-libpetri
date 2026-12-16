@@ -1,3 +1,374 @@
+# Java workflow slice 2: fan-out, joins, maxConcurrency (routes wait on ADK)
+
+## Decision: routes and back edges wait on an ADK Java seam (superseded: reflection, below)
+ADK Java 2.0's `Context.runNode` returns a child's output only (`Maybe<Object>`,
+`Context.java:484`); no public API returns a child's context or its selected
+routes (`NodeExecutionState.selectedRoutes()` is public but the child's state is
+not reachable; `NodeRunner.runChild` returns `Maybe<Object>` too, `:237`). The
+child's route event goes from the root's event sink straight to
+`Runner.processEvent` (`NodeRunner.java:189-200`, `Runner.java:1109-1136`),
+never through the calling node. Python reads `child.route` from
+`_run_node_internal(return_ctx=True)`. Back edges need routes too (ADK refuses an
+unconditional cycle, `GraphValidation.java:278-318`).
+Options weighed: read the session event log (bends principle 2, session-service
+dependent), an App plugin (every App must register it). Engineer's decision
+(2026-12-16): ask ADK Java upstream for a public seam, build joins now.
+
+## Contract (builders and reviewers get this block verbatim)
+
+### Scope
+Compile a route-free DAG: fan-out (from START and from nodes, unconditional
+edges), fan-in through a `JoinNode`, `Workflow.maxConcurrency`, exactly one
+terminal node. Every node then runs exactly once per turn, so every run id is
+`1` (the compile-time invariant this slice rests on).
+
+### Native semantics to match (ADK Java 2.0.0, sources in the scratchpad)
+- Successors: edge order; `useSubBranch = successors.size() > 1` (joins count),
+  branch = the completed run's branch (`Scheduler.java:445-460`, START
+  `:96-114`). `scheduledContext` (`NodeRunner.java:979-995`): sub-branch =
+  `base + "." + name@runId` (base = override or the caller's branch; bare
+  `name@runId` when base is null/empty); a single successor keeps the
+  predecessor's branch verbatim. `Context.runNode` with
+  `RunNodeConfig.useSubBranch/overrideBranch` gives the same string
+  (`NodeRunner.java:415-434`).
+- Join (`requiresAllPredecessors`, `Scheduler.java:466-494`): fires once all
+  predecessors completed; input = `LinkedHashMap` over `Graph.predecessorsOf`
+  (edge order), value = the predecessor's output or null, `__START__` = the
+  workflow input; branch = `commonBranchPrefix` of the predecessors' branches
+  (START: the workflow's branch; `Scheduler.java:583-600`), `useSubBranch=false`.
+  `JoinNode` outputs its input map.
+- `maxConcurrency` (`Workflow.java:75`, >= 1): caps the workflow's own node
+  runs; dynamic children are not counted.
+- A failing node: its error event first, then the scheduler cancels the running
+  siblings (`childRuns.dispose()`, `Scheduler.java:171-184`); they write nothing
+  more; the workflow waits for them to stop.
+
+### Seam (engineer, 2026-12-16: "enable visibility in their class via reflection" for now)
+A package-private `ChildRuns` resolves, once, through reflection on ADK's own
+classes (classpath: unnamed module, so `setAccessible` needs no flags):
+- `NodeExecutionState.nextChildRunId(String)` (pkg-private, `:475`): reserve the
+  run id, as ADK's own handoffs do (`NodeRunner.java:471, 585`);
+- `NodeRunner.runChild(Context, Node, Object, RunNodeConfig, String)`
+  (pkg-private static, `:251`): `startChild` with that id, so every check
+  `Context.runNode` makes still runs;
+- `NodeExecutionState.childRuns()` (pkg-private, `:527`) ->
+  `NodeRunner.SharedChildRun.result` (private `SingleSubject<Context>`): the
+  child's context after it succeeds (a successful run keeps its entry,
+  `keepsItsRun`, `:725`). Public from there: `requireNodeState().selectedRoutes()`,
+  `invocationContext().branch()`.
+Gives exact run ids and branches now, and the routes for the next slice. Pinned
+in `AdkSeamsTest`; a missing member fails compile of every workflow with a
+message naming it; a missing registry entry fails the node's run loudly.
+Replaces the upstream wait; the issue draft stays as the long-term ask.
+Still holds: `useAsOutput` claims the caller's output once
+(`NodeRunner.java:280`, `NodeExecutionState.java:667-685`), so one terminal run
+per turn: refuse several terminals and a terminal that can run twice.
+
+### Net (Python's names, ADR 0014 decision 4)
+- New: `wf/<J>/from/<P>` (WfToken; START is `__START__`), `wf/concurrency`
+  (seeded `maxConcurrency` permits; every `Wf_N_Run` takes one, every
+  outcome returns it). `WfToken` gains the producer's branch (read from the
+  child's context) and `useSubBranch`.
+- `Wf_Start` puts one token on each START destination (`wf/N/trigger` or
+  `wf/J/from/__START__`). `Wf_J_Run` takes one token from each `from` place.
+- `from` places are work places: they inhibit `Wf_Start` and the normal ends
+  like triggers; `Wf_EndTurnFailed` resets them.
+- No `Latest` transitions: each `from` place holds at most one token per turn
+  (each predecessor runs once).
+- Sibling cancel: the turn's `TurnScope` tracks each in-flight child
+  subscription; the first failure disposes the others and hands their idle and
+  permit back with no outputs (a once-guard per run against a racing
+  completion).
+
+### Refusals (WorkflowTranslationException, every construct named)
+- `terminals`: more than one terminal node.
+- `fan-in`: a non-join node with more than one predecessor.
+- `node type`: a node that is not a `FunctionNode` or `JoinNode` (a custom
+  `requiresAllPredecessors` node included).
+- Unchanged: routes, cycles, retries, timeouts, interrupts, output schema,
+  resumable apps.
+
+### Non-goals
+Routes and back edges (wait on the upstream seam), agent nodes, retries,
+requestInput, several terminals, the Python divergences below.
+
+### Must-change tests
+- Parity vs native through `InMemoryRunner`/`App.rootNode` (events: author,
+  branch, path, output, outputFor; final output):
+  1. START->(a,b)->J->t;
+  2. nested fan-out with a join on a sub-branch:
+     START->(a,x); a->(c,d); (c,d)->J; (J,x)->J2->t (J runs on `a@1`);
+  3. START->J directly (a `__START__` arrival);
+  4. `maxConcurrency=1` fan-out (event order compared; record if the start
+     order differs);
+  5. two turns on one session (run ids restart at 1);
+  6. a failing node while a sibling blocks: the compiled turn fails as promptly
+     as native, the blocked sibling is cancelled and writes no output event.
+- Refusal tests for `terminals`, `fan-in`, a custom join node type.
+- Z3: `verify(k)` proves the diamond and the nested shape (with a cap).
+
+### Must-stay-untouched
+Linear parity tests, `NetNodeBaseTest`, `PetriAgent`/BIDI tests, foils,
+`SpecFixturesTest`/`ReadmeDiagramsTest` goldens, existing proofs, Python suite.
+
+### Python follow-ups found by the inventory (not this slice, carried forward)
+(a) a join runs on the parent's branch, not the predecessors' common prefix
+(nested fan-out); (b) a failing node does not cancel running siblings;
+(c) the terminal-conflict message drops ADK's `(N)` count; (d) a join
+predecessor that runs again fires the join with its older arrival;
+(e) a negative `max_concurrency` skips the permit place but the action reads it.
+
+## Checklist
+- [x] Draft the upstream issue: /tmp/claude-1000/s/982475130815/scratchpad/adk-java-issue-child-routes.md (file only on the engineer's word)
+- [x] `ChildRuns` reflective seam + `AdkSeamsTest` pins (14 seam tests)
+- [x] Compiler: DAG plan, refusals, net, branches, join input, cap, sibling cancel
+- [x] Tests: parity 1-6 (`PetriWorkflowDagParityTest`, 5 tests; two turns folded into 1), refusals, Z3
+- [x] Docs: ADR 0014 (decisions 4-7, roadmap), CHANGELOG, coverage matrix, guarantees, spec/07, CLAUDE.md, java/README, package-info
+- [x] Static analysis, complexity, bench (diamond native vs compiled; allocation only, times pending a quiet machine)
+
+## Build notes (slice 2)
+- Z3 found a real deadlock in the first cut (sound and complete, VER-017): join
+  arrivals inhibited the turn ends, so a run ADK cancels (no outputs) left the
+  sibling's arrival and the session's next `Wf_Start` could never fire. Fixed as
+  Python does: arrivals are pending, not work; every end resets them.
+  `a_compiled_dag_with_joins_and_a_cap_proves_every_claim` fails on that cut.
+- Mutants (scratch copies, one mechanism each): no-sibling-cancel, no-common-prefix,
+  no-cap, start-no-sub-branch, drop-child-branch, pending-not-reset-on-empty all
+  KILLED. no-failing-guard (TurnScope.track refusing after a failure) SURVIVED:
+  a run that fired just before `wf/failed` reached the marking and tracks after
+  the cancel's snapshot; a microsecond window no deterministic test reaches.
+  Guard kept, recorded (same class as R5L-5).
+- Static: lizard -C 10 no warnings (max new CCN 3); javac -Xlint:all clean in
+  workflow/; PMD new findings are the seam's own (setAccessible, catch Throwable
+  around MethodHandle.invoke, Error rethrown) plus house style.
+- Gate: `./mvnw verify` 431 + 9 one-carrier, 0 skipped; javadoc step exit 0.
+## Review round 1 (slice 2): 5 lenses, each verified; classified by root cause
+Workflow wf_e29323dc-923 (adk-contract, concurrency, net-design, tests, docs).
+
+**Class A, major (C1, C2 = SEM-2), reproduced:** a run's callback outlives its
+turn and writes per-session state the next turn reads. A late `cancelRunning`
+cancelled turn N+1's runs; a late `failing()` (set before the once-guard) made
+turn N+1 refuse every run and end empty with no error. Root cause: per-turn
+state in `TurnScope` with no per-turn identity. Fix (the class): `TurnRuns`,
+new per turn from `TurnScope.open`; each run keeps its own turn's instance, so
+an ended turn's callbacks reach only that turn. `failing` is set only after
+the once-guard. Tests: `TurnRunsTest` (5), each mechanism alone.
+
+End-to-end replay of C1 and C2 on the fixed code (scratch copy, the
+reviewer's `StaleCancelProbeTest`/`StaleFailingProbeTest` with the same 300 ms
+delays injected at the equivalent points: before the cancels' snapshot in
+`TurnRuns.Run.fail`, and before `run.fail` in the error callback): turn 2
+answers in full in both, identical to the zero-delay control (the round-1 code
+gave `TURN2 [complete]` with no events, and turn 2 without j and t). Not
+committed as a test: it needs a delay hook in main code.
+
+**Class B, minor (C3 = SEM-3), declined after a first fix:** a cancel
+between `track` and `subscribe` still starts the child, which the run then
+disposes. The outcome is a native interleaving (a node that started just
+before its sibling's failure is handled; SEM-3's verifier showed the same for
+a join's output event). A first fix subscribed under the turn's lock; dropped,
+because with an inline scheduler the child's body runs inside `subscribe`,
+so sibling bodies would run one at a time under the lock, and two that wait
+on each other would deadlock. `Run.start` registers under the lock,
+subscribes outside it, and disposes a child whose run ended meanwhile
+(`a_cancel_while_a_run_subscribes_disposes_the_child`).
+
+**Class C, major (SEM-1), reproduced:** resuming a failed turn by id runs a
+node again that finished with no output (ADK classifies `runChild` children
+as dynamic, `ResumeScan.intercept(dynamic=true)`; the scheduler passes false).
+Predates the slice (the tracer's `ctx.runNode` took the same path); no seam
+passes `dynamic=false`. Fix: documented as the third known event difference
+(ADR 0014 decisions 2 and 5), pinned by
+`resuming_a_failed_turn_by_id_runs_a_node_without_output_again`; the false
+"replays the nodes that had finished" sentence corrected. Reopen when ADK
+offers a non-dynamic child seam (add it to the upstream issue).
+
+**Class D, minor/nit (test and claim gaps):** T1 cap > 1 never run (now
+`max_concurrency_two_runs_two_nodes_at_once`, waits for the overlap so a cap
+of one fails); T2 + T5 node fanning out to (fn, join) and join key order (now
+`a_fan_out_to_a_node_and_a_join_matches_native_branches_and_key_order`, keys
+in edge order z, a); T3/NET-8 uncapped diamond proof (now
+`a_compiled_diamond_proves_every_claim`); NET-1 no cap claim (now "the permits
+never exceed K"); NET-2 join-arrival claim never falsified (now
+`each_dag_claim_catches_the_net_that_breaks_it`, both DAG claims violated by
+their mutants); T4 refusals skipped nodes on or after a cycle (now every node
+is checked; `a_cycle_is_refused` back to route, cycle, fan-in, timeout); T6
+anonymous node class named "" (now the class name, plus "that requires all
+predecessors"); T8 interrupt read without waiting (now `await(5 s)`); NET-4
+priority-blind claims (stated in `verify`'s javadoc).
+
+**Class E, minor/nit (docs stale after the seam change):** D1-D13, NET-3,
+NET-5, SEM-4: fixed in ADR 0014, ADR 0002, CHANGELOG, guarantees, coverage
+matrix, CLAUDE.md, java/README, javadoc.
+
+**Declined, with reasons:** C4 (no test depends on the net's dispose; ADK's
+attempt-end cancel interrupts the child anyway): the dispose stays, it only
+narrows the window, nothing observable to pin. NET-6 (no DAG disposal test):
+the cancel-to-idle mapping is shared code, covered by the linear
+`a_disposed_turn_drains_and_the_next_turn_answers`, and the DAG reset is
+proved. NET-7: refuted (the arc tests pin the inhibitor). T7 (seam failure
+paths): reachable only with a broken ADK.
+
+**Mutants on the fixes (scratch copies, one mechanism each):**
+scope-shares-runs, no-cancel, no-failing-check, no-dispose-if-settled,
+one-permit, joins-not-counted, refuse-order-only, no-cap-claim all KILLED
+(the TurnRuns three rerun on the subscribe-outside-the-lock cut: KILLED).
+fail-before-guard SURVIVED, as expected: with a `TurnRuns` per turn, a late
+failure sets `failing` only on its own turn, which is already failing, so the
+order is no longer load-bearing (the class fix subsumes the instance fix).
+The slice-2 survivor no-failing-guard is now killed by `TurnRunsTest`.
+
+## Review round 2 (slice 2): fix delta since round 1, 4 lenses, verified
+Workflow wf_06235433-3b4 (concurrency, semantics, tests, docs).
+
+**Class C returned, major (SEM2-1), reproduced:** on a resume by id, a
+sibling cancelled mid-run in the failed turn runs again, so the join gets its
+output where natively it gets null: the workflow's output differs, not only
+its events. Same mechanism as round 1's SEM-1 (`runChild` children are
+dynamic; `ResumeScan.intercept` reruns a recorded no-output node only when
+dynamic). The class came back at a second site, so documenting the instance
+was too local. Fix (the class): `NetNodeBase` refuses a resume by invocation
+id of an invocation that already ran the node (its session holds events of
+the node's path from that invocation), as it refuses resumable apps and
+resume inputs: the net does not take part in ADK's resume protocol yet.
+Matching ADK would need its replay decision through four more internals
+(`recoveredChildren`, `RecoveredNode`, `ResumeScan.intercept`,
+`replayContext`): rejected as duplicating ADK's control logic; the upstream
+issue draft now asks for a non-dynamic child seam. Tests:
+`resuming_a_failed_turn_by_id_is_refused` replaces
+`resuming_a_failed_turn_by_id_matches_native` and
+`..._runs_a_node_without_output_again`. The finished-turn resume (ADK does
+not call the node) keeps its pinned extra output event. SEM2-3 (wording of the
+removed difference) is moot.
+
+**Minor/nit, fixed:** CON2-1 = TES2-2 (the lock rationale was wrong: actions
+run inline on the one orchestrator thread, so runs never start at once, and
+an inline scheduler serialises bodies anyway; the real reason is that no
+foreign code runs under a lock other threads' callbacks take; stated, and
+marked as pinned by no test). SEM2-2 (cycle named after a node not on it:
+now a node on the cycle, `returnsTo`). TES2-1 (custom join message: whole
+detail asserted). TES2-4 (terminals after a cycle: new
+`a_cycle_is_named_after_a_node_on_it_and_nodes_after_it_are_checked`).
+TES2-5 (cap two "never three": bodies hold 100 ms past the overlap). TES2-3,
+TES2-6, DOC2-1..5, DOC2-7..10: docs (stacked-arrival mutant is a non-vacuity
+check, the join-arrival claim is guarded twice; scope keeps "fan-in only
+through a JoinNode"; ADR 0002 adds `Context`; CHANGELOG claim and refusal
+lists; matrix counts and wording; bench wording; TurnRuns "whether it is
+failing"; problems() order).
+
+**Commit checklist (DOC2-6):** add ChildRuns.java, TurnRuns.java,
+PetriWorkflowDagParityTest.java, TurnRunsTest.java and
+SharedSessionResumeTest.java explicitly; check
+`git ls-files` after.
+
+**Mutants on round 2's fixes:** no-resume-refusal, cycle-any-node,
+terminals-order-only, simple-name, cap-not-enforced (both sites) all KILLED.
+cycle-any-node first SURVIVED: my test's first edge put a cycle node first;
+the test now lists d's edge first.
+
+## Review round 3 (slice 2): fix delta since round 2, 4 lenses, verified
+Workflow wf_bb333460-894 (semantics, concurrency, tests, docs).
+
+**Major, all four lenses (SEM3-1 = CON3-1 = TES3-1 = DOC3-1), reproduced:**
+round 2's refusal also refused reruns within one Runner call: an enclosing
+native workflow's retry (ADK restarts the retried workflow's run ids, so the
+child reruns at the same path) and a caller reusing a run id after a failure.
+Both run natively; before round 3 they ran. Root cause: "events at this path
+in this invocation" cannot tell a later Runner call from the same one. Fix:
+`NetNodeBase` records the paths it started, per `Session` object (weak,
+identity keys; ADK gives each Runner call its own Session object); a rerun on
+the same object is served, only a later call is checked. Tests:
+`an_enclosing_workflows_retry_runs_the_child_again_as_natively` (events equal
+native), and the difference it exposes, pinned:
+`on_an_enclosing_retry_a_node_without_output_runs_again` (same dynamic-child
+mechanism; outputs match, the no-output body runs twice). The `failed == null`
+guard (TES3-5) is subsumed and dropped.
+
+**Minor/nit:** SEM3-2 (a finished invocation whose workflow left no output is
+rerun by ADK and refused, with an error event, where native writes nothing):
+documented and pinned, `resuming_a_finished_turn_without_output_by_id_is_refused`.
+TES3-2 (own-path branch untested): `resuming_a_turn_with_events_only_at_the_workflows_path_is_refused`.
+TES3-3 (weaker `returnsTo` survived): the off-cycle node gets a successor.
+TES3-4 (problem order unpinned): `.inOrder()`. CON3-2, DOC3-2..5: docs (thread
+wording; bench measured before the per-turn scan; ADR 0002 adds Event/NodeInfo
+members; summaries carry the refusal's condition; guarantees scope).
+`Session.events()` (deprecated for reads) replaced by `immutableEvents()`.
+
+**Mutants:** no-in-call-exemption, no-own-path, cycle-first-with-successor,
+exempt-always all KILLED.
+
+**Proportion:** round 4 reviews only this delta (the in-call exemption, its
+tests, the docs) with two lenses (ADK contract + concurrency; tests + docs),
+each verified: 4 agents instead of 8.
+
+## Review round 4 (slice 2): fix delta since round 3, 2 lenses, verified
+Workflow wf_bc9fa5b9-a90 (contract + concurrency; tests + docs).
+
+**Major (CON4-1 = TES4-1), reproduced:** round 3's exemption recorded the path
+before the refusal check, so a refused resume was served on the next attempt
+in the same call (an enclosing retry, a caller's `onErrorResumeNext` with the
+reused run id): the record meant "attempted here", but was read as "served
+here". Fix: the verdict is decided on the call's first entry at a path and
+kept per (Session object, path) (`resumes`, `computeIfAbsent`). Tests:
+`a_resume_by_id_under_an_enclosing_retry_is_refused_on_every_attempt` and,
+for the run-id half of the exemption (CON4-2 = TES4-5),
+`a_caller_reusing_a_run_id_runs_the_child_again_as_natively`. Mutants
+record-before-check and no-exemption KILLED.
+
+**Minor/nit, fixed:** TES4-2 (the retry difference is narrower: only a
+no-output node that sent an event is replayed natively; a silent one reruns
+in both); TES4-3 (summaries carry the session-service assumption); TES4-4
+(ADR 0002 lists the members main code calls, `runNode` dropped, and the
+Runner/InMemorySessionService behaviour relied on); TES4-6 (bench: "not
+expected to show it").
+
+**Checked and fine (contract lens):** Session identity holds across a call
+(Runner passes one object; `InvocationContext.toBuilder`, sub-branch and
+retry-attempt contexts share it); weak keys collectable (values hold only
+path strings); `computeIfAbsent` atomic; no concurrent first entries at one
+path in a call.
+
+## Review round 5 (slice 2): fix delta since round 4, 2 lenses, verified
+Workflow wf_d61b040e-a05. **No critical or major finding: the loop stops
+here** (round 5 of 5). Every lens and verifier returned.
+
+**Minor, fixed (CON5-1 = TES5-1), reproduced:** the sticky verdict was keyed
+by (Session object, path) but computed from the invocation id too. On a
+session service that hands back one shared object, a refused resume cached
+"refused" for the path and refused every later fresh turn. Fix: the key is
+invocation id + path. Test `SharedSessionResumeTest` (a caching service, a
+restart, a refused resume, then two fresh turns served); mutant
+key-without-invocation KILLED. This fix landed after round 5's review; it
+is a one-line key change, pinned by its test and mutant, and the full gate
+runs on it.
+
+**Nits, fixed:** CON5-2 = TES5-2 (the narrowed retry difference carried to
+ADR 0014 decision 7, the consequences, the parity test's javadoc,
+`NetNodeBase` and the CHANGELOG); TES5-4 (rewrapped the CHANGELOG entry and
+the `PetriWorkflow` javadoc); TES5-5 (pre-existing: ADR 0002 lists
+`flows.llmflows.FileUris`).
+
+**Noted, not fixed (TES5-3, nit):** the path half of the key is unpinned (a
+constant path survives the suite). Pinning it needs a resume where the
+original invocation ran the child at one path and the resume enters it
+first at another; no such ADK shape is reached by today's compiled
+workflows. Reopen when routes or dynamic run ids land.
+
+## Benchmarks (slice 2), WorkflowTurnBench, 3 forks x 5 x 2 s, -prof gc
+Results: /tmp/claude-1000/s/982475130815/scratchpad/bench3/result.json. Load
+average 7.6 to 9.9 throughout (others' rustc, a VM): times not reportable
+(compiled diamond ten-turn 3293 ± 5599 µs). A first run (bench2) was spoiled
+by my own Maven runs alongside it. Allocation per op (load-independent, KB):
+linear native 58.1 / 723.5, compiled 179.8 / 982.0 (tracer: 180.4 / 989.8);
+diamond native 87.7 / 1107.4, compiled 275.8 / 1532.4. Later turn: linear
+73.9 vs 89.1, diamond 113.3 vs 139.6. Written into ADR 0014. Timing rerun on
+a quiet machine: pending.
+
+- [ ] Review rounds to a clean review of the fixed revision; commit
+- [ ] Next slice: routes and back edges with `backEdgeBudget` on `ChildRuns`
+
+---
+
 # ADK Python 2.16.1 floor, ADK Java 2.0.0, Java PetriWorkflow tracer slice
 
 Plan: ~/.claude/plans/let-s-close-open-prs-robust-meteor-of-41735de5-f0ea-4fa4-8e17-5d43eaa457f9.md
@@ -366,11 +737,11 @@ locally before a push, not only `verify`.
 - [x] Memory updated (working mode)
 - [x] PRs #2-#8 closed (as `debe`, with the engineer's permission; gh switched back)
 - [x] Python 2.16.1 floor + re-check (lane A: 1643 passed, 1 xfailed; ruff/format/pyright clean; no seam moved)
-- [ ] Python: review rounds + commit
+- [x] Python: review rounds + commit
 - [x] Java 2.0.0 bump: diff read (lane B), foil reflection, FileUriPolicy docs, genai-2 v1beta fix in both exemplars (found by me, not lane B), ADR 0013, foil glob, verify 359/0 skipped
-- [ ] Java bump: review rounds + commit
-- [ ] Slice: ADR 0014, AdkSeamsTest, NetNodeBase, WorkflowCompiler, PetriWorkflow, tests, bench + review rounds + commit
-- [ ] Push, CI on the exact head SHA
+- [x] Java bump: review rounds + commit
+- [x] Slice: ADR 0014, AdkSeamsTest, NetNodeBase, WorkflowCompiler, PetriWorkflow, tests, bench + review rounds + commit
+- [x] Push, CI on the exact head SHA (3b6f264: all six jobs green)
 
 
 ---
@@ -602,3 +973,17 @@ The CI `python-wheel` job (`scripts/test-python-wheel.sh`) runs again before the
   or add `verify --svg DIR`). ADK warns `LlmAgentConfig` deprecated from inside its own
   loader, and Starlette 1.10 suggests `httpx2` for TestClient: neither is ours to migrate.
 - Not done: Java `from_workflow` / blueprints (separate project, needs its own ADR).
+
+## Slice 2 retrospective: checks to apply upfront in the next slice
+Majors per round: several (1), 1 (2), 1 (3), 1 (4), 0 (5); the fix delta
+shrank from a class rewrite to a one-line key. Rounds 2-5 all hit one
+mechanism, the resume refusal, each time on an input its decision ignored.
+Checks to run before review, for any guard or cached decision:
+- list every input the decision is computed from (invocation, path,
+  session object, attempt) and key or scope it by each, or say why not;
+- record a decision only after it is made: never mark "seen" before the
+  check that could refuse;
+- for each exemption, write the test that the exempted path is served and
+  the test that the refused path stays refused on every later attempt;
+- run the mutants in scratch `mutr1/run.py` (drop a key part, swap record
+  and check, drop the exemption) before the first review round.

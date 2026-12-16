@@ -173,7 +173,7 @@ class PetriWorkflowParityTest {
      * hint, may already say so). Waits for that firing only: any other token
      * left over stays in the marking returned.
      */
-    private static Map<String, ?> restingMarking(PetriRunner runner) {
+    static Map<String, ?> restingMarking(PetriRunner runner) {
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (true) {
             var snapshot = runner.snapshot();
@@ -244,7 +244,7 @@ class PetriWorkflowParityTest {
     }
 
     /**
-     * The one known event difference (ADR 0014): an input a node's port
+     * A known event difference (ADR 0014): an input a node's port
      * rejects. ADK checks a child's input in its caller, before the child
      * runs, so the error event sits at the workflow's path, not the node's.
      * The error itself, and the turn's failure, match. Pinned so that an ADK
@@ -458,38 +458,13 @@ class PetriWorkflowParityTest {
                 traces(resumed), traces(session.events()));
     }
 
-    /** A shout node that fails on its first run only. */
-    private static FunctionNode<String, String> shoutFailingOnce() {
-        var runs = new java.util.concurrent.atomic.AtomicInteger();
-        return FunctionNodes.of("shout", String.class, String.class, (ctx, in) -> {
-            if (runs.getAndIncrement() == 0) {
-                throw new IllegalArgumentException("shout failed");
-            }
-            return in.toUpperCase(java.util.Locale.ROOT);
-        });
-    }
-
     /**
-     * ADK 2.0 resumes a node root by invocation id on any app. Resuming a
-     * failed turn reruns the net, ADK replays the node that had finished, and
-     * the events match the native resume: only the failed node runs again.
-     */
-    @Test
-    void resuming_a_failed_turn_by_id_matches_native() {
-        var nativeRun = resumedById(linear(greet(), shoutFailingOnce()));
-        petri = PetriWorkflow.builder(linear(greet(), shoutFailingOnce())).orchestratorExecutor(executor).build();
-        var petriRun = resumedById(petri);
-        assertThat(petriRun).isEqualTo(nativeRun);
-        assertThat(nativeRun.get(1)).containsExactly(
-                new Trace("wf", "wf@1/shout@1", List.of("wf@1/shout@1", "wf@1"), "HELLO ADA", null));
-    }
-
-    /**
-     * The second known event difference (ADR 0014): resuming a finished turn
-     * by id. Natively ADK finds the workflow done and writes nothing; for a
-     * node root that is not a {@code Workflow} it writes the root's output
-     * once more, at the workflow's path. ADK does not call the node, so no
-     * seam of ours reaches it. Pinned so that an ADK change shows.
+     * A known event difference (ADR 0014): resuming by id a finished turn
+     * that recorded an output. Natively ADK finds the workflow done and
+     * writes nothing; for a node root that is not a {@code Workflow} it
+     * writes the root's output once more, at the workflow's path. ADK does
+     * not call a node root that recorded an output, so no seam of ours
+     * reaches it. Pinned so that an ADK change shows.
      */
     @Test
     void resuming_a_finished_turn_by_id_writes_one_more_output_event() {
@@ -503,6 +478,225 @@ class PetriWorkflowParityTest {
         var expected = new java.util.ArrayList<>(nativeRun.get(2));
         expected.add(extra);
         assertThat(petriRun.get(2)).containsExactlyElementsIn(expected).inOrder();
+    }
+
+    /**
+     * A resume by invocation id of a failed turn is refused at the turn,
+     * before the net runs anything (ADR 0014 decision 2). ADK runs the net's
+     * children as dynamic children, whose replay rules differ from its
+     * scheduler's: natively a node that finished with no output is replayed,
+     * as below, where a dynamic child runs again; and a sibling cancelled
+     * mid-run would hand a join its output, where natively the join gets null.
+     */
+    @Test
+    void resuming_a_failed_turn_by_id_is_refused() {
+        var nativeRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var nativeRun = resumedById(sideThenFailingOnce(nativeRuns));
+        var after = new Trace("wf", "wf@1/after@1", List.of("wf@1/after@1", "wf@1"), "after", null);
+        assertThat(nativeRun.get(1)).containsExactly(after);
+        assertThat(nativeRuns[0].get()).isEqualTo(1);
+
+        var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        petri = PetriWorkflow.builder(sideThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        var r = runner(petri, new InMemorySessionService());
+        r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
+        var turn = r.runAsync("u", "s", user("ada"), RunConfig.builder().build())
+                .materialize().toList().timeout(10, TimeUnit.SECONDS).blockingGet();
+        assertThat(turn.stream().anyMatch(n -> n.isOnError())).isTrue();
+        String invocation = turn.stream().filter(n -> n.isOnNext()).map(n -> n.getValue().invocationId())
+                .findFirst().orElseThrow();
+        var error = assertThrows(RuntimeException.class, () -> r.runAsync("u", "s", invocation, null,
+                RunConfig.builder().build(), null).toList().timeout(10, TimeUnit.SECONDS).blockingGet());
+        assertThat(error).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(error).hasMessageThat().contains("a resume by invocation id is refused");
+        assertThat(petriRuns[0].get()).isEqualTo(1);
+        assertThat(petriRuns[1].get()).isEqualTo(1);
+        // The session goes on: a new turn runs the whole workflow.
+        var next = r.runAsync("u", "s", user("bob"), RunConfig.builder().build())
+                .toList().timeout(10, TimeUnit.SECONDS).blockingGet();
+        assertThat(traces(next).get(traces(next).size() - 1).output()).isEqualTo("after");
+        assertThat(petriRuns[0].get()).isEqualTo(2);
+    }
+
+    /**
+     * A rerun within one Runner call is served: an enclosing workflow's
+     * retry runs the compiled child again at the same path, as it runs a
+     * native child again. The child's finished node replays its output, and
+     * the failed one runs again.
+     */
+    @Test
+    void an_enclosing_workflows_retry_runs_the_child_again_as_natively() {
+        var nativeRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var nativeTurns = run(retrying(greetThenFailingOnce(nativeRuns)), "ada");
+        petri = PetriWorkflow.builder(greetThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        var petriTurns = run(retrying(petri), "ada");
+        assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0))).inOrder();
+        assertThat(traces(nativeTurns.get(0)).get(traces(nativeTurns.get(0)).size() - 1).output())
+                .isEqualTo("end:HELLO ADA");
+        assertThat(petriRuns[0].get()).isEqualTo(nativeRuns[0].get());
+        assertThat(petriRuns[1].get()).isEqualTo(2);
+    }
+
+    /**
+     * A caller that runs the compiled workflow again under the run id it
+     * failed with, in the same Runner call, reruns it as a native child is
+     * rerun: a rerun within the call is served.
+     */
+    @Test
+    void a_caller_reusing_a_run_id_runs_the_child_again_as_natively() {
+        var nativeRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var nativeTurns = run(rerunning(greetThenFailingOnce(nativeRuns)), "ada");
+        petri = PetriWorkflow.builder(greetThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        var petriTurns = run(rerunning(petri), "ada");
+        assertThat(traces(petriTurns.get(0))).containsExactlyElementsIn(traces(nativeTurns.get(0))).inOrder();
+        assertThat(petriRuns[1].get()).isEqualTo(2);
+    }
+
+    /**
+     * A resume by id refused on its first attempt stays refused on every
+     * later attempt in the call: an enclosing workflow's retry does not get
+     * it through.
+     */
+    @Test
+    void a_resume_by_id_under_an_enclosing_retry_is_refused_on_every_attempt() {
+        var runs = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        petri = PetriWorkflow.builder(greetThenFailing(runs, 3)).orchestratorExecutor(executor).build();
+        var r = runner(retrying(petri), new InMemorySessionService());
+        r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
+        var turn = r.runAsync("u", "s", user("ada"), RunConfig.builder().build())
+                .materialize().toList().timeout(10, TimeUnit.SECONDS).blockingGet();
+        assertThat(turn.stream().anyMatch(n -> n.isOnError())).isTrue();
+        assertThat(runs[1].get()).isEqualTo(3);
+        String invocation = turn.stream().filter(n -> n.isOnNext()).map(n -> n.getValue().invocationId())
+                .findFirst().orElseThrow();
+        var resumed = r.runAsync("u", "s", invocation, null, RunConfig.builder().build(), null)
+                .materialize().toList().timeout(10, TimeUnit.SECONDS).blockingGet();
+        var error = resumed.stream().filter(n -> n.isOnError()).map(n -> n.getError()).findFirst().orElseThrow();
+        assertThat(error).isInstanceOf(UnsupportedOperationException.class);
+        assertThat(runs[1].get()).isEqualTo(3);  // no attempt reached the net
+    }
+
+    /** A root that runs {@code child} under run id x, and once more under x if that fails. */
+    private static Node rerunning(Node child) {
+        var cfg = com.google.adk.workflow.RunNodeConfig.builder().runId("x").useAsOutput(true).build();
+        return new AdkSeamsTest.Probe("p", true, (ctx, in) -> ctx.runNode(child, in, cfg)
+                .onErrorResumeNext(e -> ctx.runNode(child, in, cfg)).toFlowable());
+    }
+
+    /**
+     * A known event difference (ADR 0014): on an enclosing workflow's retry,
+     * a child node that finished with no output after sending an event runs
+     * again, where natively it is replayed from that event (ADK runs the net's children as dynamic children). Its
+     * body runs twice; the outputs match. Pinned so that it shows.
+     */
+    @Test
+    void on_an_enclosing_retry_a_node_without_output_runs_again() {
+        var nativeRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var petriRuns = new java.util.concurrent.atomic.AtomicInteger[] {
+                new java.util.concurrent.atomic.AtomicInteger(), new java.util.concurrent.atomic.AtomicInteger()};
+        var nativeTurns = run(retrying(sideThenFailingOnce(nativeRuns)), "ada");
+        petri = PetriWorkflow.builder(sideThenFailingOnce(petriRuns)).orchestratorExecutor(executor).build();
+        var petriTurns = run(retrying(petri), "ada");
+        java.util.function.Function<List<Event>, Object> last = events ->
+                traces(events).get(traces(events).size() - 1).output();
+        assertThat(last.apply(petriTurns.get(0))).isEqualTo(last.apply(nativeTurns.get(0)));
+        assertThat(nativeRuns[0].get()).isEqualTo(1);
+        assertThat(petriRuns[0].get()).isEqualTo(2);
+    }
+
+    /**
+     * A known event difference (ADR 0014): resuming by id a finished
+     * invocation whose workflow left no output. ADK reruns a node root that
+     * recorded no output; natively the workflow then replays its children and
+     * writes nothing, while the net refuses, and ADK records the refusal as
+     * an error event. Pinned so that it shows.
+     */
+    @Test
+    void resuming_a_finished_turn_without_output_by_id_is_refused() {
+        java.util.function.Supplier<Workflow> wf = () -> linear(greet(),
+                FunctionNodes.of("quiet", String.class, String.class, (ctx, in) -> null));
+        var nativeRun = resumedById(wf.get());
+        assertThat(nativeRun.get(1)).isEmpty();
+        petri = PetriWorkflow.builder(wf.get()).orchestratorExecutor(executor).build();
+        var error = assertThrows(RuntimeException.class, () -> resumedById(petri));
+        assertThat(error).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    /**
+     * A failed turn that left events only at the workflow's own path (its
+     * first node refused the input) is refused on a resume by id as well.
+     */
+    @Test
+    void resuming_a_turn_with_events_only_at_the_workflows_path_is_refused() {
+        var count = FunctionNodes.of("count", Integer.class, String.class, (ctx, in) -> "n" + in);
+        petri = PetriWorkflow.builder(linear(count, shout())).orchestratorExecutor(executor).build();
+        var r = runner(petri, new InMemorySessionService());
+        r.sessionService().createSession("app", "u", (Map<String, Object>) null, "s").blockingGet();
+        var turn = r.runAsync("u", "s", user("ada"), RunConfig.builder().build())
+                .materialize().toList().timeout(10, TimeUnit.SECONDS).blockingGet();
+        var events = turn.stream().filter(n -> n.isOnNext()).map(n -> n.getValue()).toList();
+        assertThat(traces(events).stream().map(Trace::path).distinct().toList()).containsExactly("wf@1");
+        String invocation = events.get(0).invocationId();
+        var error = assertThrows(RuntimeException.class, () -> r.runAsync("u", "s", invocation, null,
+                RunConfig.builder().build(), null).toList().timeout(10, TimeUnit.SECONDS).blockingGet());
+        assertThat(error).isInstanceOf(UnsupportedOperationException.class);
+    }
+
+    /** START -> child -> end, retried up to three times with no delay. */
+    private static Workflow retrying(Node child) {
+        var end = FunctionNodes.of("end", Object.class, String.class, (ctx, in) -> "end:" + in);
+        return Workflow.builder().name("outer")
+                .config(com.google.adk.workflow.NodeConfig.builder().retryConfig(
+                        com.google.adk.workflow.RetryConfig.builder().maxAttempts(3)
+                                .initialDelay(java.time.Duration.ZERO).maxDelay(java.time.Duration.ZERO)
+                                .jitter(0).build()).build())
+                .edges(new Edge(Start.INSTANCE, child), new Edge(child, end)).build();
+    }
+
+    /** START -> greet -> shout, where greet counts its runs and shout fails on its first. */
+    private static Workflow greetThenFailingOnce(java.util.concurrent.atomic.AtomicInteger[] runs) {
+        return greetThenFailing(runs, 1);
+    }
+
+    /** START -> greet -> shout, where greet counts its runs and shout fails on its first {@code n}. */
+    private static Workflow greetThenFailing(java.util.concurrent.atomic.AtomicInteger[] runs, int n) {
+        var greet = FunctionNodes.of("greet", Content.class, String.class, (ctx, in) -> {
+            runs[0].incrementAndGet();
+            return "hello " + in.text();
+        });
+        var shout = FunctionNodes.of("shout", String.class, String.class, (ctx, in) -> {
+            if (runs[1].getAndIncrement() < n) {
+                throw new IllegalArgumentException("shout failed");
+            }
+            return in.toUpperCase(java.util.Locale.ROOT);
+        });
+        return linear(greet, shout);
+    }
+
+    /** START -> side -> after: side sends a message and no output; after fails on its first run. */
+    private static Workflow sideThenFailingOnce(java.util.concurrent.atomic.AtomicInteger[] runs) {
+        var side = FunctionNodes.of("side", Content.class, String.class, (ctx, in) -> {
+            runs[0].incrementAndGet();
+            ctx.emit(Content.builder().role("model").parts(List.of(Part.fromText("progress"))).build());
+            return null;
+        });
+        var after = FunctionNodes.of("after", Object.class, String.class, (ctx, in) -> {
+            if (runs[1].getAndIncrement() == 0) {
+                throw new IllegalArgumentException("after failed");
+            }
+            return "after";
+        });
+        return linear(side, after);
     }
 
     /** A resumable app is refused at the turn, before the net sees anything. */

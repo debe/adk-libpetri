@@ -15,6 +15,7 @@ import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeConfig;
 import com.google.adk.workflow.NodeRunner;
+import com.google.adk.workflow.Route;
 import com.google.adk.workflow.RunNodeConfig;
 import com.google.genai.types.Content;
 import com.google.genai.types.Part;
@@ -206,5 +207,67 @@ class AdkSeamsTest {
     @Test
     void a_digits_only_run_id_is_refused() {
         assertThrows(IllegalArgumentException.class, () -> RunNodeConfig.builder().runId("1").build());
+    }
+
+    // -- reflective seams (ChildRuns, ADR 0014) ---------------------------------
+
+    @Test
+    void the_reflective_members_a_compiled_workflow_reads_resolve() {
+        ChildRuns.check();
+    }
+
+    @Test
+    void a_child_run_reports_its_output_run_id_branch_and_routes() {
+        var routing = FunctionNodes.of("child", Content.class, String.class, (ctx, in) -> {
+            ctx.routes(List.of(new Route.Tag("left"), new Route.Tag("right")));
+            return "routed " + in.text();
+        });
+        var results = new java.util.concurrent.CopyOnWriteArrayList<ChildRuns.Result>();
+        var sub = RunNodeConfig.builder().useSubBranch(true).build();
+        var events = run(new Probe("p", true, (ctx, in) -> ChildRuns.run(ctx, routing, in, sub)
+                .doOnSuccess(results::add)
+                .flatMap(first -> ChildRuns.run(ctx, routing, in,
+                        RunNodeConfig.builder().overrideBranch("lane").build()))
+                .doOnSuccess(results::add)
+                .ignoreElement().toFlowable()));
+        assertThat(results).hasSize(2);
+        var first = results.get(0);
+        assertThat(first.output()).isEqualTo("routed hi");
+        assertThat(first.runId()).isEqualTo("1");
+        assertThat(first.branch()).isEqualTo("child@1");
+        assertThat(first.routes()).hasValue(List.of(new Route.Tag("left"), new Route.Tag("right")));
+        var second = results.get(1);
+        assertThat(second.runId()).isEqualTo("2");
+        assertThat(second.branch()).isEqualTo("lane");
+        // The same events as Context.runNode: the child's output, then its route event.
+        assertThat(events.stream().map(e -> e.nodeInfo().orElseThrow().path()).distinct().toList())
+                .containsExactly("p@1/child@1", "p@1/child@2").inOrder();
+        assertThat(events.stream().flatMap(e -> e.actions().route().stream()).toList())
+                .containsExactly(List.of(new Route.Tag("left"), new Route.Tag("right")),
+                        List.of(new Route.Tag("left"), new Route.Tag("right")));
+    }
+
+    @Test
+    void a_child_with_no_output_and_no_route_reports_neither() {
+        var silent = FunctionNodes.of("child", Content.class, String.class, (ctx, in) -> null);
+        var result = new CompletableFuture<ChildRuns.Result>();
+        run(new Probe("p", true, (ctx, in) -> ChildRuns.run(ctx, silent, in, RunNodeConfig.builder().build())
+                .doOnSuccess(result::complete).ignoreElement().toFlowable()));
+        var r = result.getNow(null);
+        assertThat(r.output()).isNull();
+        assertThat(r.routes()).isEmpty();
+        assertThat(r.branch()).isNull();
+    }
+
+    @Test
+    void a_child_run_that_fails_fails_like_run_node() {
+        var failing = FunctionNodes.of("child", Content.class, String.class, (ctx, in) -> {
+            throw new IllegalArgumentException("bad input");
+        });
+        var seen = new CompletableFuture<Throwable>();
+        assertThrows(RuntimeException.class, () -> run(new Probe("p", true,
+                (ctx, in) -> ChildRuns.run(ctx, failing, in, RunNodeConfig.builder().build())
+                        .doOnError(seen::complete).toFlowable())));
+        assertThat(seen.getNow(null)).isInstanceOf(DynamicNodeFailedException.class);
     }
 }
