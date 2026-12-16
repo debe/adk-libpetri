@@ -362,7 +362,16 @@ by my own Maven runs alongside it. Allocation per op (load-independent, KB):
 linear native 58.1 / 723.5, compiled 179.8 / 982.0 (tracer: 180.4 / 989.8);
 diamond native 87.7 / 1107.4, compiled 275.8 / 1532.4. Later turn: linear
 73.9 vs 89.1, diamond 113.3 vs 139.6. Written into ADR 0014. Timing rerun on
-a quiet machine: pending.
+a quiet machine: done on fcc0141 (bench4/result.json, load 1.1 at start,
+3.3 at end, error bars within 5%). Later turn: linear 44 vs 64 µs, diamond
+66 vs 85 µs. Allocations within 1% of the first run, so the resume check
+costs nothing measurable at ten turns. Stage timing (scratch
+`exp/java`, `TurnStages`, 27,000 turns, twice): the gap is four thread
+hand-offs of about 4 to 6 µs each (inject wakes the orchestrator; each
+node's result wakes it again; `observeOn` back to ADK's scheduler), not
+firings (about 2 µs each end). Platform vs virtual orchestrator: same.
+A first reading ("per turn, not per node") was wrong: there is about 6 µs
+per node in sequence. Written into ADR 0014.
 
 - [ ] Review rounds to a clean review of the fixed revision; commit
 - [ ] Next slice: routes and back edges with `backEdgeBudget` on `ChildRuns`

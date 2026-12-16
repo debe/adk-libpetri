@@ -432,8 +432,8 @@ whose 15 iterations all fell between 626 and 709 µs.
 | GC time per 2 s iteration, one-turn / ten-turn | 5.4 / 5.2 ms | 102 / 55 ms |
 
 A later compiled turn costs about 16 µs (35%) and 14 KB (18%) more than a
-native one: the turn gate, the injection, the release on a thread of its
-own and the net's firings around each node run. That 16 µs is a difference
+native one; the stage timing below the slice-2 table shows where the time
+goes (thread hand-offs, not firings). That 16 µs is a difference
 of differences, and the error bars spread it from about 10 to 21 µs. The
 one-turn gap, 77 µs and 121 KB, holds that per-turn cost plus the
 session's net: its start, its failure watch, and its teardown, which waits
@@ -451,10 +451,9 @@ far below a model call (hundreds of milliseconds).
 
 Slice 2 adds a `diamond` shape (START fans out to two function nodes, a
 `JoinNode` joins them, a function node reads the join) and runs every node
-through `ChildRuns`' reflective seam. Its run (3 forks of 5 x 2 s, `-prof
-gc`) had a machine under other load (load average 7.6 to 9.9), so its
-times are not comparable and are not reported; a timing rerun on a quiet
-machine is pending. Allocation per operation does not depend on load:
+through `ChildRuns`' reflective seam. Its first run (3 forks of 5 x 2 s,
+`-prof gc`) had a machine under other load (load average 7.6 to 9.9), so
+only its allocations are kept, which do not depend on load:
 
 | Allocation per operation | native `Workflow` | `PetriWorkflow` |
 |---|---|---|
@@ -479,6 +478,63 @@ session's length. ADK makes the same pass each turn already: the turn's
 first child run builds its recovered children with `ResumeScan.scan`, which
 walks every event under the same invocation filter. So the check adds a
 constant factor to a cost the native run pays, and keeps no state that
-grows (its record of started paths is weak, one entry per Runner call). A
-ten-turn session is not expected to show it; the timing rerun on a quiet machine is
-pending anyway and will cover it.
+grows (its verdicts are weakly keyed, one entry per Runner call).
+
+The timing rerun, on the committed revision with the check (`fcc0141`), ran
+on a quiet machine: the 1-minute load average was 1.1 when it started, and
+the run waited until it had stayed below 1.0 for five minutes; by its end
+the load had risen to 3.3. It used 3 forks of 5 x 2 s, `-prof gc`. Every
+error bar is within 5% of its score:
+
+| Operation | native `Workflow` | `PetriWorkflow` |
+|---|---|---|
+| linear, one-turn session | 39.6 ± 0.8 µs, 58.2 KB | 122.4 ± 9.4 µs, 180.2 KB |
+| linear, ten-turn session | 432.2 ± 4.5 µs, 726.2 KB | 695.9 ± 31.4 µs, 989.1 KB |
+| linear, each later turn (difference / 9) | about 44 µs | about 64 µs |
+| diamond, one-turn session | 59.2 ± 1.0 µs, 87.5 KB | 166.5 ± 5.4 µs, 276.0 KB |
+| diamond, ten-turn session | 653.8 ± 8.1 µs, 1110.5 KB | 930.8 ± 29.6 µs, 1530.2 KB |
+| diamond, each later turn (difference / 9) | about 66 µs | about 85 µs |
+| GC time per 2 s iteration, one-turn / ten-turn | 5.1 to 5.7 / 5.1 ms | 110 / 57 to 59 ms |
+
+A later compiled turn costs about 20 µs more than a native one on both
+shapes (45% on linear, 29% on diamond), where the tracer measured 16 µs;
+the difference is within the spread of the error bars. The allocations
+match the first slice-2 run within 1%: linear ten-turn 989.1 against
+982.0 KB, diamond 1530.2 against 1532.4 KB. So the check's pass over the
+session's events costs no measurable allocation or time at ten turns. The
+one-turn gap, 83 µs on linear and 107 µs on diamond, is the session's net
+start and teardown as before, and the GC pattern is the tracer's.
+
+Where a later turn's time goes was measured by stamping each stage of a
+linear turn (scratch instrumentation, not committed: `System.nanoTime()`
+at each stage's first reach, with its thread), averaged over 27,000 turns
+(turns 2 to 10 of ten-turn sessions), native and compiled, twice. That
+machine was under other load (load average 3.4 to 4.7), so each step is a
+few µs slower than on the quiet run, but the shape repeated within about
+3 µs. The firings are not the cost: from `Wf_Start` to the first node's
+run firing takes about 2 µs, and from the end transition to the turn's
+end marker, the settle and the hand to ADK's scheduler about 2 µs. The
+cost is the thread hand-offs, each about 4 to 6 µs (a park and an
+unpark):
+
+- the input: the caller's thread injects, and the orchestrator thread
+  wakes to fire `Wf_Start` (about 4 µs);
+- each node's result: ADK's child run ends on an RxJava worker, and the
+  orchestrator thread wakes to fire the next transition (about 6 µs, once
+  per node in sequence). Natively ADK's scheduler goes straight from one
+  node to the next, so between the two node bodies the compiled turn
+  takes about 21 µs against 15 to 16 µs;
+- the end: the net ends the turn on the orchestrator thread, and the
+  result moves to the invocation's scheduler (`observeOn`, about 4 µs),
+  since ADK's continuation must not run on the net's thread.
+
+With two nodes that is four hand-offs, about 20 µs, which is the measured
+gap. The time from a node's run firing to its body (about 9.5 µs, ADK's
+`runChild` and its own hop to a worker) and from a body to its result
+(about 7 µs) is ADK's and matches the native path. A platform thread as
+the orchestrator (`Executors.newCachedThreadPool()`) instead of a virtual
+one gave the same times, so the cost is the wake-up, not the thread kind.
+The turn's release on a thread of its own runs alongside ADK's tail and is
+off the turn's path. The per-node hand-off would show as about 6 µs more
+per node in sequence; the diamond's two nodes in parallel hand off at the
+same time, so their cost overlaps.
