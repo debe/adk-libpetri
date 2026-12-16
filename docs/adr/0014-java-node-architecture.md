@@ -1,13 +1,15 @@
 # ADR 0014: Java node architecture, a compiled linear Workflow first
 
-- **Status:** Accepted (slice 2: route-free DAGs; the tracer slice compiled
-  linear graphs)
+- **Status:** Accepted (slice 3: routes, several terminals and cycles;
+  slice 2 compiled route-free DAGs, the tracer slice linear graphs)
 - **Date:** 2026-12-15, updated 2026-12-16 (fan-out, joins,
-  `maxConcurrency`, and a reflective read of a child's run, decision 7)
+  `maxConcurrency`, and a reflective read of a child's run, decision 7;
+  then routes, several terminals, cycles and back-edge budgets)
 - **Scope:** Java, unreleased, on google-adk 2.0.0
   ([ADR 0013](0013-adk-java-2.0.md)) and libpetri 11.1.0. Adds
   `runner/NetNodeBase` and the package `workflow/` (`WorkflowCompiler`,
-  `CompiledWorkflow`, `PetriWorkflow`, `WorkflowTranslationException`),
+  `CompiledWorkflow`, `PetriWorkflow`, `WorkflowTranslationException`,
+  `LoopBudgetExhaustedException`),
   all `@Experimental`, plus the package-private `TurnScope`, `TurnRuns`
   and `ChildRuns`. Python is unchanged. `PetriAgent`'s public API and turn
   semantics are unchanged.
@@ -38,13 +40,17 @@ getters (`Workflow.edges()` and the `Edge` record, `Start.INSTANCE`,
 `Session.immutableEvents()`, `Event.invocationId()`/`nodeInfo()` and
 `NodeInfo.path()` (in the `parent/name@runId` format),
 `Context.requireNodeState().selectedRoutes()`/`nodePath()`,
-`Context.invocationId()`, `Context.resumeInputs()` and
-`App.Builder.rootNode`. Since slice 2 it also reads four non-public
-ADK members through reflection, to run a child under a known run id and
-learn its branch and routes (decision 7):
+`Context.invocationId()`, `Context.resumeInputs()`,
+`App.Builder.rootNode`, and since slice 3 `Edge.routes()`,
+`Edge.isUnconditional()`, the `Route` records' value equality,
+`Route.Default.INSTANCE` and `WorkflowConfigurationException`. Since
+slice 2 it also reads non-public ADK members through reflection, to run a
+child under a known run id and learn its branch and routes (decision 7):
 `NodeExecutionState.nextChildRunId`, `NodeRunner.runChild`,
 `NodeExecutionState.childRuns()` and the private field `result` of the
-nested class `NodeRunner.SharedChildRun`. `runChild` is what
+nested class `NodeRunner.SharedChildRun`; since slice 3 also the private
+`NodeExecutionState.outputState` and `NO_OUTPUT`, so that terminal runs
+can take turns at the caller's output. `runChild` is what
 `Context.runNode` calls, with the same checks and events, so the
 behaviour relied on is pinned on `Context.runNode`, one seam at a time, by
 `AdkSeamsTest`, with a bare custom node and no net:
@@ -180,19 +186,37 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `wf/turnActive`, `wf/failed`, `wf/quiet`, `Wf_Start`, `Wf_N_Run`,
    `Wf_EndTurnOutput_N`, `Wf_EndTurnEmpty`, `Wf_EndTurnFailed`, `userIn`,
    `turnPermit`, `eventOut`, `wf/J/from/P` (a join's arrival from P, START's
-   as `__START__`), `wf/concurrency`, and the net name `Workflow_<name>`.
-   Arcs and priorities are `compiler.py`'s, with one difference: Java's
+   as `__START__`), `wf/concurrency`, and the net name `Workflow_<name>`;
+   since slice 3 also `wf/N/unmatched`, `wf/edge/A->B`, `wf/budget/A->B`,
+   `Wf_Edge_A_B` (priority 10), `Wf_Edge_A_B_Exhausted` (-10),
+   `Wf_EndTurnConflict_T1_T2` (-95) and the failure text "back edge A->B
+   exhausted its budget of K" (ADR 0007). Java adds four things Python has
+   no need of: `wf/outputClaim` (decision 5), the conflict ends for three
+   or more terminals (`Wf_EndTurnConflict_T1_T2_T3`, so that ADK's error
+   carries its count), the again places (`wf/S/trigger/2`, moved on by
+   `Wf_Again_wf_S_trigger_2`, decision 5), and `wf/T/newOutput` with
+   `Wf_NewOutput_T` (40) for a terminal that may run again (decision 5).
+   It has no `Wf_J_Latest_P`: a join whose arrivals could stack is refused
+   (decision 5).
+   Every bookkeeping place and transition appears only in a graph that
+   needs it, so a route-free net with one terminal keeps slice 2's arcs.
+   Arcs and priorities are `compiler.py`'s, with these differences. Java's
    `Wf_Start` inhibits the pending join-arrival places where Python's
    resets them. Python resets them to drop a parked run's arrivals; Java
    has no parked run and no abort family, and every Java turn end already
-   resets them, so a stale arrival never meets `Wf_Start`. As in Python, a
+   resets them, so a stale arrival never meets `Wf_Start`. Java's turn ends
+   differ for several terminals: Python's `Wf_EndTurnOutput_T` resets the
+   other terminals' outputs and its conflict end puts a token on
+   `wf/terminalConflict`, where Java's `Wf_EndTurnOutput_T` is inhibited by
+   the other terminals' outputs and each conflict end takes the outputs of
+   one subset, inhibited by the rest, so ADK's error gets its count; Java's
+   `Wf_Start` also inhibits the terminal outputs, which every end clears. As in Python, a
    join's arrivals are pending rather than work: they do not hold a turn
    open, and every turn end clears them, since once every node is idle an
    arrival still waiting for its siblings (one whose sibling run ADK
-   cancelled) can never be joined. Java needs no `Wf_J_Latest_P`: each
-   predecessor runs once per turn, which follows from the refusals of
-   fan-in to a non-join, cycles and routes, and no arrival stacks, which
-   `verify` proves (`wf/J/from/P` bounded by 1, decision 6). The slice
+   cancelled) can never be joined. `verify` proves that no join arrival
+   stacks (`wf/J/from/P` bounded by 1, decision 6): a join that compiles
+   takes each arrival before the next one can come (decision 5). The slice
    leaves out Python's abort family (`Wf_AbortTurn`, `Wf_AbortQueued`,
    `Wf_DropAbort`, `Wf_DropStale_*`, `turnAbort`) and `wf/parked`: a
    disposed turn drains by itself, because ADK cancels the node runs in
@@ -201,29 +225,127 @@ delegates its output once per run; `Runner.close()` walks only agents and
    (`TurnRuns`). Each turn gets a new `TurnRuns`, which each of its runs
    keeps, so a callback that outlives its turn cannot cancel or fail the
    next one (`TurnRunsTest`).
-5. **Slice scope: route-free DAGs** (slice 2; the tracer compiled linear
-   graphs). Fan-out from START and from nodes over unconditional edges,
-   fan-in through a `JoinNode`, `Workflow.maxConcurrency`, and exactly one
-   terminal node; every node is a `FunctionNode` or a `JoinNode`. Every node
-   then runs once per turn. ADK's scheduler is matched as follows:
+5. **Slice scope: graphs with routes, several terminals and cycles**
+   (slice 3; slice 2 compiled route-free DAGs with one terminal, the tracer
+   linear graphs). Every node is a `FunctionNode` or a `JoinNode`. Fan-out
+   and fan-in (through a `JoinNode`, or into a function node, which runs
+   once per arrival as natively), routed edges, up to 8 terminal nodes,
+   cycles, with or without a caller's back-edge budget
+   (`PetriWorkflow.Builder.backEdgeBudget(from, to, k)`, or
+   `WorkflowCompiler.compile(workflow, budgets)`, ADR 0007), and
+   `Workflow.maxConcurrency`. ADK's scheduler is matched as follows:
    successors in edge order, each of several on its own sub-branch
    (`<branch>.<name>@<run>`), a single one on its predecessor's branch; a
    join's input is a map of each predecessor's output by name in edge order
    (`__START__` is the turn's input), on the common prefix of their branches;
    `maxConcurrency` permits on `wf/concurrency`; the first failure cancels
    the node runs in flight and starts no other, as `Scheduler` disposes its
-   running children. Two shapes are refused because of a seam: several
-   terminal nodes (`terminals`), and fan-in to a node that is not a join
-   (`fan-in`). ADK's `runChild` (behind `Context.runNode`) with
+   running children.
+
+   *Routes.* A run fires exactly the edges `Graph.nodesTriggeredBy` fires
+   for the routes the child selected (`ChildRuns.Result.routes()`): every
+   unconditional edge, each routed edge with a selected route, and every
+   DEFAULT edge when none matched, one token per fired edge, with the run's
+   output as each successor's input (null if none) and a sub-branch for
+   each when more than one fires. The net gets one XOR alternative per set
+   of places a selection can reach, over every subset of the node's route
+   labels (refused above 10 labels). A selection that fires nothing lands
+   on `wf/N/unmatched`, pending like a join arrival, and the turn ends with
+   no output, as natively. ADK admits a second edge between two nodes only
+   with disjoint routes, so a selection can trigger a node twice; a net's
+   output names each place once (libpetri IO-015), so the second token goes
+   to `wf/S/trigger/2` and `Wf_Again_wf_S_trigger_2` (priority 10) moves it
+   on. The proofs then see both runs, where a second token on the same
+   place would be invisible to them.
+
+   *Terminals.* Every terminal run uses `useAsOutput`, as natively
+   (`Scheduler.java:239`); a terminal's latest output is its output, as
+   ADK's scheduler keeps a node's latest output (`Scheduler.java:362`: a
+   run with no output leaves the earlier one). A terminal that runs once a
+   turn resets `wf/T/terminalOutput` as it runs; one that may run again
+   puts its output on `wf/T/newOutput`, and `Wf_NewOutput_T` (40) replaces
+   the earlier output with it, so a later run with none leaves the earlier
+   one, which still counts toward a conflict. Two or more terminals with an
+   output fail the turn after everything ran with ADK's own
+   `WorkflowConfigurationException` and message, count included
+   (`Wf_EndTurnConflict_<terminals>`, one per subset of two or more,
+   inhibited by the others, so the count is exact; refused above 8
+   terminals). ADK's `runChild` (behind `Context.runNode`) with
    `useAsOutput` claims the caller's output once per run and refuses a
    second claim before the child starts (`NodeRunner.java:290`,
-   `NodeExecutionState.java:667-685`), while ADK's
-   own scheduler skips that claim; so a turn can hand only one terminal run
-   its output. A non-join node with two predecessors runs twice, and reaches
-   that one terminal either directly (twice) or through a join, which ADK
-   would fire a timing-dependent number of times. Everything else is
-   refused with a `WorkflowTranslationException` that names each construct:
-   routes and cycles; node or workflow retries and timeouts;
+   `NodeExecutionState.java:667-685`), while ADK's own scheduler skips that
+   claim. So when a terminal may run more than once a turn, or there are
+   several, terminal runs take turns at a net-wide `wf/outputClaim` token,
+   and `ChildRuns` clears the caller's output state before each such run
+   claims (decision 7). A run that ends with no output puts the earlier
+   output back (ADK keeps such a delegation, with no value, and releases
+   one only when the child fails), as a native workflow keeps a terminal's
+   latest output.
+   Terminal runs are therefore serialized, where natively two terminals
+   may overlap; event order between concurrent branches is not fixed
+   natively either. A graph with no terminal compiles, and its turns end
+   with no output.
+
+   *Cycles.* The back edges of a depth-first walk from START, in edge
+   order, plus every budgeted edge, are left out of the topological order
+   (Kahn's, over the rest). A re-run takes ADK's next run id (`a@2`), as
+   natively. A budgeted edge A->B routes into `wf/edge/A->B`;
+   `Wf_Edge_A_B` moves the token on while `wf/budget/A->B` lasts, and
+   `Wf_Edge_A_B_Exhausted` fails the turn with
+   `LoopBudgetExhaustedException` ("back edge A->B exhausted its budget
+   of K") at the workflow's path, cancelling the runs in flight as any
+   failure does. `Wf_Start` resets and seeds the K
+   tokens (structurally one: libpetri models an N-permit seed as one
+   token), every end resets them. A cycle no budget bounds compiles, as in
+   Python, and `CompiledWorkflow.unbudgetedCycles()` reports it (Python's
+   `approximated` finding): a turn may go round it without end, as
+   natively. It lists the cycles a depth-first walk finds in the graph
+   without its budgeted edges, so it is empty exactly when every cycle
+   crosses a budgeted edge, though it need not list each cycle. (Python's
+   `_check_cycles` walks the whole graph with one visited set and checks
+   each cycle it finds for a budget, so it can miss an unbudgeted cycle
+   that closes through a node it already left; a Python follow-up.)
+
+   *Joins.* A join on a cycle keeps, as Python's `_kept_arrivals`, START's
+   arrival and those of predecessors it cannot reach (read, not taken).
+   ADK Java's barrier is status-based (`Scheduler.enqueueBarrierTrigger`):
+   when a predecessor completes, the join gets a trigger once every
+   predecessor has completed and none has a trigger queued, with each
+   one's latest output this turn. The net runs a join on fresh arrivals.
+   The two agree when no kept arrival comes again and the one taken
+   arrival that may come again comes once for each run of the join, after
+   it: the join's own loop (probe P6). The compiler checks that as: the
+   join is on a cycle, and the predecessor repeats neither in the graph
+   without the join's edges out nor in the part the join reaches without
+   its edges in. Every other join with a predecessor that may run twice a
+   turn is refused (`join`): two taken arrivals, one of which may repeat
+   (ADK reruns the join on the others' earlier outputs); a kept arrival
+   that may repeat (each of its completions reruns the join natively); a
+   taken arrival that may come again before the join runs (ADK's barrier
+   skips a completion while the predecessor's next run is queued, so it
+   runs the join fewer times). The check is conservative: `repeats`
+   over-approximates (a node with two edges in counts as repeating even
+   when no selection fires both, and a join reached without the join's
+   edges out as running on any arrival), so some exact joins are refused
+   too, for example a loop that sends both arrivals of a join round again,
+   an if/else with DEFAULT that merges before a join, or a loop through
+   two joins. A join's input for a predecessor whose
+   latest run had no output is that predecessor's latest output this turn,
+   as in `Scheduler`'s `nodeOutputs`; `TurnRuns` records it per turn, for
+   the nodes that feed a join. It fills the input only, as ADK's own
+   scheduler state does, and no decision of the net reads it: the net
+   decides when the join runs (design principle 2 is about stores the net
+   would read). An exact
+   status-based model would lift these refusals and the one of routed
+   edges into a join.
+
+   Refused with a `WorkflowTranslationException` that names each
+   construct: a routed edge into a `JoinNode` (natively a predecessor that
+   routes away still counts toward the barrier, and the order of
+   completions decides whether the join runs, probe P4; neither Python nor
+   a simple net matches it); the join above; more than 10 route labels on
+   one node; more than 8 terminals; a budget that names no edge or is below
+   1; node or workflow retries and timeouts;
    `waitForOutput`; a node that reruns on resume (confirmations); agent
    nodes, nested workflows and other node types (a custom node that
    requires all predecessors included); a workflow output schema; a
@@ -260,7 +382,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `NodeRunner.java:394-401`), and for a function node the two differ
    (`ResumeScan.java:238-241`): a recorded node with no output, no route
    and no failure is replayed natively (with a null output) but run again
-   as a dynamic child. Two cases show it on
+   as a dynamic child, and a routing node run again may pick another
+   route. Two cases show it on
    a failed turn's resume: a node that had finished with no output ran
    again (its body twice, its events once more), and a sibling cancelled
    mid-run in the failed turn ran again, so the join got its output where
@@ -276,12 +399,20 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `ctx.runNode` took the same path).
 6. **Proofs.** `PetriWorkflow.verify(k)` proves the compiled net with Z3 for
    up to `k` inputs, each claim on its own verifier: one turn at a time, the
-   permit never doubles, one terminal output, each node serial (its idle
-   token bounded by 1), each join arrival single (`wf/J/from/P` bounded by
-   1: no arrival stacks), with `maxConcurrency` K "the permits never exceed
-   K" (`wf/concurrency` bounded by K: no run mints a permit; that each run
-   takes one is the net's arcs), and, with exactly `k` inputs, deadlock
-   freedom and one end marker per input. Deadlock freedom caught a defect
+   permit never doubles, one terminal output (with several terminals, "T
+   keeps one output" for each), each node serial (its idle token bounded by
+   1), each join arrival single (`wf/J/from/P` bounded by 1: no arrival
+   stacks), each back-edge budget
+   seeded once ("the budget of A->B is seeded once"), "one terminal run at
+   a time" when terminal runs take turns (`wf/outputClaim` bounded by 1),
+   with `maxConcurrency` K "the permits never exceed K" (`wf/concurrency`
+   bounded by K: no run mints a permit; that each run takes one is the
+   net's arcs), and, with exactly `k` inputs, deadlock freedom and one end
+   marker per input. Two terminals with an output are a run-time failure
+   natively, so no claim says it never happens. On a cycle no budget
+   bounds, the safety claims and deadlock freedom hold for every marking a
+   turn reaches, but no claim shows that the turn ends
+   (`an_unbudgeted_loop_proves_its_safety_and_deadlock_freedom`). Deadlock freedom caught a defect
    in slice 2's first cut, which held a turn open on a join's arrival: a
    run that ADK cancels sends nothing on, so the other arrival stayed, and
    the session's next turn could never start.
@@ -306,7 +437,18 @@ delegates its output once per run; `Runner.close()` walks only agents and
    is an injected arrival, a non-vacuity check, not a broken guard: the
    join-arrival claim is guarded twice (`Wf_Start`'s inhibitor on the
    pending arrivals and the turn ends' resets of them), and removing only
-   one leaves the claim proven.
+   one leaves the claim proven. `WorkflowCompilerRoutesTest` does the same
+   for slice 3's claims: a run that mints budget violates "the budget of
+   b->a is seeded once", a terminal run that skips the output claim
+   violates "one terminal run at a time", and a `Wf_NewOutput_T` that no
+   longer replaces the earlier output violates "one terminal output"
+   (`each_new_claim_catches_the_net_that_breaks_it`). That last mutant
+   (then on the run's reset) proved at first, which showed a gap: a
+   selection firing two edges into one node put two tokens on one place,
+   which the net's arcs (sets, IO-015) model as one, so no proof saw the
+   second run. The again places close it. Since the join refusals of
+   decision 5, every join arrival is claimed single, also on a cycle
+   ("j takes one arrival from a" on P6's shape).
 
 7. **A reflective read of a child's run** (slice 2, the engineer's call,
    "for the time being"). ADK Java 2.0 has no public API for a child run's
@@ -323,7 +465,18 @@ delegates its output once per run; `Runner.close()` walks only agents and
    once it succeeded (ADK keeps a successful run's entry, so that a later
    call with the same id shares it). From that context the public
    `requireNodeState().selectedRoutes()` and `invocationContext().branch()`
-   follow. The events are those `Context.runNode` gives, and the child is
+   follow. Since slice 3 a fifth member: the private
+   `NodeExecutionState.outputState` (an `AtomicReference`) and its
+   `NO_OUTPUT` constant. Before a terminal run that may claim the caller's
+   output again, `ChildRuns` sets the caller's output state to `NO_OUTPUT`,
+   keeping the earlier one, and puts the earlier one back when the run ends
+   with no output (ADK keeps that delegation, with no value: it releases a
+   claim only when the child fails); the net runs one such child at a time
+   (`wf/outputClaim`). `AdkSeamsTest`'s
+   `a_reclaiming_child_run_delegates_again_and_a_plain_claim_is_refused`
+   pins the claim, `PetriWorkflowRouteParityTest`'s
+   `a_terminal_with_no_output_after_one_that_answered_keeps_the_answer` the
+   output kept, as a child node whose successor takes it. The events are those `Context.runNode` gives, and the child is
    a dynamic child to ADK, as one `Context.runNode` starts is, which is
    why a resume by invocation id is refused and why, on an enclosing
    workflow's retry, a node that finished with no output after sending an
@@ -342,10 +495,12 @@ delegates its output once per run; `Runner.close()` walks only agents and
 
 ## Roadmap (later slices)
 
-1. Routes (an XOR output per route, `Default`) and back edges with
-   `back_edge_budget` (ADR 0007), on decision 7's routes. A terminal node
-   that runs twice in one turn still needs a second output delegation,
-   which ADK refuses.
+1. ~~Routes and back edges with `back_edge_budget` (ADR 0007)~~ (slice 3,
+   decision 5). Left: an exact status-based join model (lifts the refusals
+   of routed edges into a join and of joins whose arrival may come again
+   other than once for each of their runs, and the conservative
+   cases of decision 5), Python's `multi_route='first'`, the route-coverage
+   lint, and Python's `_check_cycles` gap (decision 5).
 2. ~~`JoinNode` and `maxConcurrency`~~ (slice 2, decision 5).
 3. Retries. ADK's child runner already retries a node under its own policy
    inside `Context.runNode`; keep them with ADK and fold them into the run
@@ -408,6 +563,24 @@ delegates its output once per run; `Runner.close()` walks only agents and
   event), and a node that fails while its
   sibling blocks (both runtimes fail the turn at once, the sibling is
   interrupted and writes nothing, and the next turn answers).
+- Routes, several terminals and cycles give the native events too:
+  `PetriWorkflowRouteParityTest` compares a router over each route,
+  DEFAULT for an unknown route and for none, and a selection of two routes
+  into two terminals (ADK's error, count included, after both ran); three
+  terminal outputs; a selection that fires no edge; an unconditional edge
+  beside routed ones; a route with no output and a routed `Event`; flag
+  and number routes and a replaced selection; two matched edges into one
+  terminal (run twice, the latest output the workflow's); fan-in to a
+  function node; an unbudgeted loop that exits and a budgeted one (event
+  for event, in order); a loop past its budget (the typed error, its text,
+  the error event at the workflow's path, and the next turn budgeted
+  afresh, a second turn looping within it); an exhausted budget that
+  cancels the runs in flight; a loop with no terminal; a join on a cycle
+  (P6); a join that takes a predecessor's earlier output when its rerun
+  has none, per turn; a terminal with no output after one that answered,
+  and a terminal rerun with no output that still counts toward a conflict;
+  a loop through a fan-out with two terminal outputs (P7); and two back
+  edges into one node under `maxConcurrency(1)` (P9).
 - The session's net serves every turn and is back at rest after each one.
 - ADK's javadoc advises implementing `Node` rather than extending
   `BaseNode`. If `BaseNode` closes to us, `NetNodeBase` implements `Node`;

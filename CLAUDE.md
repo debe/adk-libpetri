@@ -17,8 +17,8 @@ over `LiveConnection`. There is no ADK source fork.
 The repo follows libpetri's multi-language layout: `java/` and `python/`
 (ADK Python 2.x, `adk_libpetri`), eventually `typescript/` and `rust/`. The
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
-an ADK 2 graph `Workflow` into a net; Java compiles route-free ones with
-fan-in only through a `JoinNode` and one terminal node so far
+an ADK 2 graph `Workflow` into a net; Java compiles graphs of function nodes
+and `JoinNode`s with routes, several terminals and cycles so far
 (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
 fixtures both ports golden-check live in `spec/`.
 
@@ -158,17 +158,19 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   per-session executor map), `SessionCheckpointStore`
   (`@Experimental` drain-then-save on teardown / `resumeFrom`
   checkpoints) and `SessionKey`.
-- **`workflow/`** (`@Experimental`, route-free DAGs with fan-in only
-  through a `JoinNode` and one terminal, ADR 0014):
+- **`workflow/`** (`@Experimental`, graphs of function nodes and
+  `JoinNode`s with routes, several terminals and cycles, ADR 0014):
   `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
   compiler's names; every other construct refused with a
-  `WorkflowTranslationException` naming it), `CompiledWorkflow`,
-  `PetriWorkflow` (a `NetNodeBase` that runs the net as an ADK node, plus
-  `verify(k)`) and the package-private `TurnScope`, `TurnRuns` (one
-  turn's runs in flight and whether it is failing, new per turn) and
-  `ChildRuns` (a child run's id, branch and routes, read from ADK's
-  classes through reflection until ADK has a public seam, ADR 0014
-  decision 7).
+  `WorkflowTranslationException` naming it), `CompiledWorkflow` (with its
+  back-edge budgets and `unbudgetedCycles()`), `PetriWorkflow` (a
+  `NetNodeBase` that runs the net as an ADK node, plus `verify(k)` and
+  `Builder.backEdgeBudget`), `LoopBudgetExhaustedException`, and the
+  package-private `TurnScope`, `TurnRuns` (one turn's runs in flight and
+  whether it is failing, new per turn) and `ChildRuns` (a child run's id,
+  branch and routes, and the reset that lets terminal runs take turns at
+  the caller's output, read from ADK's classes through reflection until
+  ADK has a public seam, ADR 0014 decision 7).
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
   Which property is proved on which net is listed in
@@ -253,8 +255,9 @@ bug classes the design is meant to eliminate.
    priority-and-inhibitor exhaustion-fallback transition (the
    reask-budget pattern). This is not a generic loop bound. It is
    only for autonomous-runaway protection inside `LlmAgentSubnet`, and
-   (Python, ADR 0007) for a back edge of a compiled workflow that the
-   caller budgets explicitly via `back_edge_budget`.
+   (ADR 0007) for a back edge of a compiled workflow that the caller
+   budgets explicitly via `back_edge_budget` (Python) or
+   `backEdgeBudget` (Java).
 7. **Stock subnets are convenience templates, not the framework.**
    Users compose their own subnets directly via
    `PetriNet.builder().compose()` plus `SubnetDef.fromNet(...)`.

@@ -259,6 +259,74 @@ class AdkSeamsTest {
         assertThat(r.branch()).isNull();
     }
 
+    /**
+     * The fifth seam: a reclaiming child clears the output an earlier
+     * {@code useAsOutput} child gave the caller, so it delegates again, also
+     * after one that ended with no output; a plain claim after them is
+     * refused. The output kept after a child with none is pinned end to end
+     * by {@code PetriWorkflowRouteParityTest}.
+     */
+    @Test
+    void a_reclaiming_child_run_delegates_again_and_a_plain_claim_is_refused() {
+        var useAsOutput = RunNodeConfig.builder().useAsOutput(true).build();
+        var silent = FunctionNodes.of("silent", Content.class, String.class, (ctx, in) -> null);
+        var plain = new CompletableFuture<Throwable>();
+        var events = run(new Probe("p", true, (ctx, in) -> ChildRuns.run(ctx, CHILD, in, useAsOutput, true)
+                .flatMap(r -> ChildRuns.run(ctx, CHILD, in, useAsOutput, true))
+                .flatMap(r -> ChildRuns.run(ctx, silent, in, useAsOutput, true))
+                .flatMap(r -> ChildRuns.run(ctx, CHILD, in, useAsOutput, false))
+                .doOnError(plain::complete)
+                .onErrorReturnItem(new ChildRuns.Result(null, "", null, java.util.Optional.empty()))
+                .ignoreElement().toFlowable()));
+        assertThat(events.stream().filter(e -> e.output().isPresent())
+                .map(e -> List.copyOf(e.nodeInfo().orElseThrow().outputFor())).toList())
+                .containsExactly(List.of("p@1/child@1", "p@1"), List.of("p@1/child@2", "p@1")).inOrder();
+        assertThat(plain.getNow(null)).isInstanceOf(IllegalStateException.class);
+        assertThat(plain.getNow(null)).hasMessageThat().contains("already delegated its output");
+    }
+
+    /**
+     * The edge and route members the compiler reads, and the graph checks it
+     * leans on: no routed edge from START, a second edge on a pair only with
+     * disjoint routes, DEFAULT alone on its edge.
+     */
+    @Test
+    void edges_routes_and_the_graph_checks_the_compiler_relies_on() {
+        Node a = FunctionNodes.of("a", Object.class, String.class, (ctx, in) -> "a");
+        Node b = FunctionNodes.of("b", Object.class, String.class, (ctx, in) -> "b");
+        var start = com.google.adk.workflow.Start.INSTANCE;
+        assertThat(new com.google.adk.workflow.Edge(a, b).isUnconditional()).isTrue();
+        var routed = new com.google.adk.workflow.Edge(a, b, new Route.Tag("x"));
+        assertThat(routed.isUnconditional()).isFalse();
+        assertThat(routed.routes()).containsExactly(new Route.Tag("x"));
+        assertThat(new Route.Num(3)).isEqualTo(new Route.Num(3));
+        assertThat(new Route.Num(3)).isNotEqualTo(new Route.Tag("3"));
+        assertThat(new Route.Flag(true)).isEqualTo(new Route.Flag(true));
+        // A tag cannot stand for DEFAULT: only Route.Default.INSTANCE is the default route.
+        assertThrows(IllegalArgumentException.class, () -> new Route.Tag("__DEFAULT__"));
+        java.util.function.Function<List<com.google.adk.workflow.Edge>, Throwable> build = edges -> {
+            try {
+                com.google.adk.workflow.Workflow.builder().name("wf").edges(edges).build();
+                return null;
+            } catch (RuntimeException e) {
+                return e;
+            }
+        };
+        assertThat(build.apply(List.of(new com.google.adk.workflow.Edge(start, a, new Route.Tag("x")))))
+                .isNotNull();
+        assertThat(build.apply(List.of(new com.google.adk.workflow.Edge(start, a),
+                new com.google.adk.workflow.Edge(a, b), new com.google.adk.workflow.Edge(a, b)))).isNotNull();
+        assertThat(build.apply(List.of(new com.google.adk.workflow.Edge(start, a),
+                new com.google.adk.workflow.Edge(a, b, new Route.Tag("x")),
+                new com.google.adk.workflow.Edge(a, b, new Route.Tag("x"))))).isNotNull();
+        assertThat(build.apply(List.of(new com.google.adk.workflow.Edge(start, a),
+                new com.google.adk.workflow.Edge(a, b, new Route.Tag("x")),
+                new com.google.adk.workflow.Edge(a, b, new Route.Tag("y"))))).isNull();
+        assertThat(build.apply(List.of(new com.google.adk.workflow.Edge(start, a),
+                new com.google.adk.workflow.Edge(a, b, com.google.common.collect.ImmutableList.of(
+                        Route.Default.INSTANCE, new Route.Tag("x")))))).isNotNull();
+    }
+
     @Test
     void a_child_run_that_fails_fails_like_run_node() {
         var failing = FunctionNodes.of("child", Content.class, String.class, (ctx, in) -> {

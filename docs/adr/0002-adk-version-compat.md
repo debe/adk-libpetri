@@ -54,11 +54,21 @@ exemplars). Anything outside this list can change freely without affecting us:
   `nodePath()`), `NodeInfo` (with `path()`, whose `parent/name@runId`
   format the resume refusal's prefix match assumes); tests only:
   `FunctionNodes`, `DynamicNodeFailedException`, `RequestInput`,
-  `RetryConfig`. `ResumeScan` and `Scheduler` are not imported, but ADR
-  0014's finished-turn resume difference, its enclosing-retry difference
-  and its refusal of a resume by invocation id rest on them. Four non-public
-  members of `NodeRunner` and `NodeExecutionState` are read through
-  reflection (ADR 0014 decision 7, `AdkSeamsTest`).
+  `RetryConfig`. `ResumeScan`, `Scheduler`, `Graph` and `GraphValidation`
+  are not imported, but ADR 0014's finished-turn resume difference, its
+  enclosing-retry difference and its refusal of a resume by invocation id
+  rest on them, and so does slice 3's compiler: its route firing mirrors
+  `Graph.nodesTriggeredBy` (unconditional edges, matched routes, DEFAULT
+  only when none matched), its again places and refusals rely on
+  `GraphValidation` (no routed edge from START, a second edge on a pair
+  only with disjoint routes, DEFAULT alone), a join's input mirrors
+  `Scheduler`'s `nodeOutputs` (a run with no output leaves the earlier
+  one), its join refusals rest on `Scheduler.enqueueBarrierTrigger`, and
+  the terminal conflict raises `WorkflowConfigurationException` with
+  `Scheduler.finalizeRun`'s message ("Workflow '%s': multiple terminal
+  nodes produced output (%d). ..."). Five non-public members of
+  `NodeRunner` and `NodeExecutionState` are read through reflection (ADR
+  0014 decision 7, `AdkSeamsTest`).
 - `com.google.genai`: `Client`, `AsyncSession`, `ResponseStream`, plus
   `types.{Content, Part, FunctionCall, FunctionResponse, LiveServerMessage,
   LiveServerContent, VoiceActivity, Blob, ...}`
@@ -210,11 +220,22 @@ Cheap, ordered, and stops early when nothing on our surface moved.
    `google-adk-<old>-sources.jar` and `google-adk-<new>-sources.jar` from
    Central, unzip both, `diff -rq` them, and intersect the changed-file list
    with "The touched surface" above. Files outside it need no reading.
-   For `NodeRunner` and `NodeExecutionState`, also read the four members
+   For `NodeRunner` and `NodeExecutionState`, also read the five members
    `ChildRuns` reaches through reflection (ADR 0014 decision 7):
-   `AdkSeamsTest` resolves them and runs a child through them, which
-   catches a moved member or a changed signature, not every change of
-   meaning.
+   `NodeExecutionState.nextChildRunId`, `NodeRunner.runChild`,
+   `NodeExecutionState.childRuns()` with the private
+   `SharedChildRun.result`, and since slice 3 the private
+   `NodeExecutionState.outputState` with its `NO_OUTPUT` constant. For the last, re-read what the restore relies on:
+   `claimOutputDelegation` accepts only `NO_OUTPUT`, a child that ends with
+   no output leaves the delegation in place (only a failure calls
+   `releaseOutputDelegation`), and `recordDelegatedOutput` replaces a
+   delegated output. Re-read `Graph.nodesTriggeredBy`, `GraphValidation`'s
+   edge checks, `Scheduler`'s `nodeOutputs`, `Scheduler.finalizeRun`'s
+   conflict message and `Scheduler.enqueueBarrierTrigger` (ADR 0014
+   decision 5 rests on them). `AdkSeamsTest` resolves the members and runs a
+   child through them, which catches a moved member or a changed
+   signature, not every change of meaning; the parity tests catch some
+   changes of meaning.
 2. **Re-resolve the transitive floors.** `./mvnw dependency:tree` and confirm
    the resolved `google-genai` and `protobuf-java` versions. protobuf must stay
    at or above ADK's own pin (gencode contract; see

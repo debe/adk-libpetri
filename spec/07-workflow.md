@@ -3,10 +3,16 @@
 `from_workflow` compiles an ADK 2 graph `Workflow` into a net whose node
 transitions run the ADK nodes through ADK's own node runner.
 
-The Java port (`PetriWorkflow`, ADR 0014) covers route-free DAGs so far:
-function nodes and `JoinNode`s, fan-out, fan-in only through a `JoinNode`,
-`maxConcurrency`, one terminal node; everything else is refused (ADR 0014
-decision 5). It has no interrupts or aborts, and it refuses a resume by
+The Java port (`PetriWorkflow`, ADR 0014) covers graphs of function nodes
+and `JoinNode`s so far: fan-out and fan-in, routed edges, up to 8 terminal
+nodes, cycles with or without a back-edge budget (WF-007), and
+`maxConcurrency`. It refuses a routed edge into a `JoinNode`, a join whose
+arrival may come again other than once for each of its runs (ADK Java's
+barrier is status-based; the check is conservative), and everything
+else outside that scope (ADR 0014 decision 5). Its terminal runs are serialized, where natively they may
+overlap. Of WF-008 it does not prove "at most one terminal node with output":
+as natively, two terminals with an output fail the turn at run time (ADK's
+`WorkflowConfigurationException`). It has no interrupts or aborts, and it refuses a resume by
 invocation id of an invocation in which the node already ran (its session
 holds the node's events from it: a failed turn, or a finished one with no
 output), on every attempt in that call; reruns within one Runner call, such

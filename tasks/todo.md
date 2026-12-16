@@ -1,3 +1,219 @@
+# Java workflow slice 3: routes and budgeted back edges
+
+Research (read-only, three lanes): `research-routes/{python,adk,java}.md` in
+the session scratchpad. Native probes P1 to P13 there.
+
+## Contract (builders and reviewers get this block verbatim)
+
+**Goal.** `WorkflowCompiler` compiles ADK Java 2.0.0 workflows with routed
+edges (`Route.Tag/Num/Flag`, `Route.Default`), several terminals and cycles
+(with or without a caller back-edge budget, ADR 0007), with the Python
+compiler's names. The compiled run gives the native run's events,
+outputs and failures, except where listed below.
+
+**Inventory (paths, writers, boundaries).**
+- `WorkflowCompiler`: `plan` (refusals), `graph` (edges keep their routes;
+  Kahn order over the graph minus budgeted edges; `terminals` as a list),
+  `structure` (route XOR alternatives, unmatched places, edge and budget
+  places, `Wf_Edge_A_B` / `_Exhausted`), `bind` (`Wf_Start` seeds budgets),
+  `run` (choose the alternative from `ChildRuns.Result.routes()`).
+- `CompiledWorkflow`: terminals and budgets; `sinks`, `initialMarking`.
+- `PetriWorkflow`: `Builder.backEdgeBudget(from, to, k)`, `verify(k)`.
+- New typed run-time error (public, `@Experimental`, package `workflow`):
+  `LoopBudgetExhaustedException`; ADK's `WorkflowConfigurationException`
+  for two terminal outputs.
+- `ChildRuns.Result.routes()` gets its first consumer; `ChildRuns` gains the
+  output-claim reset (fifth reflective member).
+- ADK seams read: `Edge.routes()`, `Edge.isUnconditional()`, `Route` and its
+  record equality, `Route.Default.INSTANCE`. Pinned in `AdkSeamsTest`.
+- Writers of net state: actions only (`run`, `Wf_Start`, `Wf_Edge_*`, ends).
+  Turn boundary: `Wf_Start` seeds, every end resets budgets and unmatched.
+  Threads: unchanged (actions inline on the orchestrator thread; children on
+  ADK's scheduler; `TurnRuns` per turn).
+
+**Decisions (the user, 2026-12-16).** Unbudgeted cycles compile, as in
+Python; a selection matching several edges fans out as natively; full Python
+parity now: loops and several terminals in graphs that fan out, the
+terminal-conflict ends, `Wf_J_Latest_P` and kept join arrivals.
+
+**Semantics (native = `Graph.nodesTriggeredBy`, `Graph.java:165-198`).**
+1. Plan per node, in edge order: the realizable trigger SETS, one XOR
+   alternative each. For every subset of the node's concrete route labels,
+   the matched edges are those with a label in it; the set is the
+   unconditional targets plus the matched targets, or plus every DEFAULT
+   target when no edge matched. Equal sets are one alternative. An empty set
+   (routed edges, no unconditional or DEFAULT edge, nothing matched) is
+   `wf/N/unmatched`. A node with more than 10 distinct labels is refused (the
+   alternatives grow as 2^labels).
+2. At run time the action computes the native trigger LIST from the child's
+   selected routes exactly as `nodesTriggeredBy` does (absent and empty mean
+   none; `Default` emitted means none), outputs one token per entry (a target
+   on two matched edges gets two tokens and runs twice, serially, as
+   natively), under the alternative whose set equals the list's.
+3. A routed node's output is every successor's input, `null` when it has
+   none (P11). The sub-branch flag is the list's size > 1.
+4. `wf/N/unmatched` is pending like a join arrival: it never holds a turn
+   open, every end resets it, `Wf_Start` inhibits it. A turn whose branch
+   ends there ends with no output, as natively (no error).
+5. Terminals (nodes with no out edge): every terminal run uses `useAsOutput`.
+   A terminal may run more than once and several may run in one turn, as
+   natively (`Scheduler.java:239`, `505-566`): the latest output of a
+   terminal is its output (`Wf_T_Run` resets `wf/T/terminalOutput`), and two
+   or more terminals with an output fail the turn after everything ran with
+   ADK's `WorkflowConfigurationException` and its message, count included
+   ("Workflow 'wf': multiple terminal nodes produced output (n). ..."). The
+   ends: `Wf_EndTurnConflict_<T...>` per subset of two or more terminals
+   (inputs: their outputs; inhibitors: the other terminals; priority -95),
+   so the count is the subset's size; more than 8 terminals is refused.
+   ADK lets a non-`Workflow` parent delegate its output once per run
+   (`NodeRunner.java:280`, `NodeExecutionState.java:667-680`), so:
+   terminal runs take a net-wide `wf/outputClaim` token (Java only, one,
+   given back on the run's end), and before a terminal claims again
+   `ChildRuns` resets the parent's output state to none (a fifth reflective
+   seam, `NodeExecutionState.outputState` / `NO_OUTPUT`, pinned in
+   `AdkSeamsTest`), after which the new claim and the run's `outputFor` are
+   native's. Zero terminals is admitted (no output).
+6. Cycles. Back edges are the DFS back edges from START in edge order plus
+   every budgeted edge; the order is Kahn's over the graph minus back edges.
+   A budgeted edge A->B routes into `wf/edge/A->B`; `Wf_Edge_A_B` (priority
+   10: edge + `wf/budget/A->B` + `wf/quiet` -> target + quiet) and
+   `Wf_Edge_A_B_Exhausted` (priority -10, inhibited by the budget: edge +
+   quiet -> `wf/failed` + quiet) fail the turn with
+   `LoopBudgetExhaustedException("back edge A->B exhausted its budget of K")`
+   at the workflow's path. `Wf_Start` resets each budget and seeds K tokens
+   (structural arc: one); every end resets budgets. Edge places are work
+   places. An unbudgeted cycle compiles and is listed by
+   `CompiledWorkflow.unbudgetedCycles()` (Python's `approximated` finding);
+   `verify` cannot show termination for it. Re-runs take new run ids
+   (`a@2`), as natively. Fan-in to a non-join is admitted (each arrival is a
+   trigger; natively each fired edge enqueues a trigger).
+7. Joins on cycles, as Python (`compiler.py:668-680, 1198-1211`): a join on a
+   cycle reads (keeps) START's arrival and the arrivals of predecessors it
+   cannot reach; `Wf_J_Latest_P` (priority 40, `exactly(2)` of
+   `wf/J/from/P` + quiet -> that place + quiet) keeps the latest arrival.
+   Native probes decide each case; a case where native differs is pinned and
+   documented.
+
+**Refusals (new or changed), in `plan`'s one list.**
+- a routed edge into a `JoinNode` (natively a predecessor that routes away
+  still counts toward the barrier and the order of completions decides
+  whether the join runs, `JoinNode.java:28-32`, P4; Python has no special
+  case and neither matches);
+- a node with more than 10 route labels; more than 8 terminals;
+- a budget that names no edge, or a budget below 1;
+- `route`, `cycle`, `terminals` and non-join `fan-in` refusals go away.
+
+**Proofs (`verify(k)`).** Existing claims stay, names unchanged on route-free
+nets with one terminal. With several terminals, per terminal "N keeps one
+output" and "at most one terminal node outputs" is NOT claimed (it is a run
+time failure natively, not an invariant). Per budget "the budget of A->B is
+seeded once" (`placeBound(wf/budget/A->B, 1)`). "J takes one arrival from P"
+only for joins off cycles. Budget, edge, unmatched and claim places: claim is
+a sink (given back), the others are not.
+
+**Non-goals.** Python's `multi_route='first'`; routed edges into joins; the
+route-coverage lint; retries, timeouts, interrupts, agent nodes, YAML,
+diagrams, spec fixtures, the abort family.
+
+**Must-change tests.** `routes_are_refused`, `several_terminal_nodes_are_refused`,
+`fan_in_to_a_node_that_is_not_a_join_is_refused`, `a_cycle_is_refused`,
+`a_cycle_is_named_after_a_node_on_it...`: these constructs now compile; each
+becomes a structure or parity test, and its refusal test goes.
+New: route structure and names; parity with native for a router (each
+route, DEFAULT, unmatched, a route with no output, a routed `Event`, a
+selection matching two edges, two edges into one target), fan-in to a
+function node, a terminal run twice, two terminals (the conflict error and
+count), a budgeted loop (paths `a@1, b@1, a@2...`), exhaustion (typed error,
+exact text, error event at the workflow path), an unbudgeted loop that exits,
+a loop with no terminal, a join on a cycle (P6), the claim reset seam; each
+new refusal; `verify` on a router, a loop, two terminals, a join on a cycle,
+and a mutant per new claim.
+
+**Must stay green unchanged.** Everything the java lane lists: every
+existing `WorkflowCompilerTest` structure and proof test on route-free nets
+(exact arcs and claim key sets), `AdkSeamsTest`, `PetriWorkflowDagParityTest`,
+`PetriWorkflowParityTest`, `SharedSessionResumeTest`, `TurnRunsTest`,
+`NetNodeBaseTest`, `SpecFixturesTest`, `ReadmeDiagramsTest`, the bench.
+The mutant helper's `CompiledWorkflow` constructor call is updated, not its
+assertions. A route-free single-terminal net keeps its exact arcs: the claim
+place, conflict ends, budgets and unmatched places appear only when needed.
+
+**Known differences to document (ADR 0014).** Terminal runs are serialized
+(natively concurrent terminals overlap; event order between concurrent
+branches is not fixed natively either). Resume by id stays refused (the
+dynamic-child replay reruns a routing node, which may pick another route).
+
+## Checklist
+- [x] Contract (this block)
+- [x] Tracer: routes (fan-out exact), parity green
+- [x] Several terminals: claim seam, conflict ends, parity green
+- [x] Cycles: budgets, unbudgeted, joins on cycles, parity green
+- [x] Refusals, proofs, mutants (mutant run in progress)
+- [x] Docs (ADR 0014, 0007 note, spec, coverage matrix, CHANGELOG, CLAUDE.md, java/README, guarantees)
+- [x] Review rounds to a clean review of the fixed revision (3 rounds)
+- [ ] Gate, commit, push on the user's word
+
+## Build notes (changes to the contract, with reasons)
+
+1. **Again places** (new, Java only). ADK admits a second edge on a pair
+   only with disjoint routes, so one selection can trigger a node twice.
+   libpetri outputs are sets (IO-015: a place twice in one AND branch is
+   refused), so the second token went to the same place unseen by the
+   proofs: the mutant "terminal run twice keeps its first output" PROVED
+   "one terminal output". Fix of the class: the k-th token for one
+   destination goes to `wf/S/trigger/k`, `Wf_Again_wf_S_trigger_k`
+   (priority 10, takes and gives back quiet) moves it on; they are work.
+   The mutant is now violated.
+2. **Join refusal** (new). ADK Java's barrier is status-based
+   (`Scheduler.enqueueBarrierTrigger`: every predecessor COMPLETED and not
+   queued, inputs each one's latest output), not Python's consume
+   semantics. The first refusal (two taken arrivals, one repeating) was
+   too narrow (review round 1, class B below); now refused: every join with
+   a predecessor that may run twice a turn outside the join's own loop.
+   Refused instead of approximated, as the compiler refuses every other
+   inexact construct; an exact status-based model is roadmap (it would
+   also lift the routed-into-join refusal).
+3. **START all routed**: ADK's validation refuses a routed edge from START
+   (pinned in `AdkSeamsTest`), so that refusal branch was unreachable and
+   is gone.
+4. **Kept arrivals only where needed**: kept only for a join that may run
+   more than once a turn; a route-free single-terminal DAG keeps slice 2's
+   arcs exactly (its structure tests are unchanged). `Wf_J_Latest_P` is
+   gone (round 1): with the wider join refusal no arrival can stack, and
+   "J takes one arrival from P" is now claimed for every arrival.
+5. **`repeats`** is an over-approximation (on a cycle, a non-join with two
+   or more edges in, or after one of them); it decides the claim place,
+   Latest, kept arrivals and which "J takes one arrival from P" claims are
+   stated, and (since round 1) which joins are refused. Over-approximating
+   adds bookkeeping and refuses some exact joins (review round 2), never
+   accepts an inexact one.
+6. **Proof claim added**: "one terminal run at a time" (`wf/outputClaim`
+   bounded by 1), with a mutant.
+7. **Output claim restore**: ADK keeps the delegation of a child that ends
+   with no output (it releases one only on a failure), so the caller would
+   hold no output; `ChildRuns` puts the earlier output state back then.
+   The first version restored only from `NO_OUTPUT` and so never did: the
+   mutant "no restore" survived, and the new parity test
+   `a_terminal_with_no_output_after_one_that_answered_keeps_the_answer`
+   (as a child node: the successor got `null`) failed on the real code.
+   Fixed (`set(earlier)`); the seam test only pinned the claim, renamed.
+
+## Gate and analysis (before review)
+- `./mvnw -B verify`: 482 + 9 tests, BUILD SUCCESS (before the complexity
+  split; rerun at the end).
+- PMD design rules, HEAD vs now: `run` cognitive 28 -> 16 after splitting
+  `sendOn`; `refuseNode` split (`refuseJoin`), `runStructure` split
+  (`branches`, `keptPlaces`), `verify` split (`safetyClaims`, cognitive
+  15). No method above cyclomatic 10 left in the package except none
+  reported. Lizard's Java parser misreads the file (records), so PMD is the
+  reference. Other PMD findings are the existing reflection and
+  MethodHandle patterns.
+- The split introduced a bug (`kept` without a join check gave a repeating
+  function node a read on a join place); fixed in `Graph.kept`, and a
+  mutant pins it.
+
+---
+
 # Java workflow slice 2: fan-out, joins, maxConcurrency (routes wait on ADK)
 
 ## Decision: routes and back edges wait on an ADK Java seam (superseded: reflection, below)
@@ -996,3 +1212,101 @@ Checks to run before review, for any guard or cached decision:
   the test that the refused path stays refused on every later attempt;
 - run the mutants in scratch `mutr1/run.py` (drop a key part, swap record
   and check, drop the exemption) before the first review round.
+
+## Review round 1 (4 lenses, each verified; all findings confirmed)
+
+Classified by root cause, fixed by class:
+
+- **A, major (N3, NET-1, C1, F1): a terminal re-run with no output erased
+  its earlier output** (`Wf_T_Run` reset the place), so ADK's two-terminal
+  error became a success. ADK keeps a node's latest output
+  (`Scheduler.java:362`). Fix: a terminal that may run again writes
+  `wf/T/newOutput`; `Wf_NewOutput_T` (40, work) resets and replaces. Same
+  class as the restore bug in `ChildRuns` (found by the "no restore"
+  mutant before the review): both treated "a run with no output" as "no
+  output". Tests: `a_terminal_rerun_with_no_output_still_counts_toward_a_conflict`,
+  `a_terminal_that_may_run_twice_replaces_its_output_only_with_a_new_one`,
+  the mutant now on `Wf_NewOutput_p`.
+- **B, major (N1, N2, NET-2, NET-3, F2): join refusal too narrow.** ADK's
+  barrier skips a completion while the predecessor's next trigger is
+  queued, and reruns on each completion of a kept predecessor. Fix:
+  `refuseJoin` refuses a kept arrival that repeats, and a single taken
+  repeating arrival unless it comes once per join run (`onceEachRun`: the
+  join on a cycle, the predecessor not repeating without the join's edges
+  out, nor in the join's reach without its edges in). `Wf_J_Latest_P`
+  removed (dead), the latest-of-two parity test (which needed a 300 ms
+  sleep to dodge the divergence) replaced by refusal tests.
+- **C, major (N4): a join got null for a predecessor whose rerun had no
+  output**; ADK passes the latest output this turn. Fix: `TurnRuns`
+  records each node's latest output per turn, the join's input falls back
+  to it (fills the input only; topology unchanged). Test:
+  `a_join_takes_a_predecessors_earlier_output_when_its_rerun_has_none`.
+- **D, minor/major (N5, NET-5, C2): budget exhaustion did not cancel runs
+  in flight.** Fix: `TurnRuns.failTurn()` (shared with `Run.fail`), called
+  by the exhausted action. Test: `an_exhausted_budget_cancels_the_runs_in_flight`.
+- **E, minor (N6, NET-4): `unbudgetedCycles()` could miss a cycle closing
+  through a cross edge.** Fix: DFS cycles of the graph without budgeted
+  edges (empty exactly when every cycle crosses a budget). Python's
+  `_check_cycles` has the same flaw: Python follow-up, out of this slice.
+- C3 nit (null budget NPE): refused before the graph is built.
+- Docs F3-F6: package-info, ADR 0014 arcs differences (terminal ends),
+  coverage matrix WF-003, spec WF-008 gap, README tree, javadoc.
+
+Regression mutants (one per fix, each run alone): all 7 killed by the new
+tests. The 16 slice mutants rerun on the fixed tree.
+
+## Review round 2 (last fix first; 4 lenses, each verified)
+
+No critical or major finding: the stop rule is met on the round-1 fixed
+revision. 11 minor and 2 nit confirmed, 1 refuted (R2-PN-3: the per-turn
+latest-output record is ADK scheduler state that fills an input, not a
+store the net reads; documented in ADR 0014 decision 5). Fixed anyway:
+
+- Join refusal conservative, wording overstated (NAT-R2-1, NAT-R2-2,
+  R2-PN-1, D2): exact shapes refused (a loop sending both join arrivals
+  round again, an if/else with DEFAULT merging before a join, a loop
+  through two joins). Kept the sound refusal (lifting it is the roadmap's
+  status-based join model); refusal messages, ADR 0014, spec 07 and the
+  CHANGELOG now say what is checked and that it is conservative; build note
+  5 corrected.
+- `onceEachRun`'s two conditions untested (T1): two refusal shapes, one per
+  condition; each mutant killed.
+- Budget test never looped in turn two (T2): turn two now loops once within
+  its re-seeded budget.
+- Latest outputs per turn untested (T3): the earlier-output test runs two
+  turns; a static map mutant is killed.
+- `TurnScope.end()` kept the ended turn's `TurnRuns` and its outputs
+  (CON-R2-1): reset at the end; outputs recorded only for nodes that feed a
+  join.
+- ADR 0002 still said four reflective members (CON-R2-2): five, named,
+  with the delegation semantics the restore relies on, and the conflict
+  message and barrier the compiler rests on.
+- ADR 0014 stale claim scope and test list (R2-PN-2, D1); javadoc gaps
+  (N1, R2-PN-4).
+
+A small round 3 reviews this diff (2 lenses) while the full gate runs.
+
+## Review round 3 (the round-2 fix diff; 2 lenses, each verified)
+
+No critical or major finding. 7 minor, all fixed: the refusal summaries in
+CHANGELOG, spec 07 and the ADR roadmap now say what `refuseJoin` checks (a
+P6 join's kept arrival comes once while the join runs twice, and compiles);
+the two-taken-arrivals message no longer reads as allowing the refused case;
+the `Wf_Again` arc is written over any destination (a budgeted edge's
+place too); a `TurnScope` test pins the end-of-turn reset (its mutant is
+killed); `WorkflowTranslationException`'s javadoc lists slice 3's order and
+constructs; ADR 0002 lists `Graph.nodesTriggeredBy`, `GraphValidation`,
+`Scheduler`'s `nodeOutputs` and barrier among what the compiler rests on.
+
+## Result
+
+- Gate: `./mvnw -B -o verify`: 487 + 9 tests, BUILD SUCCESS (z3 on PATH).
+- Mutants: 16 slice mutants, 7 round-1, 4 round-2 and 1 round-3
+  regression mutants, each killed by the test that pins it (two slice
+  mutants have nothing to mutate any more: `Wf_J_Latest_P` and the old
+  join refusal are gone, their classes covered by the round-1 mutants).
+- PMD design rules: `run` cognitive 16 (28 at HEAD), everything else under
+  the thresholds.
+- Declined: none open. Out of scope, recorded: Python's `_check_cycles`
+  gap (roadmap); the conservative join refusal (roadmap: a status-based
+  join model).

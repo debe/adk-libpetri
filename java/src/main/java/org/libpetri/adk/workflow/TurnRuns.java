@@ -4,8 +4,10 @@ import io.reactivex.rxjava3.disposables.Disposable;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import javax.annotation.Nullable;
@@ -34,11 +36,40 @@ import javax.annotation.Nullable;
 final class TurnRuns {
 
     private final Set<Run> running = new LinkedHashSet<>();
+    private final Map<String, Object> outputs = new ConcurrentHashMap<>();
     private boolean failing;
 
     /** A new run of this turn; {@code giveBack} hands its idle token (and permit) back. */
     Run run(Runnable giveBack) {
         return new Run(giveBack);
+    }
+
+    /**
+     * Fails the turn: no run starts after this, and the runs in flight are
+     * cancelled, as on a run's own failure.
+     */
+    void failTurn() {
+        List<Run> cancels;
+        synchronized (this) {
+            failing = true;
+            cancels = new ArrayList<>(running);
+            running.clear();
+        }
+        cancels.forEach(Run::cancel);
+    }
+
+    /**
+     * Records {@code node}'s latest output this turn, which a join takes for
+     * it when a later run of it had none, as ADK's scheduler keeps each
+     * node's latest output for a turn. It fills a join's input; it decides
+     * nothing the net decides.
+     */
+    void recordOutput(String node, Object output) {
+        outputs.put(node, output);
+    }
+
+    @Nullable Object latestOutput(String node) {
+        return outputs.get(node);
     }
 
     /**
@@ -97,20 +128,15 @@ final class TurnRuns {
          * no run starts after this, and the runs in flight are cancelled. A
          * run that had already ended (a cancelled run's late error) does nothing.
          */
-        void fail(Runnable outputs) {
+        void fail(Runnable failure) {
             if (!ended.compareAndSet(false, true)) {
                 return;
             }
             synchronized (TurnRuns.this) {
                 failing = true;
             }
-            finish(outputs);
-            List<Run> cancels;
-            synchronized (TurnRuns.this) {
-                cancels = new ArrayList<>(running);
-                running.clear();
-            }
-            cancels.forEach(Run::cancel);
+            finish(failure);
+            failTurn();
         }
 
         /** Disposes the child's run and ends with no outputs. */

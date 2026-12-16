@@ -87,14 +87,19 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         this.executors = executors;
     }
 
-    /** Starts building a node for {@code workflow}, which is compiled on {@link Builder#build()}. */
+    /**
+     * Starts building a node for {@code workflow}, compiled now, and again on
+     * {@link Builder#build()} with the back-edge budgets the builder was given.
+     *
+     * @throws WorkflowTranslationException listing every construct the compiler refuses
+     */
     public static Builder builder(Workflow workflow) {
-        return new Builder(WorkflowCompiler.compile(workflow));
+        return new Builder(WorkflowCompiler.compile(workflow), true);
     }
 
-    /** Starts building a node for an already compiled workflow. */
+    /** Starts building a node for an already compiled workflow, its budgets compiled in. */
     public static Builder builder(CompiledWorkflow compiled) {
-        return new Builder(compiled);
+        return new Builder(compiled, false);
     }
 
     /** The compiled workflow this node runs. */
@@ -138,16 +143,25 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      * <ul>
      *   <li>one turn at a time ({@code wf/turnActive} and the turn permit
      *       bounded by 1);</li>
-     *   <li>at most one terminal output, every node serial (its idle token
-     *       bounded by 1), and each join arrival single ({@code wf/J/from/P}
-     *       bounded by 1: no arrival stacks, so the net keeps no "latest
-     *       arrival" bookkeeping), and, with {@code maxConcurrency} K, no
-     *       run minting a permit ({@code wf/concurrency} bounded by K; that
-     *       each run takes one is the net's arcs, which
-     *       {@code WorkflowCompilerTest} pins);</li>
+     *   <li>each terminal keeps one output ("one terminal output" when the
+     *       workflow has one terminal, "T keeps one output" for each of
+     *       several), every node serial (its idle token bounded by 1), each
+     *       join arrival single ({@code wf/J/from/P} bounded by 1: a join
+     *       that compiles takes each arrival before the next can come),
+     *       each back-edge budget seeded once per
+     *       turn, one terminal run at a time when they take turns at the
+     *       output ({@code wf/outputClaim} bounded by 1), and, with
+     *       {@code maxConcurrency} K, no run minting a permit
+     *       ({@code wf/concurrency} bounded by K; that each run takes one is
+     *       the net's arcs, which {@code WorkflowCompilerTest} pins);</li>
      *   <li>deadlock freedom, and one end marker per input, when exactly
      *       {@code k} inputs arrive.</li>
      * </ul>
+     * Two terminals with an output are a run-time failure natively, so no
+     * claim says it never happens. On a cycle no budget bounds
+     * ({@link CompiledWorkflow#unbudgetedCycles()}) a turn may go round
+     * without end: the claims hold for every marking it reaches, and "one end
+     * per input" covers only the turns that end.
      * The claims are blind to priorities: what a priority orders (a join
      * firing before {@code Wf_EndTurnEmpty} may end the turn) rests on the
      * compiled arcs and priorities, pinned arc by arc in
@@ -164,29 +178,8 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         if (k < 1) {
             throw new IllegalArgumentException("k must be at least 1: " + k);
         }
-        String last = compiled.terminal().name();
-        var safety = new LinkedHashMap<String, SmtProperty>();
-        safety.put("one turn at a time", SmtProperty.placeBound(WorkflowCompiler.TURN_ACTIVE, 1));
-        safety.put("the permit never doubles", SmtProperty.placeBound(AdkColours.TURN_PERMIT, 1));
-        safety.put("one terminal output", SmtProperty.placeBound(WorkflowCompiler.terminal(last), 1));
-        for (Node node : compiled.nodes()) {
-            safety.put(node.name() + " is serial",
-                    SmtProperty.placeBound(WorkflowCompiler.idle(node.name()), 1));
-        }
-        var graph = WorkflowCompiler.graph(compiled.workflow());
-        for (Node node : compiled.nodes()) {
-            if (node.requiresAllPredecessors()) {
-                for (Node pred : graph.predecessors(node)) {
-                    safety.put(node.name() + " takes one arrival from " + pred.name(),
-                            SmtProperty.placeBound(WorkflowCompiler.from(node.name(), pred.name()), 1));
-                }
-            }
-        }
-        compiled.workflow().maxConcurrency().ifPresent(cap -> safety.put(
-                "the permits never exceed " + cap,
-                SmtProperty.placeBound(WorkflowCompiler.CONCURRENCY, cap)));
         var results = new LinkedHashMap<String, SmtVerificationResult>();
-        safety.forEach((label, property) -> results.put(label,
+        safetyClaims().forEach((label, property) -> results.put(label,
                 verifier(EnvironmentAnalysisMode.arrivals(k)).property(property).verify()));
         Place<?>[] sinks = compiled.sinks().toArray(Place<?>[]::new);
         results.put("deadlock free", verifier(EnvironmentAnalysisMode.arrivals(k, k))
@@ -199,6 +192,41 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
                         List.of(AdkColours.EVENT_OUT), k, OptionalInt.of(k)))
                 .verify());
         return results;
+    }
+
+    /** The safety claims of {@link #verify(int)}, by name, in order. */
+    private Map<String, SmtProperty> safetyClaims() {
+        var graph = compiled.graph();
+        var safety = new LinkedHashMap<String, SmtProperty>();
+        safety.put("one turn at a time", SmtProperty.placeBound(WorkflowCompiler.TURN_ACTIVE, 1));
+        safety.put("the permit never doubles", SmtProperty.placeBound(AdkColours.TURN_PERMIT, 1));
+        List<Node> terminals = graph.terminals();
+        for (Node t : terminals) {
+            safety.put(terminals.size() == 1 ? "one terminal output" : t.name() + " keeps one output",
+                    SmtProperty.placeBound(WorkflowCompiler.terminal(t.name()), 1));
+        }
+        for (Node node : compiled.nodes()) {
+            safety.put(node.name() + " is serial",
+                    SmtProperty.placeBound(WorkflowCompiler.idle(node.name()), 1));
+        }
+        for (Node node : compiled.nodes()) {
+            if (node.requiresAllPredecessors()) {
+                for (Node pred : graph.predecessors(node)) {
+                    safety.put(node.name() + " takes one arrival from " + pred.name(),
+                            SmtProperty.placeBound(WorkflowCompiler.from(node.name(), pred.name()), 1));
+                }
+            }
+        }
+        compiled.budgets().keySet().forEach(e -> safety.put("the budget of " + e + " is seeded once",
+                SmtProperty.placeBound(WorkflowCompiler.budget(e.from(), e.to()), 1)));
+        if (graph.reclaims()) {
+            safety.put("one terminal run at a time",
+                    SmtProperty.placeBound(WorkflowCompiler.OUTPUT_CLAIM, 1));
+        }
+        compiled.workflow().maxConcurrency().ifPresent(cap -> safety.put(
+                "the permits never exceed " + cap,
+                SmtProperty.placeBound(WorkflowCompiler.CONCURRENCY, cap)));
+        return safety;
     }
 
     private SmtVerifier verifier(EnvironmentAnalysisMode mode) {
@@ -217,11 +245,35 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
     /** Builds a {@link PetriWorkflow}. */
     public static final class Builder {
         private final CompiledWorkflow compiled;
+        private final boolean recompiles;
+        private final Map<CompiledWorkflow.BackEdge, Integer> budgets = new LinkedHashMap<>();
         private ExecutorService orchestrator;
         private PetriRunner.ExecutorFactory executors = PetriRunner.ExecutorFactory.bitmap();
 
-        private Builder(CompiledWorkflow compiled) {
+        private Builder(CompiledWorkflow compiled, boolean recompiles) {
             this.compiled = Objects.requireNonNull(compiled, "compiled");
+            this.recompiles = recompiles;
+        }
+
+        /**
+         * Lets a turn take the edge {@code from -> to} at most {@code k}
+         * times (ADR 0007, the Python port's {@code back_edge_budget}): one
+         * more traversal fails the turn with
+         * {@link LoopBudgetExhaustedException}. Any edge may be budgeted; on
+         * a cycle it bounds that cycle, and once every cycle is bounded
+         * ({@link CompiledWorkflow#unbudgetedCycles()} empty) {@code verify}
+         * covers every turn. Checked on {@link #build()}.
+         *
+         * @throws IllegalStateException if the builder was given a compiled
+         *                               workflow, whose budgets are compiled in
+         */
+        public Builder backEdgeBudget(String from, String to, int k) {
+            if (!recompiles) {
+                throw new IllegalStateException("a compiled workflow has its budgets: pass them to "
+                        + "WorkflowCompiler.compile(workflow, budgets)");
+            }
+            budgets.put(new CompiledWorkflow.BackEdge(from, to), k);
+            return this;
         }
 
         /** The executor every session's net runs its orchestrator loop and actions on. Required. */
@@ -245,7 +297,9 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
             if (orchestrator == null) {
                 throw new IllegalStateException("orchestratorExecutor(...) is required");
             }
-            return new PetriWorkflow(compiled, orchestrator, executors);
+            CompiledWorkflow net = budgets.isEmpty() ? compiled
+                    : WorkflowCompiler.compile(compiled.workflow(), budgets);
+            return new PetriWorkflow(net, orchestrator, executors);
         }
     }
 }

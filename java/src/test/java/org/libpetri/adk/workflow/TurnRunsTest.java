@@ -82,6 +82,21 @@ class TurnRunsTest {
         assertThat(scope.runs().run(NONE).start(Disposable::empty)).isTrue();
     }
 
+    /**
+     * An ended turn lets its runs, and the outputs they recorded, go before
+     * the next turn opens: the session's net holds nothing of it between turns.
+     */
+    @Test
+    void an_ended_turn_lets_its_outputs_go() {
+        var scope = new TurnScope();
+        scope.open(mock(Context.class));
+        var ended = scope.runs();
+        ended.recordOutput("a", "a1");
+        scope.end();
+        assertThat(scope.runs()).isNotSameInstanceAs(ended);
+        assertThat(scope.runs().latestOutput("a")).isNull();
+    }
+
     /** A cancel that lands while a run subscribes ends it, and the started child is disposed. */
     @Test
     void a_cancel_while_a_run_subscribes_disposes_the_child() {

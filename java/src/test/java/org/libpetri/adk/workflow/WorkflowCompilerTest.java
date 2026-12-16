@@ -11,7 +11,6 @@ import com.google.adk.workflow.FunctionNodes;
 import com.google.adk.workflow.JoinNode;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.NodeConfig;
-import com.google.adk.workflow.Route;
 import com.google.adk.workflow.RetryConfig;
 import com.google.adk.workflow.Start;
 import com.google.adk.workflow.Workflow;
@@ -41,16 +40,16 @@ class WorkflowCompilerTest {
         return SmtVerifier.z3Available();
     }
 
-    private static FunctionNode<String, String> fn(String name) {
+    static FunctionNode<String, String> fn(String name) {
         return FunctionNodes.of(name, String.class, String.class, (ctx, in) -> in);
     }
 
-    private static FunctionNode<String, String> fn(String name, UnaryOperator<FunctionNode.Builder<String, String>> tweak) {
+    static FunctionNode<String, String> fn(String name, UnaryOperator<FunctionNode.Builder<String, String>> tweak) {
         return tweak.apply(FunctionNodes.builder(String.class, String.class).name(name)
                 .body((ctx, in) -> in)).build();
     }
 
-    private static Workflow chain(Node... nodes) {
+    static Workflow chain(Node... nodes) {
         var b = Workflow.builder().name("wf");
         var edges = new java.util.ArrayList<Edge>();
         Node prev = Start.INSTANCE;
@@ -164,13 +163,13 @@ class WorkflowCompilerTest {
         assertThat(WorkflowCompiler.commonBranchPrefix(java.util.Arrays.asList("ab.c", "a.c"))).isNull();
     }
 
-    private static List<Place<?>> concatAll(List<Place<?>> a, List<Place<?>> b) {
+    static List<Place<?>> concatAll(List<Place<?>> a, List<Place<?>> b) {
         var out = new java.util.ArrayList<Place<?>>(a);
         out.addAll(b);
         return out;
     }
 
-    private static void assertArcs(Transition t, int priority, List<Place<?>> inputs,
+    static void assertArcs(Transition t, int priority, List<Place<?>> inputs,
                                    List<Place<?>> reads, List<Place<?>> inhibitors,
                                    List<Place<?>> resets) {
         assertThat(t.priority()).isEqualTo(priority);
@@ -185,45 +184,10 @@ class WorkflowCompilerTest {
     // -- refusals -------------------------------------------------------------
 
     /** The one refused construct of {@code workflow}. */
-    private static String refused(Workflow workflow) {
+    static String refused(Workflow workflow) {
         var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(workflow));
         assertThat(e.problems()).hasSize(1);
         return e.problems().get(0).construct();
-    }
-
-    @Test
-    void routes_are_refused() {
-        var a = fn("a");
-        var b = fn("b");
-        assertThat(refused(Workflow.builder().name("wf")
-                .edges(new Edge(Start.INSTANCE, a), new Edge(a, b, new Route.Tag("x"))).build()))
-                .isEqualTo("route");
-    }
-
-    /** A fan-out that never rejoins has several terminal nodes, and a turn takes one output. */
-    @Test
-    void several_terminal_nodes_are_refused() {
-        var a = fn("a");
-        assertThat(refused(Workflow.builder().name("wf")
-                .edges(new Edge(Start.INSTANCE, a), new Edge(a, fn("b")), new Edge(a, fn("c"))).build()))
-                .isEqualTo("terminals");
-        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
-                Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, fn("a")),
-                        new Edge(Start.INSTANCE, fn("b"))).build()));
-        assertThat(e.problems().get(0).detail()).contains("2 terminal nodes [a, b]");
-    }
-
-    @Test
-    void fan_in_to_a_node_that_is_not_a_join_is_refused() {
-        var a = fn("a");
-        var b = fn("b");
-        var c = fn("c");
-        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
-                Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a),
-                        new Edge(Start.INSTANCE, b), new Edge(a, c), new Edge(b, c)).build()));
-        assertThat(e.problems()).hasSize(1);
-        assertThat(e.problems().get(0).construct()).isEqualTo("fan-in");
-        assertThat(e.problems().get(0).detail()).isEqualTo("c has 2 predecessors and is not a JoinNode");
     }
 
     /** A node of its own that waits for every predecessor is not a {@link JoinNode}. */
@@ -251,47 +215,6 @@ class WorkflowCompilerTest {
                         new Edge(Start.INSTANCE, b), new Edge(a, custom), new Edge(b, custom)).build()));
         assertThat(e.problems().get(0).detail()).isEqualTo("j is a " + custom.getClass().getName()
                 + " that requires all predecessors, not a FunctionNode or JoinNode");
-    }
-
-    /**
-     * ADK's own graph validation refuses a cycle without a routed edge, so a
-     * cycle reaches the compiler only through a route: its nodes never come
-     * up in the topological order, so it is reported as the route and the cycle.
-     */
-    @Test
-    void a_cycle_is_refused() {
-        var a = fn("a");
-        // A node on the cycle never comes up in the topological order; its own
-        // constructs are still named.
-        var b = fn("b", t -> t.config(NodeConfig.builder().timeout(Duration.ofSeconds(1)).build()));
-        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
-                Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a), new Edge(a, b),
-                        new Edge(b, a, new Route.Tag("again"))).build()));
-        assertThat(e.problems().stream().map(WorkflowTranslationException.Problem::construct).toList())
-                .containsExactly("route", "cycle", "fan-in", "timeout").inOrder();
-    }
-
-    /**
-     * Nodes after a cycle are never ordered: the cycle is named after a node
-     * on it, and terminals after it are counted.
-     */
-    @Test
-    void a_cycle_is_named_after_a_node_on_it_and_nodes_after_it_are_checked() {
-        var a = fn("a");
-        var b = fn("b");
-        var c = fn("c");
-        var d = fn("d");
-        var f = fn("f");
-        // d's edge first, so d leads the unordered nodes; it is not on the
-        // cycle, and it has a successor.
-        var e = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
-                Workflow.builder().name("wf").edges(new Edge(b, d), new Edge(d, f), new Edge(Start.INSTANCE, a),
-                        new Edge(a, b), new Edge(b, a, new Route.Tag("again")), new Edge(b, c)).build()));
-        var cycle = e.problems().stream().filter(p -> p.construct().equals("cycle")).toList();
-        assertThat(cycle).hasSize(1);
-        assertThat(cycle.get(0).node()).isIn(List.of("a", "b"));
-        assertThat(e.problems().stream().map(WorkflowTranslationException.Problem::construct).toList())
-                .contains("terminals");
     }
 
     @Test
@@ -466,12 +389,12 @@ class WorkflowCompilerTest {
                 p -> !p.name().endsWith("/idle"))), "deadlock free", "one end per input");
     }
 
-    private static Arc.In[] inputsOf(Transition t) {
+    static Arc.In[] inputsOf(Transition t) {
         return t.inputSpecs().toArray(Arc.In[]::new);
     }
 
     /** {@code t} with the given inputs and outputs and only the reads {@code keepRead} admits. */
-    private static Transition rebuilt(Transition t, Arc.In[] inputs, Arc.Out outputs,
+    static Transition rebuilt(Transition t, Arc.In[] inputs, Arc.Out outputs,
                                       java.util.function.Predicate<Place<?>> keepRead) {
         var b = Transition.builder(t.name()).inputs(inputs).outputs(outputs)
                 .timing(t.timing()).priority(t.priority());
@@ -482,7 +405,7 @@ class WorkflowCompilerTest {
     }
 
     /** {@code compiled} with its transition {@code name} replaced by {@code change}'s. */
-    private static CompiledWorkflow mutant(CompiledWorkflow compiled, String name,
+    static CompiledWorkflow mutant(CompiledWorkflow compiled, String name,
                                            UnaryOperator<Transition> change) {
         var net = PetriNet.builder(compiled.structure().name());
         compiled.structure().places().forEach(net::place);
@@ -490,10 +413,10 @@ class WorkflowCompilerTest {
         for (Transition t : compiled.structure().transitions()) {
             net.transition(t.name().equals(name) ? change.apply(t) : t);
         }
-        return new CompiledWorkflow(compiled.workflow(), compiled.nodes(), net.build());
+        return new CompiledWorkflow(compiled.workflow(), compiled.nodes(), compiled.budgets(), net.build());
     }
 
-    private static void assertViolated(CompiledWorkflow mutant, String... claims) {
+    static void assertViolated(CompiledWorkflow mutant, String... claims) {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var results = PetriWorkflow.builder(mutant).orchestratorExecutor(executor).build().verify(2);
             for (String claim : claims) {

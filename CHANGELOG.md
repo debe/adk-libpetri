@@ -16,34 +16,51 @@ existed.
 
 ### Java
 
-- **`PetriWorkflow` (`@Experimental`, new `workflow` package): a route-free
-  ADK `Workflow` compiled into a net.** The first slices of Java's move to
-  the Python port's architecture (ADR 0014). `WorkflowCompiler.compile`
-  turns a DAG of function nodes and `JoinNode`s into the Python compiler's
-  net (same place and transition names): fan-out from START and from nodes,
-  fan-in only through a `JoinNode` (its input is each predecessor's output
-  by name, on their common branch), `Workflow.maxConcurrency`
-  (`wf/concurrency` permits) and exactly one terminal node. Every other
-  construct is refused with a `WorkflowTranslationException` naming it: any
-  node that is not a `FunctionNode` or `JoinNode` (agent nodes, nested
-  workflows, a custom node that requires all predecessors), confirmations
-  and nodes that wait for output, fan-in to a node that is not a join and
-  several terminal nodes (a turn can hand only one `useAsOutput` child its
-  output), cycles, routes, retries and timeouts (on a node or the workflow),
-  a workflow with no edge from START, and the workflow options this release
-  does not compile (an output schema, waiting for output, not rerunning on
-  resume). `PetriWorkflow` runs the net as an ADK node (`App.rootNode`, or a
+- **`PetriWorkflow` (`@Experimental`, new `workflow` package): an ADK
+  `Workflow` compiled into a net.** The first slices of Java's move to the
+  Python port's architecture (ADR 0014). `WorkflowCompiler.compile` turns a
+  graph of function nodes and `JoinNode`s into the Python compiler's net
+  (same place and transition names): fan-out and fan-in (a join's input is
+  each predecessor's output by name, on their common branch; a function node
+  with two edges in runs once per arrival), routed edges (a selection fires
+  exactly the edges ADK's `Graph` fires, DEFAULT included, and a selection
+  that fires nothing ends the branch), up to 8 terminal nodes (each keeps
+  its latest output; two with an output fail the turn with ADK's
+  `WorkflowConfigurationException`, count included), cycles with or without
+  a back-edge budget (`PetriWorkflow.Builder.backEdgeBudget(from, to, k)`,
+  ADR 0007: one traversal too many fails the turn with
+  `LoopBudgetExhaustedException` and cancels the runs in flight;
+  `CompiledWorkflow.unbudgetedCycles()` is empty exactly when every cycle
+  crosses a budget) and `Workflow.maxConcurrency` (`wf/concurrency` permits).
+  Every other construct is refused with a `WorkflowTranslationException`
+  naming it: any node that is not a `FunctionNode` or `JoinNode` (agent
+  nodes, nested workflows, a custom node that requires all predecessors),
+  confirmations and nodes that wait for output, a routed edge into a
+  `JoinNode`, a join whose arrival may come again
+  other than once for each of its runs (a kept arrival that repeats, or a
+  repeating arrival beside another taken one; ADK Java's barrier is
+  status-based, and the check is conservative), more than 10
+  route labels on one node or
+  more than 8 terminals, a budget that names no edge or is below 1, retries
+  and timeouts (on a node or the workflow), a workflow with no edge from
+  START, and the workflow options this release does not compile (an output
+  schema, waiting for output, not rerunning on resume). Terminal runs are
+  serialized: ADK lets a node delegate its output to one child at a time,
+  so they take turns at a `wf/outputClaim` token. `PetriWorkflow` runs the net as an ADK node (`App.rootNode`, or a
   child node), one long-lived net per session, and gives the native run's
   events, branches and run ids included; the first failure cancels the node
   runs in flight and starts no other, as ADK's scheduler does. `verify(k)`
   proves the net with Z3: one turn at a time, the permit never doubles, one
-  terminal output, each node serial, each join takes one arrival from each
-  predecessor, with `maxConcurrency` K the permits never exceed K, and, with
-  exactly `k` inputs, deadlock freedom and one end per input. ADK Java 2.0
-  has no public API for a child run's id, branch or routes, so the
+  output per terminal, each node serial, each join takes one arrival from
+  each predecessor, each budget seeded once, one
+  terminal run at a time when they take turns, with `maxConcurrency` K the
+  permits never exceed K, and, with exactly `k` inputs, deadlock freedom
+  and one end per input. ADK Java 2.0 has no public API for a child run's
+  id, branch or routes, nor for a second output delegation, so the
   package-private `ChildRuns` runs each node through ADK's
-  `NodeRunner.runChild` and reads them from ADK's classes through
-  reflection, for now (ADR 0014 decision 7, pinned by `AdkSeamsTest`);
+  `NodeRunner.runChild`, reads them from ADK's classes and resets the
+  caller's output state through reflection, for now (ADR 0014 decision 7,
+  pinned by `AdkSeamsTest`);
   `compile` fails naming the member if an ADK release moves one. Three known
   event differences: an input a node's port rejects records its error event
   at the workflow's path; resuming by id a finished invocation that recorded

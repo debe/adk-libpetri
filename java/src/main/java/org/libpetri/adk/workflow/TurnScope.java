@@ -44,13 +44,15 @@ final class TurnScope {
     }
 
     /**
-     * Ends the turn: its failure, once, and the turn's context let go, so a
-     * session's long-lived net does not hold the last invocation between turns.
+     * Ends the turn: its failure, once, and the turn's context and runs let
+     * go, so a session's long-lived net does not hold the last invocation or
+     * its outputs between turns. A late callback keeps its own turn's runs.
      */
     Optional<Throwable> end() {
         Throwable error = failure;
         failure = null;
         context = null;
+        runs = new TurnRuns();
         return Optional.ofNullable(error);
     }
 }

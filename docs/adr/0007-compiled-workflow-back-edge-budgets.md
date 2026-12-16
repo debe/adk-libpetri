@@ -3,7 +3,9 @@
 - **Status:** Accepted
 - **Date:** 2026-10-06
 - **Scope:** Python `0.1.0`, `from_workflow` (stable since `1.0.0`). Amends
-  design commitment 6.
+  design commitment 6. Java follows it since ADR 0014's slice 3
+  (`PetriWorkflow.Builder.backEdgeBudget`, `LoopBudgetExhaustedException`),
+  with the same names and arcs.
 
 ## Context
 
