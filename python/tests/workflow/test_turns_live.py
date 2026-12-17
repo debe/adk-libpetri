@@ -155,6 +155,67 @@ async def test_the_session_answers_after_a_cancelled_turn(
     assert await asyncio.wait_for(_turn(runner, sid, "fast-3"), 10) == "answer(fast-3)"
 
 
+@pytest.mark.parametrize("native", [True, False], ids=["native", "compiled"])
+async def test_a_child_cancelled_without_a_client_abort_releases_the_session(
+    native: bool, orchestrator: OrchestratorLoop
+) -> None:
+    async def child(node_input: Any) -> str:
+        if _text(node_input) == "cancel":
+            pending = asyncio.get_running_loop().create_future()
+            pending.cancel()
+            await pending
+        return _text(node_input)
+
+    def make() -> Workflow:
+        return Workflow(name="w", edges=[("START", child, _answer)])
+
+    runner = InMemoryRunner(node=_node(make, native, orchestrator), app_name="a")
+    sid = await _session(runner)
+    assert await asyncio.wait_for(_turn(runner, sid, "cancel"), 5) is None
+    assert await asyncio.wait_for(_turn(runner, sid, "next"), 5) == "answer(next)"
+
+
+@pytest.mark.parametrize("native", [True, False], ids=["native", "compiled"])
+async def test_a_self_cancelled_child_cancels_its_blocked_sibling(
+    native: bool, orchestrator: OrchestratorLoop
+) -> None:
+    waiting, stopped = asyncio.Event(), asyncio.Event()
+    cleaning, release = asyncio.Event(), asyncio.Event()
+
+    async def child(node_input: Any) -> str:
+        if _text(node_input) == "cancel":
+            await waiting.wait()
+            raise asyncio.CancelledError
+        return _text(node_input)
+
+    async def sibling(node_input: Any) -> None:
+        if _text(node_input) == "cancel":
+            waiting.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                stopped.set()
+
+    def make() -> Workflow:
+        return Workflow(name="w", edges=[("START", (child, sibling)), (child, _answer)])
+
+    runner = InMemoryRunner(node=_node(make, native, orchestrator), app_name="a")
+    sid = await _session(runner)
+    turn = asyncio.create_task(_turn(runner, sid, "cancel"))
+    try:
+        await asyncio.wait_for(cleaning.wait(), 5)
+        # The sibling is still in its finally block. Its node is not idle.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(turn), 0.1)
+    finally:
+        release.set()
+    assert await asyncio.wait_for(turn, 5) is None
+    assert stopped.is_set()
+    assert await asyncio.wait_for(_turn(runner, sid, "next"), 5) == "answer(next)"
+
+
 async def test_closing_the_sessions_returns_after_an_aborted_turn(
     orchestrator: OrchestratorLoop,
 ) -> None:

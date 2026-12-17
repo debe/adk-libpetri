@@ -21,11 +21,11 @@ import org.libpetri.core.Token;
  *
  * @param workflow  the compiled workflow
  * @param nodes     its nodes in topological order of the graph without its
- *                  back edges and budgeted edges (Kahn's, from START, edges
- *                  in order)
+ *                  depth-first back edges (Kahn's, from START, successors in
+ *                  edge order whether or not the edge is budgeted)
  * @param budgets   the traversals each budgeted edge allows per turn (ADR 0007)
  * @param structure the net, every transition a passthrough, its retry loops
- *                  included ({@code verify} proves it with them folded away)
+ *                  included (only the independent-arrival bounds fold them away)
  */
 @Experimental
 public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge, Integer> budgets,
@@ -77,7 +77,7 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
 
     /**
      * The marking a fresh session starts from: every node idle, the quiet
-     * token, and the {@code maxConcurrency} permits if the workflow sets one.
+     * token, the configured edge credits and any {@code maxConcurrency} permits.
      * The runner adds the turn permit.
      */
     public Map<Place<?>, List<Token<?>>> initialMarking() {
@@ -86,16 +86,26 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
             marking.put(WorkflowCompiler.idle(node.name()), List.of(Token.unit()));
         }
         marking.put(WorkflowCompiler.QUIET, List.of(Token.unit()));
+        budgets.forEach((e, k) -> marking.put(WorkflowCompiler.budget(e.from(), e.to()),
+                Collections.<Token<?>>nCopies(k, Token.unit())));
         workflow.maxConcurrency().ifPresent(k -> marking.put(WorkflowCompiler.CONCURRENCY,
                 Collections.<Token<?>>nCopies(k, Token.unit())));
         return marking;
     }
 
-    /** The places a proof may leave tokens on at rest. */
+    /**
+     * The places a proof may leave tokens on at rest: the egress, the
+     * permit, {@code wf/quiet}, each idle token, the concurrency permits and
+     * each back-edge budget, split between remaining and spent credits.
+     */
     public List<Place<?>> sinks() {
         var sinks = new ArrayList<Place<?>>(List.of(
                 AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT, WorkflowCompiler.QUIET));
         nodes.forEach(node -> sinks.add(WorkflowCompiler.idle(node.name())));
+        budgets.keySet().forEach(e -> {
+            sinks.add(WorkflowCompiler.budget(e.from(), e.to()));
+            sinks.add(WorkflowCompiler.spent(e.from(), e.to()));
+        });
         if (workflow.maxConcurrency().isPresent()) {
             sinks.add(WorkflowCompiler.CONCURRENCY);
         }

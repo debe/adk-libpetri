@@ -11,6 +11,7 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
+from google.adk import Event
 from google.adk.agents import Context
 from google.adk.events.request_input import RequestInput
 from google.adk.runners import InMemoryRunner
@@ -147,30 +148,223 @@ async def test_request_input_interrupts_and_resumes_like_adk(orchestrator) -> No
     assert _final_output(compiled) is not None
 
 
-_RESUME_RETRY = RetryConfig(max_attempts=2, initial_delay=0.01, jitter=0.0)
+def _request_calls(events: list[Any]) -> list[tuple[str, str]]:
+    return [
+        (e.node_info.path, call.id)
+        for e in events
+        for call in e.get_function_calls()
+        if call.name == "adk_request_input"
+    ]
+
+
+def _reply(answers: dict[str, str]) -> types.Content:
+    return types.Content(
+        role="user",
+        parts=[
+            part
+            for iid, answer in answers.items()
+            for part in function_response(iid, "adk_request_input", {"result": answer}).parts or []
+        ],
+    )
 
 
 def _answer(answers: dict[str, str]) -> Callable[[list[Any]], types.Content]:
     """Answer every pending ``RequestInput`` of the last turn, by interrupt id."""
 
     def turn(events: list[Any]) -> types.Content:
-        calls = [
-            call
-            for e in events
-            for call in e.get_function_calls()
-            if call.name == "adk_request_input"
-        ]
-        assert sorted(c.id for c in calls) == sorted(answers), calls
-        return types.Content(
-            role="user",
-            parts=[
-                part
-                for c in calls
-                for part in function_response(c.id, c.name, {"result": answers[c.id]}).parts  # type: ignore[union-attr]
-            ],
-        )
+        calls = _request_calls(events)
+        assert sorted(iid for _, iid in calls) == sorted(answers), calls
+        return _reply({iid: answers[iid] for _, iid in calls})
 
     return turn
+
+
+@pytest.mark.parametrize("rerun", [False, True], ids=["pass-through", "rerun"])
+@pytest.mark.parametrize("batch", ["single", "split", "corrected"])
+async def test_two_requests_from_one_run_resume_with_both_answers_like_adk(
+    orchestrator: OrchestratorLoop, rerun: bool, batch: str
+) -> None:
+    answers = {"approval": "approve", "destination": "staging"}
+    path = "root@1/review@1"
+
+    async def check(compiled: bool) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        @node(rerun_on_resume=rerun)
+        def review(ctx: Context) -> Any:
+            inputs = dict(ctx.resume_inputs)
+            calls.append((ctx.node_path, inputs))
+            if inputs.keys() == answers.keys():
+                yield inputs
+            else:
+                for iid in answers:
+                    if iid not in inputs:
+                        yield RequestInput(interrupt_id=iid, message=f"Provide {iid}")
+
+        def ship(node_input: dict[str, str]) -> str:
+            return ", ".join(f"{key}={value}" for key, value in node_input.items())
+
+        wf = Workflow(name="root", edges=[(START, review, ship)])
+        root = (
+            PetriWorkflow.from_workflow(wf, orchestrator=orchestrator, interruptible=["review"])
+            if compiled
+            else wf
+        )
+        first = {"destination": "dev" if batch == "corrected" else "staging"}
+        # Reply in reverse request order. A correction updates the value
+        # without moving the already answered id behind the new one.
+        if batch == "single":
+            replies = [_reply({**first, "approval": "approve"})]
+        else:
+            last = answers if batch == "corrected" else {"approval": "approve"}
+            replies = [_reply(first), _reply(last)]
+        result = await run(root, ["go", *replies])
+        requests = [[(path, iid) for iid in answers]]
+        attempts: list[tuple[str, dict[str, Any]]] = [(path, {})]
+        if batch != "single":
+            # ADK reruns on a partial batch only when rerun_on_resume is set.
+            requests.append([(path, "approval")] if rerun else [])
+            if rerun:
+                attempts.append((path, first))
+        if rerun:
+            attempts.append((path, answers))
+        assert [_request_calls(turn) for turn in result.turns] == [*requests, []]
+        assert all(_final_output(turn) is None for turn in result.turns[:-1])
+        assert [
+            (e.node_info.path, e.output)
+            for e in result.turns[-1]
+            if e.node_info and e.node_info.path.startswith("root@1/ship@") and e.output is not None
+        ] == [("root@1/ship@1", "destination=staging, approval=approve")]
+        assert result.final_output == "destination=staging, approval=approve"
+        assert calls == attempts
+        assert not [e.error_code for e in result.events if e.error_code]
+
+    await check(False)
+    await check(True)
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["native", "compiled"])
+async def test_a_correction_alone_can_finish_a_parked_run(
+    orchestrator: OrchestratorLoop, compiled: bool
+) -> None:
+    @node(rerun_on_resume=True)
+    def review(ctx: Context) -> Any:
+        if ctx.resume_inputs.get("destination") == "staging":
+            yield "ready"
+            return
+        for iid in ("destination", "approval"):
+            if iid not in ctx.resume_inputs:
+                yield RequestInput(interrupt_id=iid, message=f"Provide {iid}")
+
+    wf = Workflow(name="root", edges=[(START, review)])
+    root = (
+        PetriWorkflow.from_workflow(wf, orchestrator=orchestrator, interruptible=["review"])
+        if compiled
+        else wf
+    )
+    replies = [_reply({"destination": "dev"}), _reply({"destination": "staging"})]
+    result = await run(root, ["go", *replies])
+    path = "root@1/review@1"
+    assert [_request_calls(turn) for turn in result.turns] == [
+        [(path, "destination"), (path, "approval")],
+        [(path, "approval")],
+        [],
+    ]
+    assert [_final_output(turn) for turn in result.turns] == [None, None, "ready"]
+
+
+@pytest.mark.parametrize("compiled", [False, True], ids=["native", "compiled"])
+async def test_a_correction_cannot_reuse_an_approval_requested_again(
+    orchestrator: OrchestratorLoop, compiled: bool
+) -> None:
+    @node(rerun_on_resume=True)
+    def review(ctx: Context) -> Any:
+        answers = ctx.resume_inputs
+        if "destination" not in answers:
+            yield RequestInput(interrupt_id="destination", message="Where?")
+        if answers.get("destination") != "staging" or "approval" not in answers:
+            yield RequestInput(interrupt_id="approval", message="Approve?")
+        else:
+            yield answers["approval"]
+
+    wf = Workflow(name="root", edges=[(START, review)])
+    root = (
+        PetriWorkflow.from_workflow(wf, orchestrator=orchestrator, interruptible=["review"])
+        if compiled
+        else wf
+    )
+    result = await run(
+        root,
+        [
+            "go",
+            _reply({"destination": "dev", "approval": "old"}),
+            _reply({"destination": "staging"}),
+            _reply({"approval": "renewed"}),
+        ],
+    )
+    for turn in result.turns[1:3]:
+        assert _request_calls(turn) == [("root@1/review@1", "approval")]
+    assert [_final_output(turn) for turn in result.turns] == [None, None, None, "renewed"]
+
+
+async def test_resume_keeps_spent_budget_but_a_fresh_input_refunds_it(
+    orchestrator: OrchestratorLoop,
+) -> None:
+    @node(rerun_on_resume=True)
+    def step(ctx: Context, node_input: Any) -> Any:
+        previous, goal = node_input if isinstance(node_input, tuple) else (0, 0)
+        n = previous + 1
+        if n == 2:
+            if "goal" not in ctx.resume_inputs:
+                yield RequestInput(interrupt_id="goal", message="How many steps?")
+                return
+            goal = int(ctx.resume_inputs["goal"])
+        yield Event(output=(n, goal), route="done" if n == goal else "again")
+
+    def done(node_input: tuple[int, int]) -> str:
+        return f"finished at {node_input[0]}"
+
+    wf = Workflow(name="root", edges=[(START, step, {"again": step, "done": done})])
+    agent = PetriWorkflow.from_workflow(
+        wf,
+        orchestrator=orchestrator,
+        interruptible=["step"],
+        back_edge_budget={("step", "step"): 2},
+    )
+    runner = InMemoryRunner(node=agent, app_name="budget")
+    first, sid = await _run(runner, "start")
+    assert _request_calls(first) == [("root@1/step@2", "goal")]
+    assert _final_output(first) == (1, 0)
+
+    # One credit was spent before the pause. The resume can buy step 3 but not step 4.
+    resumed = []
+    with pytest.raises(LoopBudgetExhausted, match="step->step"):
+        async for e in runner.run_async(
+            user_id="u", session_id=sid, new_message=_reply({"goal": "4"})
+        ):
+            resumed.append(e)
+    assert [e.output for e in resumed if e.output is not None] == [(2, 4), (3, 4)]
+    assert resumed[-1].error_code == "LoopBudgetExhausted"
+
+    # Both credits are needed again, whether the previous invocation failed or succeeded.
+    for text in ("start over", "new request"):
+        fresh, _ = await _run(runner, text, sid)
+        assert _request_calls(fresh) == [("root@1/step@2", "goal")]
+        completed = [
+            e
+            async for e in runner.run_async(
+                user_id="u", session_id=sid, new_message=_reply({"goal": "3"})
+            )
+        ]
+        assert [e.output for e in completed if e.output is not None] == [
+            (2, 3),
+            (3, 3),
+            "finished at 3",
+        ]
+        assert not [e.error_code for e in completed if e.error_code]
+
+
+_RESUME_RETRY = RetryConfig(max_attempts=2, initial_delay=0.01, jitter=0.0)
 
 
 def _reviewer(name: str, attempts: list[tuple[str, int, str]], *, recover: bool) -> Any:

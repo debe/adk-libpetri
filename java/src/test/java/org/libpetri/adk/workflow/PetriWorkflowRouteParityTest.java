@@ -22,6 +22,7 @@ import com.google.genai.types.Part;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -33,6 +34,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.libpetri.adk.runner.SessionKey;
 
 /**
@@ -278,6 +281,27 @@ class PetriWorkflowRouteParityTest {
         assertThat(nativeTurns.get(1).paths()).contains("wf@1/t@1");
     }
 
+    /** A fallback is queued last, even if it is declared first and fails the turn. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_default_edge_waits_for_the_unconditional_sibling_under_a_cap(boolean siblingAlsoTriggersFail) {
+        var work = fn("work");
+        var sibling = fn("sibling");
+        var fail = FunctionNodes.of("fail", Object.class, String.class, (ctx, in) -> {
+            throw new IllegalArgumentException("fallback failed");
+        });
+        var edges = new ArrayList<>(List.of(new Edge(Start.INSTANCE, work),
+                new Edge(work, fail, Route.Default.INSTANCE), new Edge(work, sibling)));
+        if (siblingAlsoTriggersFail) edges.add(new Edge(sibling, fail));
+        var wf = Workflow.builder().name("wf").maxConcurrency(1).edges(edges).build();
+        var nativeTurn = outcomes(wf, "x").getFirst();
+        var actual = compiled(wf, "x").getFirst();
+        assertThat(nativeTurn.paths()).contains("wf@1/sibling@1");
+        assertThat(nativeTurn.error()).hasMessageThat().isEqualTo("fallback failed");
+        assertThat(actual.error()).isInstanceOf(nativeTurn.error().getClass());
+        assertThat(actual.traces()).containsExactlyElementsIn(nativeTurn.traces()).inOrder();
+    }
+
     /** A route with no output (P11), and a returned Event carrying an output and a route (P10). */
     @Test
     void a_route_with_no_output_and_a_routed_event_match_native() {
@@ -366,6 +390,37 @@ class PetriWorkflowRouteParityTest {
         assertThat(nativeTurns.get(0).paths()).containsAtLeast("wf@1/c@1", "wf@1/c@2");
     }
 
+    /** A join predecessor and an unrelated sibling compete for the only START permit. */
+    @Test
+    void a_capped_join_does_not_delay_its_start_predecessor_behind_a_bypass() {
+        Function<List<String>, Workflow> workflow = starts -> {
+            Function<String, FunctionNode<Object, String>> start = name ->
+                    FunctionNodes.of(name, Object.class, String.class, (ctx, in) -> {
+                        starts.add(name);
+                        return name.equals("b") ? null : name + "(" + text(in) + ")";
+                    });
+            var a = start.apply("a");
+            var b = start.apply("b");
+            var c = start.apply("c");
+            var j = JoinNode.create("j");
+            return Workflow.builder().name("wf").maxConcurrency(1).edges(new Edge(Start.INSTANCE, a),
+                    new Edge(Start.INSTANCE, b), new Edge(Start.INSTANCE, c), new Edge(a, j), new Edge(c, j),
+                    new Edge(j, fn("t"))).build();
+        };
+        var nativeStarts = new CopyOnWriteArrayList<String>();
+        var petriStarts = new CopyOnWriteArrayList<String>();
+        var nativeTurns = outcomes(workflow.apply(nativeStarts), "x");
+        var petriTurns = compiled(workflow.apply(petriStarts), "x");
+        assertSameTurns(petriTurns, nativeTurns);
+        assertThat(nativeTurns.getFirst().error()).isNull();
+        assertThat(nativeTurns.getFirst().traces().stream().filter(t -> t.path().equals("wf@1/j@1"))
+                .map(Trace::output).toList()).containsExactly(Map.of("a", "a(x)", "c", "c(x)"));
+        assertThat(nativeStarts).containsExactly("a", "b", "c");
+        assertThat(petriStarts).containsExactly("a", "b", "c");
+        assertThat(nativeStarts.getFirst()).isEqualTo("a");
+        assertThat(petriStarts.getFirst()).isEqualTo(nativeStarts.getFirst());
+    }
+
     // -- cycles ---------------------------------------------------------------
 
     /** a -> b; b routes "again" back to a twice, then "done" to t (P1). */
@@ -402,9 +457,12 @@ class PetriWorkflowRouteParityTest {
             assertThat(petriTurns.get(t).traces()).containsExactlyElementsIn(nativeTurns.get(t).traces()).inOrder();
             assertThat(petriTurns.get(t).error()).isNull();
         }
-        // t follows a node on the loop, so it may run more than once (through wf/t/newOutput); no claim token rests.
-        assertThat(restingMarking().keySet()).containsExactly(
-                "turnPermit", "wf/quiet", "wf/a/idle", "wf/b/idle", "wf/t/idle");
+        // t follows a node on the loop, so it may run more than once (through wf/t/newOutput); no claim token
+        // rests. Turn two used no traversal: both refunded credits remain available.
+        var marking = restingMarking();
+        assertThat(marking.keySet()).containsExactly(
+                "turnPermit", "wf/quiet", "wf/a/idle", "wf/b/idle", "wf/t/idle", "wf/budget/b->a");
+        assertThat((List<?>) marking.get("wf/budget/b->a")).hasSize(2);
     }
 
     /**
@@ -412,34 +470,41 @@ class PetriWorkflowRouteParityTest {
      * and Python's text, at the workflow's own path; the next turn starts
      * with the budget whole again.
      */
-    @Test
-    void a_loop_past_its_budget_fails_the_turn_and_the_next_turn_is_budgeted_afresh() {
-        var turns = new AtomicInteger();
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void a_loop_past_its_budget_fails_the_turn_and_the_next_turn_is_budgeted_afresh(int budget) {
+        var runs = new AtomicInteger();
         var a = fn("a");
-        // Turn one loops twice, one more than its budget; turn two loops once, within it.
+        // Turn one asks for one extra traversal; turn two uses the full refund and exits.
         var b = FunctionNodes.of("b", Object.class, String.class, (ctx, in) -> {
-            ctx.routes(List.of(tag(turns.getAndIncrement() <= 2 ? "again" : "done")));
+            ctx.routes(List.of(tag(runs.getAndIncrement() <= 2 * budget ? "again" : "done")));
             return "b!";
         });
         var wf = Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a), new Edge(a, b),
                 new Edge(b, a, tag("again")), new Edge(b, fn("t"), tag("done"))).build();
-        var petriTurns = compiled(PetriWorkflow.builder(wf).backEdgeBudget("b", "a", 1)
+        var petriTurns = compiled(PetriWorkflow.builder(wf).backEdgeBudget("b", "a", budget)
                 .orchestratorExecutor(executor).executorFactory(health.factory()).build(), "x", "y");
         Outcome failed = petriTurns.get(0);
         assertThat(failed.error()).isInstanceOf(LoopBudgetExhaustedException.class);
-        assertThat(failed.error()).hasMessageThat().isEqualTo("back edge b->a exhausted its budget of 1");
+        assertThat(failed.error()).hasMessageThat().isEqualTo("back edge b->a exhausted its budget of " + budget);
         var exhausted = (LoopBudgetExhaustedException) failed.error();
-        assertThat(List.of(exhausted.from(), exhausted.to(), exhausted.budget())).containsExactly("b", "a", 1);
-        assertThat(failed.paths().stream().distinct().toList())
-                .containsExactly("wf@1/a@1", "wf@1/b@1", "wf@1/a@2", "wf@1/b@2", "wf@1").inOrder();
-        assertThat(failed.traces().get(failed.traces().size() - 1).errorCode()).isNotNull();
-        // Turn two loops once on a budget seeded afresh, then b says "done".
+        assertThat(List.of(exhausted.from(), exhausted.to(), exhausted.budget())).containsExactly("b", "a", budget);
+        var paths = new ArrayList<String>();
+        for (int run = 1; run <= budget + 1; run++) {
+            paths.add("wf@1/a@" + run);
+            paths.add("wf@1/b@" + run);
+        }
+        paths.add("wf@1");
+        assertThat(failed.paths().stream().distinct().toList()).containsExactlyElementsIn(paths).inOrder();
+        assertThat(failed.traces().getLast().errorCode()).isNotNull();
+        paths.set(paths.size() - 1, "wf@1/t@1");
         assertThat(petriTurns.get(1).error()).isNull();
-        assertThat(petriTurns.get(1).paths().stream().distinct().toList()).containsExactly("wf@1/a@1",
-                "wf@1/b@1", "wf@1/a@2", "wf@1/b@2", "wf@1/t@1").inOrder();
-        // t follows a node on the loop, so it may run more than once (through wf/t/newOutput); no claim token rests.
-        assertThat(restingMarking().keySet()).containsExactly(
-                "turnPermit", "wf/quiet", "wf/a/idle", "wf/b/idle", "wf/t/idle");
+        assertThat(petriTurns.get(1).paths().stream().distinct().toList()).containsExactlyElementsIn(paths).inOrder();
+        // Nothing is refunded while the workflow rests without a new input.
+        var marking = restingMarking();
+        assertThat(marking.keySet()).containsExactly(
+                "turnPermit", "wf/quiet", "wf/a/idle", "wf/b/idle", "wf/t/idle", "wf/spent/b->a");
+        assertThat((List<?>) marking.get("wf/spent/b->a")).hasSize(budget);
     }
 
     /** A loop with no terminal: the last selection fires nothing, and the turn has no output. */

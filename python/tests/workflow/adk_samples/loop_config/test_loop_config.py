@@ -38,7 +38,7 @@ from adk_libpetri.workflow import (
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, llm_agents, msg, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, llm_agents, msg, run, run_both
 
 HERE = Path(__file__).parent
 ROOT_YAML = HERE / "root_agent.yaml"
@@ -303,6 +303,6 @@ def test_proofs(opts: dict[str, Any]) -> None:
             True,
         ),
         "route_headline runs serially: place_bound(route_headline/idle, 1)": ("safety", True),
-        "deadlock_free": ("deadlock", True),
-        "recovers from an abort: deadlock_free": ("deadlock", True),
+        **dict.fromkeys(TURN_CLAIMS, ("turn", True)),
+        **dict.fromkeys(DEADLOCK_CLAIMS, ("deadlock", True)),
     }

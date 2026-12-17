@@ -29,7 +29,7 @@ from adk_libpetri.workflow import WorkflowTranslationError, compile_workflow, ve
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, run, run_both
 from . import agent as sample
 
 RELATED = {
@@ -262,8 +262,8 @@ def test_a_parallel_worker_reading_state_compiles_as_a_legacy_read() -> None:
 def test_every_safety_claim_and_deadlock_freedom_are_proven() -> None:
     proofs = verify_workflow(compile_workflow(maker(Fakes())(), **LEGACY), k=1)
     verdicts = {p.label: p.result.verdict for p in proofs}
-    assert {p.kind for p in proofs} == {"safety", "deadlock"}
-    # 2 turn claims, aggregate's terminal output, 5 serial nodes, 2 deadlock claims.
-    assert len(verdicts) == 10
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)
+    assert len(verdicts) == 2 + 1 + 5 + len(TURN_CLAIMS) + len(DEADLOCK_CLAIMS)
     assert "aggregate keeps one output: place_bound(aggregate/terminalOutput, 1)" in verdicts
     assert all(v == "proven" for v in verdicts.values()), verdicts

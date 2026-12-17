@@ -19,7 +19,7 @@ from google.adk.workflow import Workflow
 from adk_libpetri.workflow import compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, run, run_both
 from . import agent as sample
 
 SAMPLE_INPUTS = ["go", "Hello World", "ADK workflows", "testing concurrent nodes"]
@@ -135,9 +135,10 @@ def test_every_safety_claim_and_deadlock_freedom_are_proven() -> None:
     so it holds at most one token."""
     proofs = verify_workflow(compile_workflow(make()), k=1)
     verdicts = {p.label: p.result.verdict for p in proofs}
-    assert {p.kind for p in proofs} == {"safety", "deadlock"}
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
     assert TERMINAL_CLAIM in verdicts
-    assert len(verdicts) == 9  # 2 turn claims, 1 terminal, 4 serial nodes, 2 deadlock claims
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)
+    assert len(verdicts) == 2 + 1 + 4 + len(TURN_CLAIMS) + len(DEADLOCK_CLAIMS)
     assert all(v == "proven" for v in verdicts.values()), verdicts
 
 

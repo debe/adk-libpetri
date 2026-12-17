@@ -18,8 +18,8 @@ The repo follows libpetri's multi-language layout: `java/` and `python/`
 (ADK Python 2.x, `adk_libpetri`), eventually `typescript/` and `rust/`. The
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
 an ADK 2 graph `Workflow` into a net; Java compiles graphs of function nodes
-and `JoinNode`s with routes, several terminals, cycles, and a node's retries
-and timeout so far (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
+and `JoinNode`s with routes, several terminals, cycles, a node's retries
+and timeout, and the abort family so far (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
 fixtures both ports golden-check live in `spec/`.
 
 ## Build and test commands
@@ -61,14 +61,21 @@ directory `docs/` (the TypeDoc rule in `.gitignore` would hide it).
 signature, `@experimental`); after an intended API change, regenerate it and
 review the diff.
 
-### Cross-language fixtures (`spec/fixtures/nets/`)
+### Cross-language fixtures (`spec/fixtures/`)
 
 ```bash
 cd java && ./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true
 ```
 
-Java writes them; `SpecFixturesTest` and Python's `tests/conformance` both
-golden-check them. Change a stock subnet in both ports, regenerate, commit.
+Java writes both sets; `SpecFixturesTest` golden-checks them. `nets/` holds
+each stock subnet's structure, which Python's `tests/conformance` also
+golden-checks: change a stock subnet in both ports, regenerate, commit.
+`turn-models/<shape>.txt` holds each topology-probe shape's run net with the
+turn models Java derives from it (`TurnModel`, the write also removes a gone
+shape's file); Python's `tests/workflow/test_turn_model_fixtures.py` derives
+them again from the same run net (`workflow/turn_model.py`, its own in-flight
+split) and must match arc for arc: change the turn model in both ports,
+regenerate, commit.
 
 ### Diagrams (`docs/diagrams/`)
 
@@ -153,23 +160,34 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   and `deadlineTolerance` options through `ExecutorSpec`),
   `PetriAgent` (ADK `BaseAgent` adapter, built with
   `PetriAgent.builder(...)`), `NetNodeBase` (`@Experimental`, the turn
-  logic of a net run as an ADK 2 node: turn gate, end marker, failure
-  teardown), `CallerContent` (package-private: the caller-content checks
-  `PetriAgent` and the live bridge share), `SessionExecutorRegistry` (lazy
+  logic of a net run as an ADK 2 node: turn gate, end marker, the abort of
+  a disposed turn, failure teardown), `CallerContent` (package-private: the
+  caller-content checks `PetriAgent` and the live bridge share),
+  `TurnSignals` (package-private: shared abort signalling;
+  `NetNodeBase` waits strictly for an accepted signal, `PetriAgent` keeps
+  its bounded wait), `SessionExecutorRegistry` (lazy
   per-session executor map), `SessionCheckpointStore`
   (`@Experimental` drain-then-save on teardown / `resumeFrom`
   checkpoints) and `SessionKey`.
 - **`workflow/`** (`@Experimental`, graphs of function nodes and
-  `JoinNode`s with routes, several terminals, cycles, and a node's retries
-  as a loop in the net, ADR 0014):
+  `JoinNode`s with routes, several terminals, cycles, a node's retries
+  as a loop in the net, and Python's abort family; accepted aborts drop
+  pending retries without waiting out their backoffs, ADR 0014):
   `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
   compiler's names; every other construct refused with a
   `WorkflowTranslationException` naming it), `CompiledWorkflow` (with its
   back-edge budgets and `unbudgetedCycles()`), `PetriWorkflow` (a
   `NetNodeBase` that runs the net as an ADK node, plus `verify(k)` and
   `Builder.backEdgeBudget`), `LoopBudgetExhaustedException`, and the
-  package-private `TurnScope`, `TurnRuns` (one turn's runs in flight and
-  whether it is failing, new per turn), `ChildRuns` (a child run's id,
+  package-private `TurnModel` (the turn model the turn claims of
+  `verify(k)` are proved on: the run net with each turn-scoped place and
+  transition copied per epoch, a client that sends inputs and aborts as
+  `NetNodeBase` does, libpetri's in-flight split and single-use monitors;
+  `WorkflowTopologyProbeTest` requires one violating witness per normalized
+  compiler rule at `k=2`, covering transitions, inputs, outputs including
+  XOR alternatives, reads, inhibitors and resets), `TurnScope`, `TurnRuns`
+  (one turn's runs in flight and whether it is failing or aborted),
+  `ChildRuns` (a child run's id,
   branch and routes, each terminal's claim of the caller's output and the
   turn's output written as ADK's scheduler writes it) and `NodeAttempts`
   (a node's attempts: ADK's retry decision and delay, the attempt count and
@@ -184,8 +202,10 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   `Router`, `ToolDispatch`, `TransferRouter` and `PersistState` each
   alone via `SubnetDef.verify` with `arrivals(k, k)`, and the composed
   `LlmAgent` and `StreamingLlmAgent` as whole nets. Budget
-  bounds are stated in seeds (libpetri models an N-permit seed as one
-  token).
+  bounds for stock reasks are stated in seeds (libpetri models an
+  N-permit seed as one token). Compiled edges count real credits: seed K
+  initially, debit from remaining to spent on traversal, and refund only
+  for a queued fresh input before it starts (ADR 0007).
 - **Test support**: `ManualClock` (`src/test/.../adk/`) is a
   thread-safe virtual clock for libpetri's `ExecutionEnvironment`;
   `settle(action)` makes timed tests deterministic. Prefer it to
@@ -352,6 +372,15 @@ structural changes. Python-specific rules:
   of our own. `net/report.py` and `net/graph.py` are the data the CLI and
   the graph route share; change output there, not in each caller. A UI
   change needs a real-browser check (ADR 0009's re-check list).
+- **Turn claims** (`workflow/turn_model.py`, Java's `TurnModel`):
+  `verify_workflow` checks the unfolded run net, including each firing's
+  prerequisites and complete declared outcome. By default it checks
+  deadlock freedom, abort recovery and aggregate accounting at rest, with
+  resume batches only for interruptible workflows. Base safety and route
+  coverage instead use the retry-folded net with independent arrivals.
+  A new transition needs a role in `compiler.turn_roles`;
+  `tests/workflow/test_topology_probe.py` requires a violating witness per
+  normalized compiler rule, as in Java.
 - **`_net_node.py`** (`NetNodeBase`) holds the turn and per-session runner
   logic both `PetriWorkflow` and `PetriNet` subclass; change it once.
 - **A compiled workflow is a `BaseNode`** (`PetriWorkflow`), not a

@@ -36,7 +36,7 @@ from adk_libpetri.workflow import compile_workflow, verify_workflow
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, run, run_both
 
 # From tests/flower.json (events e-3..e-6).
 H1 = "A World of Petals"
@@ -209,14 +209,13 @@ def test_proofs() -> None:
         "permit never doubles: place_bound(turnPermit, 1)",
         "orchestrate keeps one output: place_bound(orchestrate/terminalOutput, 1)",
         "orchestrate runs serially: place_bound(orchestrate/idle, 1)",
-        "deadlock_free",
-        "recovers from an abort: deadlock_free",
+        *TURN_CLAIMS,
+        *DEADLOCK_CLAIMS,
     }
     # Proven of the one-transition net. The while-True loop inside the
-    # transition is not modelled, so deadlock_free says nothing about it.
+    # transition is not modelled, so the deadlock claims say nothing about it.
     assert all(p.proven for p in proofs.values()), {k: p.result.verdict for k, p in proofs.items()}
-    assert proofs["deadlock_free"].kind == "deadlock"
-    assert proofs["recovers from an abort: deadlock_free"].kind == "deadlock"
-    assert {p.kind for label, p in proofs.items() if not label.endswith("deadlock_free")} == {
-        "safety"
-    }
+    assert {proofs[c].kind for c in DEADLOCK_CLAIMS} == {"deadlock"}
+    assert {proofs[c].kind for c in TURN_CLAIMS} == {"turn"}
+    others = set(proofs) - set(TURN_CLAIMS) - set(DEADLOCK_CLAIMS)
+    assert {proofs[label].kind for label in others} == {"safety"}

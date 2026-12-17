@@ -64,19 +64,17 @@ def _turn_end_places(runner: PetriRunner) -> tuple[str, ...]:
     )
 
 
-async def _consumed(runner: PetriRunner, places: tuple[str, ...]) -> None:
+async def _consumed(runner: PetriRunner, places: tuple[str, ...], *, strict: bool = False) -> None:
     """Return once the turn-end signals sent so far are taken by the net.
 
     The session's next turn is admitted when this one's ``run_turn`` ends.
     Its input must not meet this turn's abort still on its place: an abort
     that finds an input waiting and no turn in flight is that input's own,
-    and withdraws it (the stock ``LlmAgent``, compiled workflows). So the turn
-    waits until each signal place it uses is empty again, which every net
-    that consumes one does at once (abort and failure transitions outrank
-    every step). A place nothing consumes is only waited on until the signal
+    and cancels it. A place nothing consumes is only waited on until the signal
     is in the marking (libpetri answers a snapshot after every inject before
-    it). Bounded: a closed runner or a stuck orchestrator must not keep the
-    session's turns waiting.
+    it). A compiled workflow always has a consumer and reuses its invocation
+    scope, so it must see the signal taken. A custom net may have only a
+    conditional consumer: retain the bounded wait for it.
     """
     spec = runner.spec
     watched = (
@@ -98,15 +96,15 @@ async def _consumed(runner: PetriRunner, places: tuple[str, ...]) -> None:
     # a snapshot half-way. A cancel does not cut the wait short either: ADK
     # cancels an aborted invocation's task right after its abort signal, and the
     # session's next turn must still find this turn's signals taken. The cancel
-    # is passed on once the wait ends, within its bound.
+    # is passed on once the wait ends.
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _DEPOSIT_S
     poll = asyncio.ensure_future(settle())
     cancelled = False
     try:
         while not poll.done():
-            remaining = deadline - loop.time()
-            if remaining <= 0:
+            remaining = None if strict else deadline - loop.time()
+            if remaining is not None and remaining <= 0:
                 log.debug("turn-end signals not confirmed consumed within %ss", _DEPOSIT_S)
                 break
             try:
@@ -294,6 +292,7 @@ async def run_turn(
     egress: HotStream[Any] | None = None,
     relay: Callable[[Any], bool] | None = None,
     before_abort: Callable[[], Awaitable[None] | None] | None = None,
+    strict_abort: bool = False,
 ) -> AsyncGenerator[Any, None]:
     """The first of (terminal event, failure, abort) settles the turn.
 
@@ -407,6 +406,6 @@ async def run_turn(
         await events.aclose()
         await failures.aclose()
         if aborted or failed:
-            await _consumed(runner, _turn_end_places(runner))
+            await _consumed(runner, _turn_end_places(runner), strict=strict_abort)
         if cancelled:
             raise asyncio.CancelledError

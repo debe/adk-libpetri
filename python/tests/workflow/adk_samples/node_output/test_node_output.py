@@ -17,7 +17,7 @@ from adk_libpetri.workflow import compile_workflow, verify_workflow
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, llm_agents, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, llm_agents, run, run_both
 
 TOPIC = {
     "title": "The Impulse to Go: Decoding Humanity's Perpetual Motion",
@@ -176,12 +176,13 @@ def test_every_workflow_claim_is_proven() -> None:
         "consume_pydantic_output keeps one output: "
         "place_bound(consume_pydantic_output/terminalOutput, 1)",
         *(f"{n} runs serially: place_bound({n}/idle, 1)" for n in nodes),
-        "deadlock_free",
-        "recovers from an abort: deadlock_free",
+        *TURN_CLAIMS,
+        *DEADLOCK_CLAIMS,
     }
     assert {label for label, p in proofs.items() if not p.proven} == set()
     assert {label for label, p in proofs.items() if p.kind != "safety"} == {
-        "deadlock_free",
-        "recovers from an abort: deadlock_free",
+        *TURN_CLAIMS,
+        *DEADLOCK_CLAIMS,
     }
-    assert proofs["deadlock_free"].kind == "deadlock"
+    assert {proofs[c].kind for c in DEADLOCK_CLAIMS} == {"deadlock"}
+    assert {proofs[c].kind for c in TURN_CLAIMS} == {"turn"}

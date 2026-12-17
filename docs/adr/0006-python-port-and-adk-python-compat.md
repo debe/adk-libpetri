@@ -154,8 +154,10 @@ compiled) and must be re-read in `workflow/_workflow.py` and `_graph.py`:
   `_descendants`). The net reads those kept arrivals instead of consuming
   them, unless START is the join's only predecessor. ADK keeps the arrivals
   as a set with each predecessor's latest output, which the net matches with
-  a priority `Wf_J_Latest_P` per predecessor, and drops arrivals still
-  waiting when the run ends, which the turn ends reset
+  one slot per predecessor. `Wf_J_Arrive_P` fills an empty slot and
+  `Wf_J_Latest_P` replaces a filled one only while the join is incomplete.
+  Once the set is complete, a repeat waits for the next firing.
+  Arrivals left over when a run ends drain before the next run
   (`tests/workflow/test_adk_2_13_parity.py`, `test_adk_2_14_parity.py`);
 - a parallel worker's `retry_config` applies to each item (2.14):
   `_ParallelWorker` moves it onto the item node (in `__init__` and in

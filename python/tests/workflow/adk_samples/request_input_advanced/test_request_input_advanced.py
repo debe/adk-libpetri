@@ -29,7 +29,16 @@ from adk_libpetri.workflow import (
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, function_response, llm_agents, msg, run, run_both
+from .._harness import (
+    DEADLOCK_CLAIMS,
+    TURN_CLAIMS,
+    Run,
+    function_response,
+    llm_agents,
+    msg,
+    run,
+    run_both,
+)
 from . import agent
 
 TRACES = Path(__file__).parent / "traces"
@@ -263,14 +272,13 @@ def test_report_lists_what_is_approximated() -> None:
 def test_proofs() -> None:
     cw = compile_workflow(Factory([])(), **OPTS)
     proofs = verify_workflow(cw, k=1)
-    suffix = " [on the match-free over-approximation]"
-    assert all(p.label.endswith(suffix) for p in proofs)
-    assert {p.kind for p in proofs} == {"safety"}  # interruptible: no deadlock claim
-    verdicts = {p.label.removesuffix(suffix): p.result.verdict for p in proofs}
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
+    verdicts = {p.label: p.result.verdict for p in proofs}
     assert set(verdicts.values()) == {"proven"}, verdicts
     assert (
         "process_decision keeps one output: place_bound(process_decision/terminalOutput, 1)"
         in verdicts
     )
     assert not any("terminalConflict" in label for label in verdicts)
-    assert len(verdicts) == 2 + 1 + 3  # turn/permit, one terminal, three nodes
+    assert len(verdicts) == 2 + 1 + 3 + len(TURN_CLAIMS) + len(DEADLOCK_CLAIMS)
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)

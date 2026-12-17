@@ -21,7 +21,15 @@ from adk_libpetri.workflow import WorkflowTranslationError, compile_workflow, ve
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, function_response, llm_agents, run, run_both
+from .._harness import (
+    DEADLOCK_CLAIMS,
+    TURN_CLAIMS,
+    Run,
+    function_response,
+    llm_agents,
+    run,
+    run_both,
+)
 from . import agent
 
 TRACES = Path(__file__).parent / "traces"
@@ -262,12 +270,11 @@ def test_report_lists_what_is_approximated() -> None:
 def test_proofs() -> None:
     cw = compile_workflow(Factory([])(), **OPTS)
     proofs = verify_workflow(cw, k=1)
-    suffix = " [on the match-free over-approximation]"
-    assert all(p.label.endswith(suffix) for p in proofs)
-    assert not any(p.kind == "deadlock" for p in proofs)  # interruptible
     by_kind: dict[str, dict[str, str]] = {}
     for p in proofs:
-        by_kind.setdefault(p.kind, {})[p.label.removesuffix(suffix)] = p.result.verdict
+        by_kind.setdefault(p.kind, {})[p.label] = p.result.verdict
+    assert by_kind["turn"] == dict.fromkeys(TURN_CLAIMS, "proven")
+    assert by_kind["deadlock"] == dict.fromkeys(DEADLOCK_CLAIMS, "proven")
     # The lint: the routes come from ctx.resume_inputs, which the net cannot see.
     assert by_kind["route coverage"] == {
         "route coverage: unreachable(['wf/human_review/unmatched'])": "violated"
@@ -277,7 +284,7 @@ def test_proofs() -> None:
     assert "send_email keeps one output: place_bound(send_email/terminalOutput, 1)" in safety
     assert "reject_email keeps one output: place_bound(reject_email/terminalOutput, 1)" in safety
     assert (
-        "at most one terminal node outputs (ADK raises otherwise): unreachable(terminalConflict)"
-        in safety
+        "at most one retained terminal output at ordinary finalization: "
+        "unreachable(terminalConflict)" in safety
     )
     assert len(safety) == 2 + 2 + 1 + 5  # turn/permit, 2 terminals, conflict, 5 nodes

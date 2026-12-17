@@ -15,6 +15,7 @@ from typing import Any
 from google.adk import Event
 from google.adk.workflow import JoinNode, Workflow
 
+from adk_libpetri import OrchestratorLoop
 from adk_libpetri.workflow import PetriWorkflow
 
 from .adk_samples._harness import Run, run, run_both
@@ -96,29 +97,85 @@ def join_in_loop() -> Workflow:
     )
 
 
-def latest_again_at_join(r: Run) -> tuple[Any, Any]:
-    """The join's input for ``again``, and ``again``'s latest output before the join ran."""
-    latest = None
+def complete_sets(r: Run, left: str, right: str) -> list[dict[str, Any]]:
+    """With one node slot and one output per predecessor, their output order is completion order."""
+    complete: list[dict[str, Any]] = []
+    pending: dict[str, Any] = {}
     for _, path, output, _ in rows(r):
-        if path.startswith("root@1/again@"):
-            latest = output
-        if path.startswith("root@1/j@"):
-            return output["again"], latest
-    raise AssertionError("the join never ran")
+        name = (path or "").rpartition("/")[2].partition("@")[0]
+        if name in (left, right):
+            pending[name] = output
+            if len(pending) == 2:
+                complete.append(pending)
+                pending = {}
+    return complete
 
 
-async def test_a_join_takes_each_predecessors_latest_arrival(orchestrator) -> None:  # type: ignore[no-untyped-def]
+def join_outputs(r: Run) -> list[tuple[str, Any]]:
+    return [
+        (path, output) for _, path, output, _ in rows(r) if (path or "").startswith("root@1/j@")
+    ]
+
+
+async def test_a_join_takes_the_latest_arrivals_when_the_set_completes(
+    orchestrator: OrchestratorLoop,
+) -> None:
     native, petri, _ = await run_both(
         join_in_loop, ["go"], orchestrator, back_edge_budget={("again", "a"): 3}
     )
-    # In both, j fires once, on again's latest arrival and b's; an arrival
-    # after it fired is left over when the run ends, which ends the turn.
-    # Which again run is the latest differs: sibling runs interleave in
-    # completion order in the net (the report's "fan-out order").
+    # The sibling order may differ, so use each run's own completions, not the
+    # predecessor outputs at the point when j eventually gets to run.
     for r in (native, petri):
-        assert [p for _, p, *_ in rows(r) if p.startswith("root@1/j@")] == ["root@1/j@1"]
-        took, latest = latest_again_at_join(r)
-        assert took == latest
-    assert latest_again_at_join(native) == (2, 2)
+        [expected] = complete_sets(r, "again", "b")
+        assert join_outputs(r) == [("root@1/j@1", expected)]
+        assert not [e.error_code for e in r.events if e.error_code]
+    assert join_outputs(native) == [("root@1/j@1", {"again": 2, "b": "b"})]
     assert {p for _, p, *_ in rows(petri)} == {p for _, p, *_ in rows(native)}
-    assert [e.error_code for e in petri.events if e.error_code] == []
+
+
+def join_with_queued_repeats() -> Workflow:
+    """Each b completes a set, but also queues the next a ahead of that join."""
+    count = 0
+
+    def a(node_input: Any) -> Event:
+        nonlocal count
+        count += 1
+        return Event(output=count, route={1: "repeat", 2: "send", 3: "send", 4: "done"}[count])
+
+    def b(node_input: int) -> str:
+        return f"b after {node_input}"
+
+    def joined(node_input: dict[str, Any]) -> dict[str, Any]:
+        return node_input
+
+    j = JoinNode(name="j")
+    return Workflow(
+        name="root",
+        edges=[
+            ("START", a),
+            (a, {"repeat": a, "send": b}),
+            (b, a),  # native FIFO and the net's join bookkeeping both give a the slot first
+            ((a, b), j),
+            (j, joined),
+        ],
+        max_concurrency=1,
+    )
+
+
+async def test_a_completed_join_set_survives_a_later_arrival(
+    orchestrator: OrchestratorLoop,
+) -> None:
+    native, petri, _ = await run_both(
+        join_with_queued_repeats,
+        ["go"],
+        orchestrator,
+        back_edge_budget={("a", "a"): 1, ("a", "b"): 2},
+    )
+    sets = [{"a": 2, "b": "b after 2"}, {"a": 3, "b": "b after 3"}]
+    for r in (native, petri):
+        paths = [p for _, p, *_ in rows(r)]
+        assert paths.index("root@1/b@1") < paths.index("root@1/a@3") < paths.index("root@1/j@1")
+        assert complete_sets(r, "a", "b") == sets
+        assert join_outputs(r) == [("root@1/j@1", sets[0]), ("root@1/j@2", sets[1])]
+        assert r.final_output == sets[-1]
+        assert not [e.error_code for e in r.events if e.error_code]

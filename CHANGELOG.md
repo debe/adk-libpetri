@@ -28,8 +28,9 @@ existed.
   its latest output; two with an output fail the turn with ADK's
   `WorkflowConfigurationException`, count included), cycles with or without
   a back-edge budget (`PetriWorkflow.Builder.backEdgeBudget(from, to, k)`,
-  ADR 0007: one traversal too many fails the turn with
-  `LoopBudgetExhaustedException` and cancels the runs in flight;
+  ADR 0007: a fresh input gets the full allowance; one traversal too many
+  fails the turn with `LoopBudgetExhaustedException` and cancels the runs
+  in flight;
   `CompiledWorkflow.unbudgetedCycles()` is empty exactly when every cycle
   crosses a budget), `Workflow.maxConcurrency` (`wf/concurrency` permits),
   and a node's retry policy and timeout. A retry is a loop in the net, as in
@@ -40,6 +41,18 @@ existed.
   fixed at 0.5, the middle of the jitter range for a jitter of at most 1),
   `ctx.attemptCount()` counts up, and a sibling's failure
   cancels a node waiting to retry, as natively. Up to 8 attempts per node.
+  The net has the Python port's abort family (`Wf_AbortTurn`,
+  `Wf_DropAbort`, `Wf_DropStale_*`, `Wf_N_DropRetry_*`, and
+  `Wf_N_HandBack_Failed`/`_Aborted` for a cancelled run): a turn whose
+  `Flowable` is disposed before its end signals `TURN_ABORT`. When
+  accepted, the abort stops new work from starting, cancels runs in
+  flight, and drops a pending retry without waiting out its backoff.
+  The adapter waits for the net to take the signal before admitting the
+  next turn. It retires the runner on an indeterminate send or acknowledgement.
+  A ready join blocks normal ends, not failure or abort. Under a concurrency
+  cap, new runs wait for edge and join deliveries to finish before competing
+  for permits. Ties follow static order (DEFAULT last), which can differ
+  from ADK's queue when routes or repeated triggers change the order.
   Every other construct is refused with a `WorkflowTranslationException`
   naming it: any node that is not a `FunctionNode` or `JoinNode` (agent
   nodes, nested workflows, a custom node that requires all predecessors),
@@ -48,7 +61,8 @@ existed.
   of its runs (a kept arrival that repeats, or a repeating arrival beside
   another taken one; ADK Java's barrier is status-based, and the check is
   conservative), more than 10 route labels on one node or more than 8
-  terminals, a budget that names no edge or is below 1, the workflow's own
+  terminals, a budget that names no edge or is below 1, a budget or concurrency
+  cap of `Integer.MAX_VALUE`, the workflow's own
   retry policy and timeout (ADK does not retry a failure passed on from a
   child run, so the compiled workflow would not retry its nodes' own failures,
   and a compiled turn is not timed as the native one), a workflow with no
@@ -65,13 +79,18 @@ existed.
   child node), one long-lived net per session, and gives the native run's
   events, branches and run ids included; the first failure cancels the node
   runs in flight and starts no other, as ADK's scheduler does. `verify(k)`
-  proves the net with Z3: one turn at a time, the permit never doubles, one
-  output per terminal, each node serial, each join takes one arrival from
-  each predecessor, each budget seeded once, with `maxConcurrency` K the
-  permits never exceed K, and, with exactly `k` inputs, deadlock freedom
-  and one end per input, on the net with its retry loops folded away (the
-  run net gets the same verdicts, checked at k = 1 and 2 on sample
-  workflows; the fold argument is in `PetriWorkflow.verify`). ADK Java 2.0 has no public API for a
+  checks base safety bounds with independent inputs and aborts on the
+  retry-folded net. The turn model keeps retries and sequences the client:
+  it checks that turns stay separate, aborts reach only their own turns,
+  live work is not lost or started too late, the right end fires when
+  ready, resources stay bounded, and each firing consumes its prerequisites
+  and delivers its complete outcome. It also checks deadlock freedom and
+  recovery from abort, and counts all outcomes at rest without asserting
+  termination. `WorkflowTopologyProbeTest` requires one violating witness
+  per normalized compiler rule at `k=2`, covering transitions, inputs,
+  outputs (including XOR alternatives), reads, inhibitors and resets.
+  Python derives matching turn models from the Java fixture run nets.
+  ADK Java 2.0 has no public API for a
   child run's id, branch or routes, a second output delegation, a node's
   attempts or its retry decision, so the package-private `ChildRuns` and
   `NodeAttempts` run each node through ADK's `NodeRunner.startChild`,
@@ -80,8 +99,8 @@ existed.
   each member's types (ADR 0014 decision 7, pinned by `AdkSeamsTest`);
   `compile` fails naming the member if an ADK release moves one or
   changes its type (the retry members only for a workflow with a node
-  that retries). Three known
-  event differences: an input a node's port rejects records its error event
+  that retries). Three other event differences: an input a node's port
+  rejects records its error event
   at the workflow's path (under a retry the net retries it silently: an
   attempt it retries leaves no event, and a turn the rejection fails sends
   one error event at the workflow's path, where natively each rejected
@@ -94,15 +113,13 @@ existed.
   difference: ADK decodes a node's input in the caller as it starts the
   child, so the node's timeout does not bound the decoding, where natively
   it does (a decoding slower than the timeout fails the node natively; the
-  compiled node answers). A disposed turn's net waits out a pending backoff
-  before the session's next turn, and the next attempt starts nothing. A
-  session-end `close(key)` or `close()` waits until the net is quiescent:
-  made while a node of a running turn waits to retry, it waits for the
-  rest of the turn (the node's remaining attempts and backoffs, and the
-  nodes after it, run after the session ended); made after the turn was
-  disposed, it waits only for the pending backoff. Under ADK's default
-  retry policy the backoffs add up to at most 15 s; only more attempts or
-  longer delays wait longer (no abort family yet). A resume by
+  compiled node answers). A session-end `close(key)` or `close()` waits
+  until the net is quiescent: made while a node of a running turn waits to
+  retry, it serves the turn to its end (the node's remaining attempts and
+  backoffs, and the nodes after it, run after the session ended), as
+  `PetriAgent`'s close does. After an accepted abort, it still drains
+  cleanup but does not wait out the cancelled backoff. A close already
+  draining can refuse the signal. A resume by
   invocation id of an invocation in which the node already ran
   (its session holds the node's events from it: a failed turn, or a finished
   one with no output) is refused on every attempt in that call; reruns
@@ -116,8 +133,8 @@ existed.
   a `ResumabilityConfig` are refused too. A transition failure, during a
   turn or between turns, discards the session's net and fails the turn open
   when it comes; the next turn runs on a new net. `runner/NetNodeBase` holds
-  the turn logic (turn gate, end marker, failure teardown) a later net node
-  reuses. `PetriWorkflow.Builder.executorFactory` picks the libpetri
+  the turn logic (turn gate, end marker, the abort of a disposed turn,
+  failure teardown) a later net node reuses. `PetriWorkflow.Builder.executorFactory` picks the libpetri
   executor each session's net runs on (default `bitmap()`), as
   `PetriRunner.Builder.executorFactory` does.
 - **A session's turns wait for each other.** `PetriAgent` admits one turn
@@ -520,6 +537,38 @@ existed.
 
 ### Python
 
+- **A compiled workflow settles an abort before admitting the next turn.**
+  Pending aborts block new work, and abort waits for bookkeeping already
+  in flight so no late result can reach the next turn. A queued input or
+  resume starts and is then aborted before node work; a stray abort on
+  an idle net is dropped. An accepted signal has no timeout that could
+  release the next turn early. A self-cancelling child cancels the other
+  in-flight runs so a blocked sibling cannot hold the session open.
+  Stock `PetriAgent` behavior is unchanged.
+- **A fresh workflow input restores its edge allowance.** Each traversal
+  moves one initial credit from remaining to spent; fresh input waits for
+  refunds. Resuming after `RequestInput` keeps the remaining allowance.
+  Spent credits count as state for the registry's idle eviction policy.
+- **`verify_workflow` checks the workflow with retries intact.** Its new
+  `turn` claims check that turns stay separate, an abort ends only its own
+  turn, no live work is dropped, no work starts after failure or abort,
+  and the right end fires only when the work is done. They also check the
+  prerequisites of joins and budgeted edges, the run's resource bounds,
+  and whether each firing consumes its prerequisites and delivers its
+  complete outcome. Deadlock and abort recovery checks now include
+  interruptible workflows, with aggregate outcome accounting at rest, not
+  a termination claim. The safety and route checks still use the folded
+  retry net with independent arrivals.
+- **A resume processes the whole batch of answers before waiting again.**
+  A partial reply or a correction alone reruns a node with `rerun_on_resume`;
+  it must request missing answers again. Asking again replaces any earlier
+  answer with a pending request. Without rerun, the net collects replies
+  in response order and waits for the rest. A partial join survives a waiting end;
+  a ready join blocks normal and waiting ends, not failure or abort.
+  Competing predecessors share a FIFO in order of arrival at the join,
+  after any budgeted edge has spent its credit.
+  A repeat can update its slot while the set is incomplete; after that it
+  queues for the next firing.
 - **google-adk 2.16.1.** Requires `google-adk~=2.16.1`, with the same
   dependency ranges as 2.16.0. None of the port's seams moved. 2.16.1
   handles Gemini 4 and later Live models the way it handles Gemini 3 Live

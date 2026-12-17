@@ -439,7 +439,6 @@ def test_check_compiles_a_petri_workflow_yaml() -> None:
     assert out.startswith(f"OK {path}: PetriWorkflow 'root_agent': ")
     report = json.loads(run("check", "--json", str(path))[1])
     assert report["net"]["kind"] == "PetriWorkflow"
-    assert report["net"]["claims"] == 9
 
 
 @requires_z3
@@ -450,16 +449,19 @@ def test_verify_runs_a_petri_workflows_claims() -> None:
     code, text = run("verify", path)
     # The loop sample exits through a route with no edge: the route-coverage lint.
     assert code == 1
-    assert "8 proven, 1 violated, 0 unknown" in text
     assert "VIOLATED route coverage: " in text
     report = json.loads(run("verify", "--json", "--k", "2", path)[1])
     assert report["nets"] == ["root_agent"]
+    checked = json.loads(run("check", "--json", path)[1])
+    assert checked["net"]["claims"] == len(report["claims"])
+    assert f"{len(report['claims']) - 1} proven, 1 violated, 0 unknown" in text
+    assert {c["kind"] for c in report["claims"]} == {"safety", "turn", "deadlock", "route coverage"}
     assert [c["label"] for c in report["claims"]] == [
         p.label for p in load_net_node(path).verify(2)
     ]
     assert {c["scope"] for c in report["claims"]} >= {
         "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment",
-        "userIn: exactly 2 arrival(s)",
+        "2 input(s), each sent after the previous answer or taken abort",
     }
 
 

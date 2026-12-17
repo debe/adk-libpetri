@@ -45,6 +45,16 @@ final class TurnScope {
     }
 
     /**
+     * The turn is aborted ({@code Wf_AbortTurn}: its caller has gone): its
+     * runs in flight are cancelled and no run of it starts after this, so
+     * each hands back only its idle token, as ADK's cancel of a disposed
+     * run sends nothing on. The turn's outcome is still read once.
+     */
+    void abort() {
+        runs.failTurn();
+    }
+
+    /**
      * Gives the open turn's workflow node its output, or none, as the turn
      * ends ({@link ChildRuns#finishTurn}); with no turn open, nothing.
      */

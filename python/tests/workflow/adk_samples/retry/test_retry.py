@@ -28,7 +28,7 @@ from google.adk.workflow import RetryConfig, Workflow
 from adk_libpetri.workflow import PetriWorkflow, compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, msg, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, msg, run, run_both
 from . import agent
 
 TRACE_RANDOM = [0.5, 0.5, 0.8]
@@ -155,9 +155,12 @@ def test_report() -> None:
     # The retry is in the net: one retry transition, one timed backoff per attempt.
     assert {"Wf_get_weather_Retry", *(f"Wf_get_weather_Backoff{i}" for i in range(1, 5))} <= names
     assert cw.spec.transition("Wf_get_weather_Backoff3").timing.earliest_ms == 4000
-    # The proofs see the loop folded into the run.
+    # The proofs see the loop folded into the run (a cancelled run is handed
+    # back by the net, in either net).
     assert {n for n in cw.verification_spec.transition_names if "get_weather" in n} == {
         "Wf_get_weather_Run",
+        "Wf_get_weather_HandBack_Failed",
+        "Wf_get_weather_HandBack_Aborted",
         "Wf_DropStale_wf_get_weather_trigger",
     }
 
@@ -168,10 +171,10 @@ def test_every_safety_claim_and_deadlock_freedom_is_proven() -> None:
     cw = compile_workflow(maker(TRACE_RANDOM)())
     proofs = verify_workflow(cw, k=1)
     verdicts = {p.label: p.result.verdict for p in proofs}
-    assert {p.kind for p in proofs} == {"safety", "deadlock"}
-    assert "deadlock_free" in verdicts
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)
     assert (
         "report_weather keeps one output: place_bound(report_weather/terminalOutput, 1)" in verdicts
     )
-    assert len(verdicts) == 3 + 2 + 2
+    assert len(verdicts) == 3 + 2 + len(TURN_CLAIMS) + len(DEADLOCK_CLAIMS)
     assert all(v == "proven" for v in verdicts.values()), verdicts

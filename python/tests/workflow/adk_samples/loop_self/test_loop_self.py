@@ -29,7 +29,7 @@ from adk_libpetri.workflow import (
 )
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, msg, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, msg, run, run_both
 from . import agent as sample
 
 SELF_EDGE = ("guess_number", "guess_number")
@@ -270,10 +270,8 @@ def test_proofs(monkeypatch: pytest.MonkeyPatch, budget: int | None) -> None:
     assert by_kind["route coverage"] == {
         "route coverage: unreachable(['wf/guess_number/unmatched'])": "violated"
     }
-    assert by_kind["deadlock"] == {
-        "deadlock_free": "proven",
-        "recovers from an abort: deadlock_free": "proven",
-    }
+    assert by_kind["deadlock"] == dict.fromkeys(DEADLOCK_CLAIMS, "proven")
+    assert by_kind["turn"] == dict.fromkeys(TURN_CLAIMS, "proven")
     # guess_number routes back to itself: no terminal node, no terminal claim.
     assert set(by_kind["safety"]) == {
         "one turn at a time: place_bound(turnActive, 1)",

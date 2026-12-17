@@ -25,7 +25,7 @@ from google.adk.workflow import Workflow
 from adk_libpetri.workflow import PetriWorkflow, compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, function_response, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, function_response, run, run_both
 from . import agent
 
 NODE = "list_github_repos"
@@ -152,10 +152,10 @@ def test_default_compile_makes_the_auth_gated_node_interruptible() -> None:
     )
     assert [t.name for t in cw.spec.transitions if "Resume" in t.name] == [
         "Wf_Resume",
+        "Wf_ResumeEmpty",
         "Wf_ResumeMatch",
         "Wf_DropResume",
         f"Wf_{NODE}_ResumeRun",
-        "Wf_AbortQueuedResume",
     ]
 
 
@@ -199,21 +199,16 @@ def test_report_with_interruptible() -> None:
     ]
 
 
-SUFFIX = " [on the match-free over-approximation]"
-
-
 @requires_z3
 @pytest.mark.parametrize("interruptible", [(), (NODE,)], ids=["default", "named"])
 def test_proofs(interruptible: tuple[str, ...]) -> None:
-    """With an interruptible node the safety claims hold on the match-free
-    over-approximation; deadlock freedom is not claimed."""
     proofs = verify_workflow(compile_workflow(make(), interruptible=list(interruptible)), k=1)
-    assert {p.kind for p in proofs} == {"safety"}
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
     assert {p.label: p.proven for p in proofs} == {
-        "one turn at a time: place_bound(turnActive, 1)" + SUFFIX: True,
-        "permit never doubles: place_bound(turnPermit, 1)" + SUFFIX: True,
-        "display_result keeps one output: place_bound(display_result/terminalOutput, 1)"
-        + SUFFIX: True,
-        f"{NODE} runs serially: place_bound({NODE}/idle, 1)" + SUFFIX: True,
-        "display_result runs serially: place_bound(display_result/idle, 1)" + SUFFIX: True,
+        "one turn at a time: place_bound(turnActive, 1)": True,
+        "permit never doubles: place_bound(turnPermit, 1)": True,
+        "display_result keeps one output: place_bound(display_result/terminalOutput, 1)": True,
+        f"{NODE} runs serially: place_bound({NODE}/idle, 1)": True,
+        "display_result runs serially: place_bound(display_result/idle, 1)": True,
+        **dict.fromkeys((*TURN_CLAIMS, *DEADLOCK_CLAIMS), True),
     }

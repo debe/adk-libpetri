@@ -1,7 +1,7 @@
-# Compiled workflows (WF) (Python)
+# Compiled workflows (WF)
 
-`from_workflow` compiles an ADK 2 graph `Workflow` into a net whose node
-transitions run the ADK nodes through ADK's own node runner.
+Python's `from_workflow` and Java's `PetriWorkflow` compile supported ADK 2
+graphs into nets whose node transitions run through ADK's own node runner.
 
 The Java port (`PetriWorkflow`, ADR 0014) covers graphs of function nodes
 and `JoinNode`s so far: fan-out and fan-in, routed edges, up to 8 terminal
@@ -18,7 +18,8 @@ everything else outside that scope (ADR 0014 decision 5). Its terminal runs run 
 natively, and the net writes the turn's output as ADK's scheduler does.
 Of WF-008 it does not prove "at most one terminal node with output": as
 natively, two terminals with an output fail the turn at run time (ADK's
-`WorkflowConfigurationException`). It has no interrupts or aborts, and it
+`WorkflowConfigurationException`). It has Python's abort family (WF-011)
+and its "recovers from an abort" claim (WF-012), no interrupts, and it
 refuses a resume by invocation id of an invocation in which the node already
 ran (its session holds the node's events from it: a failed turn, or a
 finished one with no output), on every attempt in that call; reruns within
@@ -39,12 +40,27 @@ event runs again, where natively it is replayed (ADR 0014 decision 5).
 - **WF-003** Unrouted edges fire on every outcome; each route is one XOR
   branch; `DEFAULT_ROUTE` is the no-match branch; a node with routed edges and
   no match reaches a named `unmatched` place.
-- **WF-004** A `JoinNode` consumes one output per predecessor.
+- **WF-004** A `JoinNode` requires one arrival per predecessor. START's
+  arrival goes straight to its slot; other arrivals take a missing-slot
+  token under `wf/quiet` when they fill a slot, not when the predecessor
+  runs. A join firing consumes its arrivals except those kept for a later
+  firing (START or a cyclic join's predecessor it cannot reach again).
+  At least one arrival is consumed. Normal and waiting ends require a
+  missing slot per join; failure and abort need not wait. In Python,
+  competing predecessors share one FIFO, in order of arrival at the join.
+  A budgeted edge enqueues only after spending a credit. An arrival can replace
+  its predecessor's value while the set is incomplete; further arrivals queue
+  once it is ready. Java refuses join shapes that would need replacement.
+  Under a Java concurrency cap, new runs wait for edge and join deliveries
+  to finish before competing for a permit. Ties follow static first-trigger
+  order (DEFAULT last), not a live queue. Routes or repeated triggers can
+  change which node runs first compared with ADK.
 - **WF-005** The compiler uses ADK's effective static graph in code and both
   YAML forms: children inherit the `Workflow`'s `retry_config` unless they
   declare their own. For an ordinary child, the net retries the same ADK run
   (same path, `ctx.attempt_count` counting up), with ADK's retry decision and
-  a timed backoff while the node stays busy. Proofs fold the loop into the run.
+  a timed backoff while the node stays busy. Base safety and route checks
+  fold the loop into the run; turn checks use the full loop.
   When a dynamic child's error propagates out of the node, a retry rewinds
   the node's dynamic-child run counters, as ADK's does: the next attempt
   replays the dynamic children the failed one completed. After an error the
@@ -71,51 +87,105 @@ event runs again, where natively it is replayed (ADR 0014 decision 5).
   The attempts would carry a body's own children, which take the next run
   ids natively, but no compiled node can run children yet: `ctx.runNode`
   needs a node that reruns on resume, which the compiler refuses, so the
-  carry is pinned at seam level only. Proofs fold the loop into the run;
-  the run net with its loops gets the same verdicts, checked at k = 1 and
-  2 on sample workflows (the fold argument is in `PetriWorkflow.verify`).
+  carry is pinned at seam level only. The base safety checks fold retries;
+  agreement with the run net is checked at `k=1` and `k=2` on sample
+  workflows. Turn checks use the run net with retries intact.
   A rejected input is retried too, silently: an attempt the net retries
   leaves no event, and a turn the rejection fails sends one error event at
   the workflow's path, where natively each rejected attempt sends one at
   the node's path (ADR 0014 decision 5). Each attempt keeps the node's
   timeout, but it does not bound the decoding of the node's input, which
   ADK does in the caller as it starts the child, where natively the
-  timeout bounds it (a known difference). A disposed turn's net waits out
-  a pending backoff, since Java has no abort family, and the session's
-  next turn waits that long; the next attempt starts nothing. A
-  session-end close waits until the net is quiescent: during a backoff of
-  a running turn it waits for the rest of the turn (the node's remaining
-  attempts and backoffs, and the nodes after it, run); after the turn was
-  disposed it waits only for the pending backoff. Under ADK's default
-  policy the backoffs add up to at most 15 s. Python's nested net nodes,
+  timeout bounds it (a known difference). A disposed turn's pending retry
+  is dropped when its abort is accepted: the abort family hands the idle
+  token back without waiting out the pending delay or starting the next
+  attempt. A session-end close drains the net. It waits for the rest of a
+  live turn, including remaining attempts, backoffs and successors, or
+  for cleanup if the turn was aborted. A close already draining can refuse
+  an abort. Python's nested net nodes,
   parallel workers, transfer-capable agents and `from_compiled` have no
   Java counterpart yet.
-- **WF-006** A `RequestInput` parks the node; the turn ends with the pending
-  interrupt ids; the next turn's function response resumes the node. A
-  resumed run that fails retries under its effective policy (WF-005) as the
-  same run with the same answer, its attempts counting from 1 again, as ADK's
+- **WF-006 (Python)** A `RequestInput` parks the node; the turn ends with the pending
+  interrupt ids; the next turn's function responses are matched by id.
+  Without `rerun_on_resume` the net accumulates replies in response order
+  and waits for the full group. With it, a matching batch reruns the node,
+  even if it only corrects an earlier answer. The node must ask again for
+  any answers it still needs. Asking again invalidates the old answer for
+  that id. A resumed run that fails retries under its effective policy
+  (WF-005) as the same run with the same answer, its attempts counting
+  from 1 again, as ADK's
   node runner does on a resume. Nodes that interrupt by construction
   (`auth_config`, tools requiring confirmation) are compiled interruptible
   without being named.
-- **WF-007** A budgeted back edge consumes one permit per traversal and fails
-  the run with `LoopBudgetExhausted` when none is left (ADR 0007).
-- **WF-008** Proved for every compiled workflow: one turn at a time, the
-  permit never doubles, one output per terminal node, at most one terminal
-  node with output, every node serial; deadlock freedom, and recovery from
-  an abort (deadlock freedom with aborts arriving), for workflows without
-  interrupts. Route coverage (unmatched routes unreachable) is a lint.
-  `verify_workflow` takes `k` user inputs (default 2) and, for an
-  interruptible workflow, `k` resumes on `wf/resumeIn`; safety claims and
-  the recovery claim let up to `k` aborts arrive at any moment, plain
-  deadlock freedom exactly `k` inputs and none. Each proof's scope names
-  the inputs and aborts it assumed.
+- **WF-007** A budget starts with `K` individual credits. Each traversal
+  moves one from remaining to spent; exhaustion fails the run with
+  `LoopBudgetExhausted` (`LoopBudgetExhaustedException` in Java). A refund
+  reads a queued fresh input and holds the turn permit while returning one
+  spent credit. Start waits until none are spent. Start, end and abort do
+  not reset either place; a Python resume does not refill the budget
+  (ADR 0007). Java requires budgets and concurrency caps below
+  `Integer.MAX_VALUE` so the verifier can test the first excess token.
+- **WF-008** Base safety checks cover one turn at a time, no duplicated
+  turn permit, at most one retained output per terminal at a time and
+  serialized nodes. Python separately checks whether `terminalConflict`
+  can be reached. In both ports, ordinary finalization fails if two
+  terminals retain output. A waiting end in Python reports its interrupts
+  instead and clears those outputs. Unlike native ADK it cannot replay
+  them on resume, so the conflict check excludes pre-wait outputs.
+  Python also reports route coverage as a lint. These checks use
+  the retry-folded net with independent arrivals of up to `k` inputs and
+  `k` aborts, and up to `k` resumes when the Python workflow is interruptible.
+  Python defaults to `k=2`.
+- **WF-012** Turn claims use the unfolded run net. The model separates
+  turn-scoped places and firings by epoch, splits in-flight actions and
+  sends `k` inputs with a client that waits for the previous answer or
+  taken abort. Observers detect a dirty start, mixed-turn firings, aborts
+  affecting the wrong turn, dropped live work, or new work starting after
+  failure, pending abort or end. They check that the right end fires only
+  when ready; work waits for prerequisites, exhaustion needs an empty
+  budget, and permits, outputs, join slots and credits stay within bounds.
+  Each firing must consume its prerequisites and deliver its complete
+  declared outcome. These are structural checks, not checks of action code.
+  Queues fed by unbudgeted cycles may be represented by empty or nonempty
+  after the in-flight split. A dequeue may leave more work. This can add
+  traces but does not assume a length or iteration bound.
+  Python's proof of a shared join FIFO keeps each queued arrival's producer
+  but permits reordering between producers.
+  The three additional checks are deadlock freedom when only a turn with a
+  cancelled run is aborted, recovery when the client may abort any turn,
+  and an aggregate outcome count at modeled quiescence, not a per-turn
+  count or a termination claim. With Python interrupts the client can send
+  up to `k` resume batches, and unused resume opportunities count alongside
+  end markers and aborts that end a turn. A stray abort dropped after an
+  ordinary end does not count. A resume checks each parked run before
+  waiting again. A match can resume only the node that parked. Pending
+  request groups and partial joins survive a waiting
+  end, not failure, abort or a fresh input. Python's `deadlock=False` omits
+  the three additional checks. Both ports derive the same turn models
+  from the Java fixture run nets. At `k=2` each port's topology probes require
+  a violating witness for each normalized generator rule on some shape,
+  covering transitions, inputs, outputs (including XOR alternatives),
+  reads, inhibitors and resets rather than each emitted instance.
 - **WF-011** A session's turns wait for each other, and an aborted or
   cancelled invocation aborts its turn. A node run left over from an aborted
   turn is dropped where it lands (`Wf_DropStale_<place>`, `/` written `_`,
   numbered `_2`, `_3` when two places map to one name), and no turn
-  starts or resumes until it has. An abort that finds an input or a resume
-  queued and no turn in flight drops both (`Wf_AbortQueued`,
-  `Wf_AbortQueuedResume`, priority 31, inhibited by `wf/turnActive`).
+  starts or resumes until it has. With no active turn, a queued input or
+  Python resume starts and is then aborted before node work; a stray
+  abort on an idle net is dropped (`Wf_DropAbort`). An accepted signal is
+  taken before the adapter reuses the runner, not released by a signal
+  timeout. If a send or its acknowledgement is indeterminate, the Java
+  node discards the runner. Close drains rather than aborting a live turn.
+  If the drain refuses a later abort, the runner can stop without sending
+  a marker; the closed runner is never reused. A cancelled run
+  hands its node back only once its turn failed or no turn is active
+  (`Wf_N_HandBack_Failed`,
+  `Wf_N_HandBack_Aborted`). `Wf_AbortTurn` reads `wf/quiet`, as every
+  turn end does, so a bookkeeping firing in flight (`Wf_Edge_*`,
+  `Wf_Park`) deposits into the aborted turn, whose drops clear it, and
+  never into the next one. Both ports
+  read it; Python's net lacked the read until this was found in the Java
+  port (ADR 0014 decision 4).
 - **WF-010** A `PetriWorkflow` loads from ADK's YAML agent config
   (`agent_class: adk_libpetri.workflow.PetriWorkflow`, a `Workflow`'s edges
   plus compile options) through ADK's own loader, and serves the same run as

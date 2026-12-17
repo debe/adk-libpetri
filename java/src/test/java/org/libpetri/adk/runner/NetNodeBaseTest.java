@@ -35,12 +35,13 @@ import org.libpetri.core.Transition;
 
 /**
  * {@link NetNodeBase}'s turn handling on its own, with a one-transition net
- * whose answer the test holds: the turn gate waits for the net to end a
- * disposed turn, and a transition that fails discards the session's net.
+ * whose answer the test holds: for a net that takes no abort, the turn gate
+ * waits for the net to end a disposed turn, and a transition that fails
+ * discards the session's net.
  *
- * <p>The compiled-workflow tests cannot pin either: ADK cancels a disposed
- * turn's node at once, so its net ends before the next turn could meet the
- * stale end marker, whether the gate waits or not.
+ * <p>Compiled workflows take an abort: a disposed turn ends through their
+ * abort family, and the gate waits until the net has taken the abort,
+ * which {@code PetriWorkflowAbortTest} covers.
  */
 class NetNodeBaseTest {
 
@@ -81,7 +82,7 @@ class NetNodeBaseTest {
      * Answers each input once {@code hold} completes, and fails the turn
      * whose end marker answered another turn's input.
      */
-    final class EchoNode extends NetNodeBase<Scope> {
+    class EchoNode extends NetNodeBase<Scope> {
         volatile Scope last;
         final List<Scope> all = new java.util.concurrent.CopyOnWriteArrayList<>();
 
@@ -160,7 +161,11 @@ class NetNodeBaseTest {
     }
 
     private Runner runner() {
-        node = new EchoNode();
+        return runner(new EchoNode());
+    }
+
+    private Runner runner(EchoNode echo) {
+        node = echo;
         var runner = Runner.builder()
                 .app(App.builder().name("app").rootNode(node).build())
                 .sessionService(new InMemorySessionService())
@@ -235,6 +240,53 @@ class NetNodeBaseTest {
         assertThat(node.last.answered).isEqualTo("two");
     }
 
+    /** A net may hear the abort and still emit its marker later. */
+    @Test
+    void consuming_an_abort_does_not_let_the_next_turn_take_a_late_marker() throws Exception {
+        var received = new CountDownLatch(1);
+        var consumed = new CountDownLatch(1);
+        var reply = Place.of("reply", Void.class);
+        var runner = runner(new EchoNode() {
+            @Override
+            protected PetriRunner newRunner(SessionKey key, Scope scope) {
+                var net = PetriNet.builder("delayed")
+                        .transition(Transition.builder("Echo_Abort").inputs(Arc.In.one(AdkColours.TURN_ABORT))
+                                .action(ctx -> {
+                                    consumed.countDown();
+                                    return CompletableFuture.completedFuture(null);
+                                }).build())
+                        .transition(Transition.builder("Echo_Answer")
+                                .inputs(Arc.In.one(INPUT), Arc.In.one(AdkColours.TURN_PERMIT)).read(reply)
+                                .outputs(Arc.Out.and(AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT))
+                                .action(ctx -> {
+                                    scope.answered = ((Content) ctx.input(INPUT)).text();
+                                    ctx.output(AdkColours.EVENT_OUT, Event.builder().id(UUID.randomUUID().toString())
+                                            .invocationId("").author("echo").build());
+                                    ctx.output(AdkColours.TURN_PERMIT, (Void) null);
+                                    return CompletableFuture.completedFuture(null);
+                                }).build()).build();
+                return PetriRunner.builder(net).environmentPlace(INPUT).environmentPlace(reply)
+                        .orchestratorExecutor(executor).start();
+            }
+
+            @Override
+            protected CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object input) {
+                return super.inject(runner, input).whenComplete((ok, err) -> received.countDown());
+            }
+        });
+        var first = turn(runner, "one").test();
+        assertThat(received.await(5, TimeUnit.SECONDS)).isTrue();
+        first.cancel();
+        assertThat(consumed.await(5, TimeUnit.SECONDS)).isTrue();
+        var net = node.runner(new SessionKey("app", "u", "s")).orElseThrow();
+        var second = turn(runner, "two").toList().toFuture();
+        awaitQueued(net);
+        // The first turn still owns its scope, despite the empty abort place.
+        assertThat(node.last.outcomeEntered.await(200, TimeUnit.MILLISECONDS)).isFalse();
+        assertThat(net.signal(reply).get(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(second.get(5, TimeUnit.SECONDS)).isEmpty();
+        assertThat(node.last.answered).isEqualTo("two");
+    }
     /**
      * A transition that fails ends the turn with that failure and discards
      * the session's net, whose marking can no longer be trusted. The next

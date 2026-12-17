@@ -71,8 +71,11 @@ class WorkflowCompilerTest {
         Map<String, Transition> t = net.transitions().stream()
                 .collect(Collectors.toMap(Transition::name, x -> x));
         assertThat(t.keySet()).containsExactly(
-                "Wf_Start", "Wf_a_Run", "Wf_b_Run",
-                "Wf_EndTurnOutput_b", "Wf_EndTurnEmpty", "Wf_EndTurnFailed");
+                "Wf_Start", "Wf_a_Run", "Wf_a_HandBack_Failed", "Wf_a_HandBack_Aborted", "Wf_b_Run",
+                "Wf_b_HandBack_Failed", "Wf_b_HandBack_Aborted",
+                "Wf_EndTurnOutput_b", "Wf_EndTurnEmpty", "Wf_EndTurnFailed",
+                "Wf_AbortTurn", "Wf_DropStale_wf_a_trigger", "Wf_DropStale_wf_b_trigger",
+                "Wf_DropStale_wf_b_terminalOutput", "Wf_DropStale_wf_failed", "Wf_DropAbort");
 
         var a = WorkflowCompiler.idle("a");
         var b = WorkflowCompiler.idle("b");
@@ -82,27 +85,82 @@ class WorkflowCompilerTest {
         var failed = WorkflowCompiler.FAILED;
         var active = WorkflowCompiler.TURN_ACTIVE;
         var quiet = WorkflowCompiler.QUIET;
+        var abort = AdkColours.TURN_ABORT;
 
         assertArcs(t.get("Wf_Start"), 0,
                 List.of(WorkflowCompiler.INPUT, AdkColours.TURN_PERMIT), List.of(a, b),
                 List.of(ta, tb, out, failed), List.of());
         assertThat(t.get("Wf_Start").outputSpec()).isEqualTo(Arc.Out.and(active, ta));
-        assertArcs(t.get("Wf_a_Run"), 0, List.of(ta, a), List.of(), List.of(failed), List.of());
+        // A run does its turn's work only in a live turn: it reads the turn
+        // and is inhibited by its failure and its abort; a cancelled run goes
+        // on wf/N/cancelled, which hands the node back.
+        assertArcs(t.get("Wf_a_Run"), 0, List.of(ta, a), List.of(active), List.of(failed, abort), List.of());
         assertThat(t.get("Wf_a_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(a, tb), Arc.Out.and(a), Arc.Out.and(a, failed)));
-        assertArcs(t.get("Wf_b_Run"), 0, List.of(tb, b), List.of(), List.of(failed), List.of(out));
+                Arc.Out.and(a, tb), Arc.Out.and(WorkflowCompiler.cancelled("a")), Arc.Out.and(a, failed)));
+        assertArcs(t.get("Wf_b_Run"), 0, List.of(tb, b), List.of(active), List.of(failed, abort), List.of());
         assertThat(t.get("Wf_b_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(b, out), Arc.Out.and(b), Arc.Out.and(b, failed)));
+                Arc.Out.and(b, out), Arc.Out.and(b), Arc.Out.and(WorkflowCompiler.cancelled("b")),
+                Arc.Out.and(b, failed)));
         var end = Arc.Out.and(AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT);
         assertArcs(t.get("Wf_EndTurnOutput_b"), -100, List.of(active, out), List.of(quiet, a, b),
-                List.of(ta, tb, failed), List.of());
+                List.of(ta, tb, failed, abort), List.of());
         assertArcs(t.get("Wf_EndTurnEmpty"), -100, List.of(active), List.of(quiet, a, b),
-                List.of(ta, tb, out, failed), List.of());
+                List.of(ta, tb, out, failed, abort), List.of());
         assertArcs(t.get("Wf_EndTurnFailed"), -90, List.of(active, failed), List.of(quiet, a, b),
-                List.of(), List.of(ta, tb, out));
+                List.of(abort), List.of());
         for (String e : List.of("Wf_EndTurnOutput_b", "Wf_EndTurnEmpty", "Wf_EndTurnFailed")) {
             assertThat(t.get(e).outputSpec()).isEqualTo(end);
         }
+        assertAbortFamily(t, List.of(ta, tb, out, failed));
+        assertHandBack(t, "a", Arc.Out.and(a));
+        assertHandBack(t, "b", Arc.Out.and(b));
+    }
+
+    /**
+     * A cancelled run of {@code node} hands {@code back} once its turn's
+     * failure is down, or once no turn is active.
+     */
+    static void assertHandBack(Map<String, Transition> t, String node, Arc.Out back) {
+        var cancelled = WorkflowCompiler.cancelled(node);
+        assertThat(cancelled.name()).isEqualTo("wf/" + node + "/cancelled");
+        for (var why : List.of(true, false)) {
+            var hand = t.get(WorkflowCompiler.handBackTransition(node, why));
+            assertArcs(hand, 30, List.of(cancelled), List.of(why ? WorkflowCompiler.FAILED : AdkColours.TURN_PERMIT),
+                    List.of(), List.of());
+            assertThat(hand.outputSpec()).isEqualTo(back);
+        }
+    }
+
+    /**
+     * The abort family, with the Python compiler's names, arcs and
+     * priorities ({@code compiler.py}'s {@code Wf_AbortTurn},
+     * {@code Wf_DropStale_*}, {@code Wf_DropAbort}): the abort ends the
+     * active turn with no end marker or resets;
+     * each place in {@code stale} drains on its own while the permit is home
+     * and inhibits {@code Wf_Start}; an abort with no turn active waits for
+     * its turn's input.
+     */
+    static void assertAbortFamily(Map<String, Transition> t, List<Place<?>> stale) {
+        var abort = AdkColours.TURN_ABORT;
+        var permit = AdkColours.TURN_PERMIT;
+        var active = WorkflowCompiler.TURN_ACTIVE;
+        assertArcs(t.get("Wf_AbortTurn"), 30, List.of(abort, active), List.of(WorkflowCompiler.QUIET), List.of(),
+                List.of());
+        assertThat(t.get("Wf_AbortTurn").outputSpec()).isEqualTo(Arc.Out.and(permit));
+        for (Place<?> place : stale) {
+            var drop = t.get("Wf_DropStale_" + place.name().replace('/', '_'));
+            assertWithMessage("the drop of %s", place.name()).that(drop).isNotNull();
+            assertArcs(drop, 30, List.of(place), List.of(permit), List.of(), List.of());
+            assertThat(drop.inputSpecs()).containsExactly(Arc.In.atLeast(1, place));
+            assertThat(drop.outputSpec()).isNull();
+        }
+        assertThat(t.keySet().stream().filter(n -> n.startsWith("Wf_DropStale_")).count())
+                .isEqualTo(stale.size());
+        assertThat(t.get("Wf_Start").inhibitors().stream().map(Arc.Inhibitor::place).toList())
+                .containsExactlyElementsIn(stale);
+        assertArcs(t.get("Wf_DropAbort"), 30, List.of(abort), List.of(permit), List.of(WorkflowCompiler.INPUT),
+                List.of());
+        assertThat(t.get("Wf_DropAbort").outputSpec()).isNull();
     }
 
     /** START -> (a, j); a -> j; j -> t, capped at one run: arrivals, permits and START's fan-out. */
@@ -117,12 +175,25 @@ class WorkflowCompilerTest {
         Map<String, Transition> t = net.transitions().stream()
                 .collect(Collectors.toMap(Transition::name, x -> x));
         assertThat(t.keySet()).containsExactly("Wf_Start", "Wf_a_Run", "Wf_j_Run", "Wf_t_Run",
-                "Wf_EndTurnOutput_t", "Wf_EndTurnEmpty", "Wf_EndTurnFailed");
+                "Wf_a_HandBack_Failed", "Wf_a_HandBack_Aborted", "Wf_j_HandBack_Failed", "Wf_j_HandBack_Aborted",
+                "Wf_t_HandBack_Failed", "Wf_t_HandBack_Aborted", "Wf_j_Rearm_a", "Wf_j_Rearm___START__",
+                "Wf_j_Arrive_a", "Wf_EndTurnOutput_t", "Wf_EndTurnEmpty", "Wf_EndTurnFailed", "Wf_AbortTurn",
+                "Wf_DropStale_wf_a_trigger", "Wf_DropStale_wf_t_trigger", "Wf_DropStale_wf_j_rearm_a",
+                "Wf_DropStale_wf_j_rearm___START__", "Wf_DropStale_wf_j_incoming_a", "Wf_DropStale_wf_t_terminalOutput",
+                "Wf_DropStale_wf_failed", "Wf_DropStale_wf_j_from___START__", "Wf_DropStale_wf_j_from_a",
+                "Wf_DropStale_wf_j_missing", "Wf_DropAbort");
         var fromStart = WorkflowCompiler.from("j", "__START__");
         var fromA = WorkflowCompiler.from("j", "a");
+        var incomingA = WorkflowCompiler.incoming("j", "a");
         assertThat(fromStart.name()).isEqualTo("wf/j/from/__START__");
+        assertThat(incomingA.name()).isEqualTo("wf/j/incoming/a");
         var permit = WorkflowCompiler.CONCURRENCY;
         assertThat(permit.name()).isEqualTo("wf/concurrency");
+        var missing = WorkflowCompiler.missing("j");
+        var rearmA = WorkflowCompiler.rearm("j", "a");
+        var rearmStart = WorkflowCompiler.rearm("j", "__START__");
+        assertThat(List.of(missing.name(), rearmA.name(), WorkflowCompiler.rearmTransition("j", "a")))
+                .containsExactly("wf/j/missing", "wf/j/rearm/a", "Wf_j_Rearm_a").inOrder();
         var ia = WorkflowCompiler.idle("a");
         var ij = WorkflowCompiler.idle("j");
         var it = WorkflowCompiler.idle("t");
@@ -130,28 +201,74 @@ class WorkflowCompilerTest {
         var tt = WorkflowCompiler.trigger("t");
         var out = WorkflowCompiler.terminal("t");
         var failed = WorkflowCompiler.FAILED;
-        var work = List.<Place<?>>of(ta, tt);
-        var pending = List.<Place<?>>of(fromStart, fromA);
+        var active = WorkflowCompiler.TURN_ACTIVE;
+        var abort = AdkColours.TURN_ABORT;
+        var quiet = WorkflowCompiler.QUIET;
+        var work = List.<Place<?>>of(ta, tt, rearmA, rearmStart, incomingA);
+        var pending = List.<Place<?>>of(fromStart, fromA, missing);
 
+        // Wf_Start arms a's arrival (START's is down already).
         assertThat(t.get("Wf_Start").outputSpec())
-                .isEqualTo(Arc.Out.and(WorkflowCompiler.TURN_ACTIVE, ta, fromStart));
+                .isEqualTo(Arc.Out.and(active, ta, fromStart, rearmA));
         assertArcs(t.get("Wf_Start"), 0, List.of(WorkflowCompiler.INPUT, AdkColours.TURN_PERMIT),
                 List.of(ia, ij, it), concatAll(concatAll(work, pending), List.of(out, failed)), List.of());
-        assertArcs(t.get("Wf_a_Run"), 0, List.of(ta, ia, permit), List.of(), List.of(failed), List.of());
+        // Every contender waits for the whole dispatch batch. Only delivery spends a missing token.
+        var dispatch = List.<Place<?>>of(failed, abort, rearmA, rearmStart, incomingA);
+        assertArcs(t.get("Wf_a_Run"), 0, List.of(ta, ia, permit), List.of(active, quiet), dispatch, List.of());
         assertThat(t.get("Wf_a_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(ia, permit, fromA), Arc.Out.and(ia, permit), Arc.Out.and(ia, permit, failed)));
-        assertArcs(t.get("Wf_j_Run"), 0, List.of(fromStart, fromA, ij, permit), List.of(),
-                List.of(failed), List.of());
+                Arc.Out.and(ia, permit, incomingA), Arc.Out.and(WorkflowCompiler.cancelled("a")),
+                Arc.Out.and(ia, permit, failed)));
+        assertHandBack(t, "a", Arc.Out.and(ia, permit));
+        var arrive = t.get("Wf_j_Arrive_a");
+        assertArcs(arrive, 40, List.of(incomingA, missing, quiet), List.of(active), List.of(failed, abort), List.of());
+        assertThat(arrive.inputSpecs()).containsExactly(Arc.In.one(incomingA), Arc.In.one(missing), Arc.In.one(quiet));
+        assertThat(arrive.outputSpec()).isEqualTo(Arc.Out.and(fromA, quiet));
+        // j's run rearms each arrival it took.
+        assertArcs(t.get("Wf_j_Run"), 0, List.of(fromStart, fromA, ij, permit), List.of(active, quiet),
+                dispatch, List.of());
         assertThat(t.get("Wf_j_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(ij, permit, tt), Arc.Out.and(ij, permit), Arc.Out.and(ij, permit, failed)));
-        assertArcs(t.get("Wf_EndTurnEmpty"), -100, List.of(WorkflowCompiler.TURN_ACTIVE),
-                List.of(WorkflowCompiler.QUIET, ia, ij, it), concatAll(work, List.of(out, failed)),
-                pending);
-        assertArcs(t.get("Wf_EndTurnOutput_t"), -100, List.of(WorkflowCompiler.TURN_ACTIVE, out),
-                List.of(WorkflowCompiler.QUIET, ia, ij, it), concatAll(work, List.of(failed)), pending);
-        assertArcs(t.get("Wf_EndTurnFailed"), -90, List.of(WorkflowCompiler.TURN_ACTIVE, failed),
-                List.of(WorkflowCompiler.QUIET, ia, ij, it), List.of(),
-                concatAll(concatAll(work, pending), List.of(out)));
+                Arc.Out.and(ij, permit, rearmStart, rearmA, tt), Arc.Out.and(WorkflowCompiler.cancelled("j")),
+                Arc.Out.and(ij, permit, rearmStart, rearmA, failed)));
+        assertHandBack(t, "j", Arc.Out.and(ij, permit));
+        for (var r : List.of(rearmA, rearmStart)) {
+            var rearm = t.get(WorkflowCompiler.rearmTransition("j", r.name().substring("wf/j/rearm/".length())));
+            assertArcs(rearm, 10, List.of(r, quiet), List.of(active), List.of(failed, abort), List.of());
+            assertThat(rearm.outputSpec()).isEqualTo(Arc.Out.and(missing, quiet));
+        }
+        // No end but the failed one while j is ready: each reads wf/j/missing.
+        assertArcs(t.get("Wf_EndTurnEmpty"), -100, List.of(active),
+                List.of(quiet, ia, ij, it, missing), concatAll(work, List.of(out, failed, abort)), List.of());
+        assertArcs(t.get("Wf_EndTurnOutput_t"), -100, List.of(active, out),
+                List.of(quiet, ia, ij, it, missing), concatAll(work, List.of(failed, abort)), List.of());
+        assertArcs(t.get("Wf_EndTurnFailed"), -90, List.of(active, failed),
+                List.of(quiet, ia, ij, it), List.of(abort), List.of());
+        assertAbortFamily(t, concatAll(concatAll(work, pending), List.of(out, failed)));
+    }
+
+    /**
+     * Two places whose names differ only in '/' and '_' each get their own
+     * drop, the later one numbered, as in the Python port
+     * ({@code test_places_that_differ_only_in_slash_and_underscore_compile}):
+     * {@code wf/x_from_y/trigger} and {@code wf/x/from/y_trigger}. A node
+     * named like a drop keeps its own run, whose name has a suffix.
+     */
+    @Test
+    void places_that_differ_only_in_slash_and_underscore_get_their_own_drops() {
+        var y = fn("y_trigger");
+        var z = fn("z");
+        var join = JoinNode.create("x");
+        var other = fn("x_from_y");
+        var named = fn("DropStale_wf_q");
+        PetriNet net = WorkflowCompiler.compile(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, y),
+                new Edge(Start.INSTANCE, z), new Edge(y, join), new Edge(z, join), new Edge(join, other),
+                new Edge(other, named)).build()).structure();
+        Map<String, Transition> t = net.transitions().stream()
+                .collect(Collectors.toMap(Transition::name, x -> x));
+        assertThat(t.get("Wf_DropStale_wf_x_from_y_trigger").inputSpecs())
+                .containsExactly(Arc.In.atLeast(1, WorkflowCompiler.trigger("x_from_y")));
+        assertThat(t.get("Wf_DropStale_wf_x_from_y_trigger_2").inputSpecs())
+                .containsExactly(Arc.In.atLeast(1, WorkflowCompiler.from("x", "y_trigger")));
+        assertThat(t.get("Wf_DropStale_wf_q_Run").outputSpec()).isNotNull();
     }
 
     @Test
@@ -241,7 +358,9 @@ class WorkflowCompilerTest {
                 .collect(Collectors.toMap(Transition::name, x -> x));
         assertThat(t.keySet().stream().filter(n -> n.startsWith("Wf_flaky_")).sorted().toList()).containsExactly(
                 "Wf_flaky_Backoff1", "Wf_flaky_Backoff2", "Wf_flaky_CancelRetry_again",
-                "Wf_flaky_CancelRetry_retry1", "Wf_flaky_CancelRetry_retry2", "Wf_flaky_Retry", "Wf_flaky_Run");
+                "Wf_flaky_CancelRetry_retry1", "Wf_flaky_CancelRetry_retry2", "Wf_flaky_DropRetry_again",
+                "Wf_flaky_DropRetry_retry1", "Wf_flaky_DropRetry_retry2", "Wf_flaky_HandBack_Aborted",
+                "Wf_flaky_HandBack_Failed", "Wf_flaky_Retry", "Wf_flaky_Run");
         var idle = WorkflowCompiler.idle("flaky");
         var next = WorkflowCompiler.trigger("t");
         var failed = WorkflowCompiler.FAILED;
@@ -250,14 +369,18 @@ class WorkflowCompilerTest {
         var again = WorkflowCompiler.nextAttempt("flaky");
         assertThat(List.of(retry1.name(), retry2.name(), again.name()))
                 .containsExactly("wf/flaky/retry1", "wf/flaky/retry2", "wf/flaky/again").inOrder();
+        var cancelled = WorkflowCompiler.cancelled("flaky");
+        var live = List.<Place<?>>of(failed, AdkColours.TURN_ABORT);
         assertThat(t.get("Wf_flaky_Run").outputSpec()).isEqualTo(Arc.Out.xor(Arc.Out.and(idle, next),
-                Arc.Out.and(retry1), Arc.Out.and(idle), Arc.Out.and(idle, failed)));
+                Arc.Out.and(retry1), Arc.Out.and(cancelled), Arc.Out.and(idle, failed)));
         // A retry holds the node: the retry transition takes no idle token.
         var retry = t.get("Wf_flaky_Retry");
         assertThat(retry.inputSpecs()).containsExactly(Arc.In.one(again));
         assertThat(retry.outputSpec()).isEqualTo(Arc.Out.xor(Arc.Out.and(idle, next),
-                Arc.Out.and(retry2), Arc.Out.and(idle), Arc.Out.and(idle, failed)));
-        assertThat(retry.inhibitors().stream().map(Arc.Inhibitor::place).toList()).containsExactly(failed);
+                Arc.Out.and(retry2), Arc.Out.and(cancelled), Arc.Out.and(idle, failed)));
+        assertThat(retry.inhibitors().stream().map(Arc.Inhibitor::place).toList()).containsExactlyElementsIn(live);
+        assertThat(retry.reads().stream().map(Arc.Read::place).toList())
+                .containsExactly(WorkflowCompiler.TURN_ACTIVE);
         // The last attempt has no retry place to fail to.
         var last = t.get("Wf_flaky_Retry").outputSpec().toString();
         assertThat(last).doesNotContain("wf/flaky/retry3");
@@ -266,8 +389,10 @@ class WorkflowCompilerTest {
             assertThat(backoff.inputSpecs()).containsExactly(Arc.In.one(WorkflowCompiler.retry("flaky", i)));
             assertThat(backoff.outputSpec()).isEqualTo(Arc.Out.and(again));
             assertThat(backoff.timing()).isEqualTo(Timing.delayed(Duration.ofMillis(10L << (i - 1))));
-            assertThat(backoff.inhibitors().stream().map(Arc.Inhibitor::place).toList()).containsExactly(failed);
-            assertThat(backoff.reads()).isEmpty();
+            assertThat(backoff.inhibitors().stream().map(Arc.Inhibitor::place).toList())
+                    .containsExactlyElementsIn(live);
+            assertThat(backoff.reads().stream().map(Arc.Read::place).toList())
+                    .containsExactly(WorkflowCompiler.TURN_ACTIVE);
         }
         for (var stage : List.of(retry1, retry2, again)) {
             var cancel = t.get("Wf_flaky_CancelRetry_" + stage.name().substring("wf/flaky/".length()));
@@ -275,6 +400,13 @@ class WorkflowCompilerTest {
             assertThat(cancel.outputSpec()).isEqualTo(Arc.Out.and(idle));
             assertThat(cancel.reads().stream().map(Arc.Read::place).toList()).containsExactly(failed);
             assertThat(cancel.priority()).isEqualTo(30);
+            // Once an abort ended the turn (the permit is home), the retry is dropped the same way.
+            var drop = t.get("Wf_flaky_DropRetry_" + stage.name().substring("wf/flaky/".length()));
+            assertThat(drop.inputSpecs()).containsExactly(Arc.In.one(stage));
+            assertThat(drop.outputSpec()).isEqualTo(Arc.Out.and(idle));
+            assertThat(drop.reads().stream().map(Arc.Read::place).toList()).containsExactly(AdkColours.TURN_PERMIT);
+            assertThat(drop.inhibitors()).isEmpty();
+            assertThat(drop.priority()).isEqualTo(30);
         }
         var loop = List.<Place<?>>of(retry1, retry2, again);
         assertThat(compiled.initialMarking().keySet()).containsNoneIn(loop);
@@ -283,16 +415,19 @@ class WorkflowCompilerTest {
             assertThat(end.inhibitors().stream().map(Arc.Inhibitor::place).toList()).containsNoneIn(loop);
             assertThat(end.resets().stream().map(Arc.Reset::place).toList()).containsNoneIn(loop);
         }
-        // A retried terminal that runs once a turn: its retry replaces the output as its run does.
+        // A pending retry holds the idle token: the abort leaves it to the drops, which hand it back.
+        assertThat(t.get("Wf_AbortTurn").resets().stream().map(Arc.Reset::place).toList()).containsNoneIn(loop);
+        assertThat(t.values().stream().filter(x -> x.name().startsWith("Wf_DropStale_"))
+                .flatMap(x -> x.inputPlaces().stream()).toList()).containsNoneIn(loop);
+        // A retried terminal that runs once a turn resets nothing: its output is empty while it runs.
         var terminal = WorkflowCompiler.compile(chain(fn("a"), retried("t", 2))).structure().transitions()
                 .stream().collect(Collectors.toMap(Transition::name, x -> x));
-        assertThat(terminal.get("Wf_t_Run").resets().stream().map(Arc.Reset::place).toList())
-                .containsExactly(WorkflowCompiler.terminal("t"));
-        assertThat(terminal.get("Wf_t_Retry").resets()).isEqualTo(terminal.get("Wf_t_Run").resets());
-        // One attempt compiles no loop.
+        assertThat(terminal.get("Wf_t_Run").resets()).isEmpty();
+        assertThat(terminal.get("Wf_t_Retry").resets()).isEmpty();
+        // One attempt compiles no loop: the run and its hand-backs.
         assertThat(WorkflowCompiler.compile(chain(retried("flaky", 1), fn("t"))).structure().transitions()
                 .stream().map(Transition::name).filter(n -> n.startsWith("Wf_flaky_")).toList())
-                .containsExactly("Wf_flaky_Run");
+                .containsExactly("Wf_flaky_Run", "Wf_flaky_HandBack_Failed", "Wf_flaky_HandBack_Aborted");
     }
 
     /**
@@ -318,7 +453,7 @@ class WorkflowCompilerTest {
     /** Each transition with every arc, its priority and timing. */
     private static List<String> arcs(PetriNet net) {
         return net.transitions().stream().map(t -> String.join(" ", t.name(),
-                t.inputSpecs().toString(), t.outputSpec().toString(), t.inhibitors().toString(),
+                t.inputSpecs().toString(), String.valueOf(t.outputSpec()), t.inhibitors().toString(),
                 t.reads().toString(), t.resets().toString(), String.valueOf(t.priority()),
                 t.timing().toString())).toList();
     }
@@ -336,8 +471,9 @@ class WorkflowCompilerTest {
         // The retry branch puts the retry token alone: it keeps the permit as it keeps the idle token.
         var output = WorkflowCompiler.terminal("a");
         assertThat(t.get("Wf_a_Run").outputSpec()).isEqualTo(Arc.Out.xor(Arc.Out.and(idle, permit, output),
-                Arc.Out.and(WorkflowCompiler.retry("a", 1)), Arc.Out.and(idle, permit),
-                Arc.Out.and(idle, permit, WorkflowCompiler.FAILED)));
+                Arc.Out.and(idle, permit), Arc.Out.and(WorkflowCompiler.retry("a", 1)),
+                Arc.Out.and(WorkflowCompiler.cancelled("a")), Arc.Out.and(idle, permit, WorkflowCompiler.FAILED)));
+        assertHandBack(t, "a", Arc.Out.and(idle, permit));
         assertThat(t.get("Wf_a_CancelRetry_again").outputSpec()).isEqualTo(Arc.Out.and(idle, permit));
         assertThat(t.get("Wf_a_Retry").inputSpecs()).containsExactly(Arc.In.one(WorkflowCompiler.nextAttempt("a")));
     }
@@ -354,13 +490,14 @@ class WorkflowCompilerTest {
         var t = WorkflowCompiler.compile(chain(retried("a", 4), fn("t"))).structure().transitions().stream()
                 .collect(Collectors.toMap(Transition::name, x -> x));
         var idle = WorkflowCompiler.idle("a");
+        var cancelled = Arc.Out.and(WorkflowCompiler.cancelled("a"));
         assertThat(t.get("Wf_a_Run").outputSpec()).isEqualTo(Arc.Out.xor(Arc.Out.and(idle, WorkflowCompiler.trigger("t")),
-                Arc.Out.and(WorkflowCompiler.retry("a", 1)), Arc.Out.and(idle),
+                Arc.Out.and(WorkflowCompiler.retry("a", 1)), cancelled,
                 Arc.Out.and(idle, WorkflowCompiler.FAILED)));
         assertThat(t.get("Wf_a_Retry").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(idle, WorkflowCompiler.trigger("t")),
                 Arc.Out.and(WorkflowCompiler.retry("a", 2)), Arc.Out.and(WorkflowCompiler.retry("a", 3)),
-                Arc.Out.and(idle), Arc.Out.and(idle, WorkflowCompiler.FAILED)));
+                cancelled, Arc.Out.and(idle, WorkflowCompiler.FAILED)));
         for (int i = 1; i <= 3; i++) {
             assertThat(t.get("Wf_a_Backoff" + i).inputSpecs())
                     .containsExactly(Arc.In.one(WorkflowCompiler.retry("a", i)));
@@ -512,17 +649,21 @@ class WorkflowCompilerTest {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var results = PetriWorkflow.builder(chain(fn("a"), fn("b"), fn("c")))
                     .orchestratorExecutor(executor).build().verify(2);
-            assertThat(results.keySet()).containsExactly(
+            var claims = new java.util.ArrayList<>(List.of(
                     "one turn at a time", "the permit never doubles", "one terminal output",
-                    "a is serial", "b is serial", "c is serial", "deadlock free", "one end per input");
+                    "a is serial", "b is serial", "c is serial"));
+            claims.addAll(TurnModel.claims().keySet());
+            claims.addAll(List.of("deadlock free, aborted only for a cancelled run", "recovers from an abort",
+                    "one end or abort per input"));
+            assertThat(results.keySet()).containsExactlyElementsIn(claims).inOrder();
             results.forEach((claim, result) ->
                     assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue());
         }
     }
 
     /**
-     * The proofs run on the folded net (no retry loop); the run net, with
-     * its loops, proves the same claims at k = 1 and 2: Proven on both.
+     * The folded and run nets prove the same safety and turn claims at
+     * k = 1 and 2, despite the run net's retry loops.
      * Each run net is checked to hold the loops of its retried nodes, so the
      * run net really is the one verified. Mirrors the Python port's
      * test_folding_the_retry_loop_keeps_the_verdicts, on three shapes: one
@@ -561,16 +702,21 @@ class WorkflowCompilerTest {
                             loopNames);
                 }
                 for (int k = 1; k <= 2; k++) {
-                    var folded = node.verify(proved, k);
-                    var unfolded = node.verify(run, k);
-                    assertThat(unfolded.keySet()).containsExactlyElementsIn(folded.keySet()).inOrder();
-                    for (var claim : folded.keySet()) {
-                        for (var result : List.of(folded.get(claim), unfolded.get(claim))) {
-                            assertWithMessage("%s k=%s %s: %s", shape.workflow().name(), k, claim, result.report())
-                                    .that(result.verdict()).isInstanceOf(SmtVerificationResult.Verdict.Proven.class);
-                        }
-                    }
+                    assertSameProvenClaims(shape.workflow().name(), k, node.verify(run, k), node.verify(proved, k));
+                    assertSameProvenClaims(shape.workflow().name(), k,
+                            node.turnClaims(run, k), node.turnClaims(proved, k, false, true));
                 }
+            }
+        }
+    }
+
+    private static void assertSameProvenClaims(String workflow, int k, Map<String, SmtVerificationResult> run,
+                                               Map<String, SmtVerificationResult> folded) {
+        assertThat(run.keySet()).containsExactlyElementsIn(folded.keySet()).inOrder();
+        for (var claim : run.keySet()) {
+            for (var result : List.of(run.get(claim), folded.get(claim))) {
+                assertWithMessage("%s k=%s %s: %s", workflow, k, claim, result.report())
+                        .that(result.verdict()).isInstanceOf(SmtVerificationResult.Verdict.Proven.class);
             }
         }
     }
@@ -598,7 +744,7 @@ class WorkflowCompilerTest {
             assertThat(results.keySet()).containsAtLeast("j takes one arrival from c",
                     "j takes one arrival from d", "j2 takes one arrival from __START__",
                     "j2 takes one arrival from j", "j2 takes one arrival from x", "t is serial",
-                    "deadlock free", "one end per input");
+                    "deadlock free, aborted only for a cancelled run", "one end or abort per input");
             results.forEach((claim, result) ->
                     assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue());
         }
@@ -611,7 +757,7 @@ class WorkflowCompilerTest {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
             var results = PetriWorkflow.builder(diamond(b -> b)).orchestratorExecutor(executor).build().verify(2);
             assertThat(results.keySet()).containsAtLeast("j takes one arrival from a",
-                    "j takes one arrival from b", "deadlock free", "one end per input");
+                    "j takes one arrival from b", "deadlock free, aborted only for a cancelled run", "one end or abort per input");
             assertThat(results.keySet().stream().filter(k -> k.startsWith("the permits")).toList()).isEmpty();
             results.forEach((claim, result) ->
                     assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue());
@@ -621,17 +767,18 @@ class WorkflowCompilerTest {
     /**
      * The DAG claims catch the nets that break them: a run that mints a
      * permit, and an arrival {@code Wf_Start} injects. The injected arrival
-     * is a non-vacuity check, not a broken guard: the join-arrival claim is
-     * guarded twice ({@code Wf_Start}'s inhibitor and the turn ends'
-     * resets), so removing only one guard leaves it proven.
+     * is a non-vacuity check of the join-arrival claim; the topology probe
+     * ({@code WorkflowTopologyProbeTest}) shows that each of the net's own
+     * guards is needed.
      */
     @Test
     @EnabledIf("z3Available")
     void each_dag_claim_catches_the_net_that_breaks_it() {
         CompiledWorkflow compiled = WorkflowCompiler.compile(diamond(b -> b.maxConcurrency(1)));
-        // A turn starts with a's arrival at j already there: a's run stacks a second.
+        // A turn starts with a's slot already filled; delivery can put a second token there.
         assertViolated(mutant(compiled, WorkflowCompiler.START, t -> rebuilt(t, inputsOf(t), Arc.Out.and(
                 WorkflowCompiler.TURN_ACTIVE, WorkflowCompiler.trigger("a"), WorkflowCompiler.trigger("b"),
+                WorkflowCompiler.rearm("j", "a"), WorkflowCompiler.rearm("j", "b"),
                 WorkflowCompiler.from("j", "a")), p -> true)), "j takes one arrival from a");
         // j takes no permit but gives one back: the permits multiply.
         String runJ = WorkflowCompiler.runTransition("j");
@@ -662,24 +809,77 @@ class WorkflowCompilerTest {
         CompiledWorkflow compiled = WorkflowCompiler.compile(chain(fn("a"), fn("b")));
         String runA = WorkflowCompiler.runTransition("a");
         // a hands b a second idle token: b could run twice at once.
+        var cancelledA = Arc.Out.and(WorkflowCompiler.cancelled("a"));
         assertViolated(mutant(compiled, runA, t -> rebuilt(t, inputsOf(t), Arc.Out.xor(
                 Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.trigger("b"), WorkflowCompiler.idle("b")),
-                Arc.Out.and(WorkflowCompiler.idle("a")),
-                Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.FAILED)), p -> true)), "b is serial");
+                cancelledA, Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.FAILED)), p -> true)),
+                "b is serial");
         // a mints a permit: a second turn could start while this one runs.
         assertViolated(mutant(compiled, runA, t -> rebuilt(t, inputsOf(t), Arc.Out.xor(
                 Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.trigger("b"), AdkColours.TURN_PERMIT),
-                Arc.Out.and(WorkflowCompiler.idle("a")),
-                Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.FAILED)), p -> true)),
+                cancelledA, Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.FAILED)), p -> true)),
                 "the permit never doubles");
         // A turn starts without the permit: two turns at once.
         assertViolated(mutant(compiled, WorkflowCompiler.START, t -> rebuilt(t,
                 new Arc.In[] {Arc.In.one(WorkflowCompiler.INPUT)}, t.outputSpec(), p -> true)),
                 "one turn at a time");
         // The empty end no longer waits for idle nodes: it fires while a node
-        // runs, and that node's output then has no turn to end.
-        assertViolated(mutant(compiled, WorkflowCompiler.END_EMPTY, t -> rebuilt(t, inputsOf(t), t.outputSpec(),
-                p -> !p.name().endsWith("/idle"))), "deadlock free", "one end per input");
+        // runs. The turn model sees the early end itself, on the full net,
+        // though the stale drops would drain what the run leaves.
+        CompiledWorkflow early = mutant(compiled, WorkflowCompiler.END_EMPTY, t -> rebuilt(t, inputsOf(t),
+                t.outputSpec(), p -> !p.name().endsWith("/idle")));
+        assertViolated(early, "a turn ends once its work is done, by the end its outputs call for");
+    }
+
+    /**
+     * The abort claims catch the nets that break the abort family: an abort
+     * that leaves the turn active (the safety claims hear aborts), and
+     * aborts or stale outputs that nothing drains ("recovers from an
+     * abort"). The topology probe also removes each retry drop; the clock
+     * test checks that disposal does not wait for the delay.
+     */
+    @Test
+    @EnabledIf("z3Available")
+    void each_abort_claim_catches_the_net_that_breaks_it() {
+        CompiledWorkflow compiled = WorkflowCompiler.compile(chain(fn("a"), fn("b")));
+        // The abort hands the permit back but leaves the turn active: it
+        // reads wf/turnActive instead of taking it, its other arcs kept.
+        assertViolated(mutant(compiled, WorkflowCompiler.ABORT_TURN, t -> {
+            var b = Transition.builder(t.name()).inputs(Arc.In.one(AdkColours.TURN_ABORT))
+                    .outputs(t.outputSpec()).read(WorkflowCompiler.TURN_ACTIVE)
+                    .timing(t.timing()).priority(t.priority());
+            t.reads().forEach(b::readArc);
+            t.inhibitors().forEach(b::inhibitorArc);
+            t.resets().forEach(b::resetArc);
+            return b.build();
+        }), "one turn at a time");
+        // An abort that finds no turn stays on its place.
+        assertViolatedWithout(compiled, n -> n.equals(WorkflowCompiler.DROP_ABORT), "recovers from an abort");
+        // A terminal output a run in flight puts down after the abort stays, and no turn starts again.
+        assertViolatedWithout(compiled, n -> n.equals("Wf_DropStale_wf_b_terminalOutput"),
+                "recovers from an abort");
+    }
+
+    /**
+     * As {@link #assertViolated}, on {@code compiled}'s verified net without
+     * the transitions whose names {@code drop} admits (dropped once their
+     * actions are bound, since binding needs every one).
+     */
+    static void assertViolatedWithout(CompiledWorkflow compiled, java.util.function.Predicate<String> drop,
+                                      String... claims) {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var node = PetriWorkflow.builder(compiled).orchestratorExecutor(executor).build();
+            PetriNet full = node.net(false);
+            var net = PetriNet.builder(full.name());
+            full.places().forEach(net::place);
+            full.transitions().stream().filter(t -> !drop.test(t.name())).forEach(net::transition);
+            PetriNet mutant = net.build();
+            var results = node.turnClaims(mutant, 2);
+            for (String claim : claims) {
+                assertWithMessage("%s: %s", claim, results.get(claim).report())
+                        .that(results.get(claim).isViolated()).isTrue();
+            }
+        }
     }
 
     static Arc.In[] inputsOf(Transition t) {
@@ -709,13 +909,16 @@ class WorkflowCompilerTest {
         return new CompiledWorkflow(compiled.workflow(), compiled.nodes(), compiled.budgets(), net.build());
     }
 
-    static void assertViolated(CompiledWorkflow mutant, String... claims) {
+    // Ask the named property on the same model as verify(2). A broken
+    // safety guard can make the unrelated turn graph unbounded.
+    static void assertViolated(CompiledWorkflow mutant, String claim) {
         try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
-            var results = PetriWorkflow.builder(mutant).orchestratorExecutor(executor).build().verify(2);
-            for (String claim : claims) {
-                assertWithMessage("%s: %s", claim, results.get(claim).report())
-                        .that(results.get(claim).isViolated()).isTrue();
-            }
+            var node = PetriWorkflow.builder(mutant).orchestratorExecutor(executor).build();
+            var graph = mutant.graph();
+            var bound = node.safetyClaims(graph).get(claim);
+            var result = bound == null ? node.turnClaims(2).get(claim)
+                    : node.verifier(node.net(true), 2, graph).property(bound).verify();
+            assertWithMessage("%s: %s", claim, result.report()).that(result.isViolated()).isTrue();
         }
     }
 }

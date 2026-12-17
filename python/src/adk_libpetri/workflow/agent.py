@@ -337,7 +337,7 @@ class PetriWorkflow(NetNodeBase):
                 return runner.inject(INPUT, start)
 
         scope.result = None
-        async for _ in self._turn(ctx, runner, inject):
+        async for _ in self._turn(ctx, runner, inject, strict_abort=True):
             pass  # the net's marker event; its result is on the scope
         result = scope.result
         if result is None:

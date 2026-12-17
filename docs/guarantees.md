@@ -30,7 +30,7 @@ what the README calls "ADK side pinned by a test". Read
 | [Silence escalation ladder](#g5-escalation-ladders-timed-recovery-as-places) | `delayed` rungs under `inhibitor(MODEL_ACTIVE)` | Not modelled | Behavioural | Clock tests, to the millisecond |
 | [Voice composition deadlock-free](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | Env places modelled `bounded(1)` | Not modelled | Proven, no foil | `deadlock_free` only |
 | [VAD edges recovered](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | `VadTapGemini` plus the `Vad` window | ADK Java 2.0.0 maps them to an error | Behavioural + foil | Java only; ADK Python keeps the edges |
-| [Compiled workflow safety](../README.md#compile-a-workflow) | Turn permit, idle place per node, terminal-conflict ends, retries as a loop in the net | Raises at finalize; ends the branch on an unmatched route | Proven, no foil | Python; Java for graphs of function nodes and `JoinNode`s with routes, several terminals, cycles, and a node's retries and timeout ([ADR 0014](adr/0014-java-node-architecture.md), `PetriWorkflow.verify(k)`) |
+| [Compiled workflow safety](../README.md#compile-a-workflow) | Turn permit, idle place per node, explicit turn ends and retry loops | Raises on terminal conflict; ends the branch on an unmatched route | Structural checks, no foil | Both ports for their supported graphs ([ADR 0014](adr/0014-java-node-architecture.md)); Python separately checks for terminal conflict |
 | [Blueprint claims](../README.md#write-the-net-in-yaml-or-json) | The claims in `prove:` | Not modelled | Proven, no foil | Python only; per the claim's printed scope |
 
 Unless a row says otherwise, both ports run the same proof.
@@ -117,22 +117,64 @@ transition failure runs on the session's next net, behind any turn that
 reached that net first. An invocation that goes away before its answer
 aborts its turn (Python: ADK's server sets `abort_signal` and cancels the
 task when the client presses stop or goes away; Java's `PetriAgent`: a
-disposed `Flowable`), and the session keeps serving. Java's `PetriWorkflow`
-has no abort family yet: a disposed turn drains, since ADK cancels the node
-runs in flight (the turn's first failure likewise cancels all of them), and
-a node waiting to retry hands its idle token back only after its backoff
-(its next attempt runs nothing); the next turn is admitted once the net
-has ended the disposed one; a session-end close waits until the net is
-quiescent (during a backoff of a running turn, for the rest of the turn,
-the node's remaining attempts and backoffs and the nodes after it
-included, at most 15 s of backoffs under ADK's default retry policy;
-after the turn was disposed, for the pending backoff only); a transition
-failure in the net, during a turn or between turns, discards the
-session's net and fails the turn open when it comes. Otherwise every
-transition failure signals `TURN_ABORT`, then `TURN_FAILED`. The next turn
-is admitted only once the net has taken the previous turn's abort and
-failure signals, so one turn's abort never meets the next caller's input
-([ADR 0005](adr/0005-llm-agent-turn-permit.md), amended 2026-12-04).
+disposed `Flowable`; Java's `PetriWorkflow`: a disposed turn, which
+signals `TURN_ABORT`), and the session keeps serving. A compiled workflow
+starts no new work once its abort is in the marking. The abort waits for
+bookkeeping already in flight, cancels node runs, and drops pending retries
+without waiting out their backoffs. The adapter waits for an accepted
+abort to be taken before admitting the next turn. In Java, a close drains
+the net: it serves a live turn through its remaining work and backoffs,
+and after an accepted abort it still waits for cleanup. If the caller
+leaves after draining starts, the net may refuse the abort. It then waits
+out enabled backoffs and can stop without a marker when ADK cancels a
+child. That runner is not reused. A transition failure during or between
+Java compiled turns discards the
+session's net and fails the turn open when it arrives. The node also discards
+that net if an injection fails exceptionally or an accepted abort cannot
+be observed. A stale snapshot never acknowledges an abort. The stock `PetriAgent`
+abort and failure signaling is unchanged
+([ADR 0005](adr/0005-llm-agent-turn-permit.md)).
+
+A compiled workflow's turn claims are proved on its turn model, in both
+ports (Java's `PetriWorkflow.verify(k)`, Python's `verify_workflow`; ADR
+0014, decision 6). The model keeps retries, distinguishes each turn's
+tokens and firings from the next turn's, models in-flight actions, and
+uses a client that waits for the previous answer or taken abort. By
+contrast, the separate safety bounds (and Python's route lint) fold retries
+and let inputs and aborts arrive independently, with resume arrivals added
+only for interruptible Python workflows.
+
+The turn checks ask whether a new turn starts clean, firings stay within
+one turn, aborts end only their own turn, live work is not dropped, and
+no new work starts after failure, a pending abort or the turn's end.
+They check that the right end fires, that joins wait for all arrivals,
+that an edge reports exhaustion only on an empty budget, and that permits,
+outputs, join slots and credits stay within bounds. Normal ends, including
+Python's waiting end, require a missing slot at each join. Failure and
+abort need not wait for a ready join. Each firing must consume its
+prerequisites and deliver its complete declared outcome. These checks
+cover the net's structure, not the values or effects of its actions.
+For queues that an unbudgeted cycle can grow, the verifier tracks empty
+versus nonempty. A dequeue may leave more work. This covers arbitrary
+lengths but can introduce counterexamples that need checking against the
+actual queue (ADR 0014, decision 6).
+Python tracks the producer of a queued join arrival through dispatch, but
+lets different producers' arrivals be processed in any order in the proof.
+
+The three separate checks are deadlock freedom with aborts only for
+cancelled runs, recovery with arbitrary aborts of the current request,
+and a total of `k` end markers plus aborts that end a turn at modeled
+quiescence. A late abort dropped after a marker does not count again.
+Interruptible Python workflows also get up to `k` resumes; unused resume
+opportunities count toward the total of `2k`. A resume checks every parked
+request before waiting again; the model covers both outcomes of matching
+an interrupt id, not the comparison itself. `deadlock=False` in Python
+omits the three checks. None promises that a turn eventually ends.
+
+Each port's topology probe requires a violation on some shape at `k=2`
+for each normalized compiler rule it mutates. The probes remove transitions
+or individual arcs, including inputs and outputs (with XOR alternatives
+considered); one witness per rule is enough, not one per emitted instance.
 
 The permit is a seeded token because the verifier lets an inhibitor-guarded
 transition start twice from one marking; exclusion needs a token that both
@@ -176,7 +218,7 @@ budget is empty. K is `reaskBudget` / `reask_budget` (default 3).
 second turn's seed ([How to read the proofs](#how-to-read-the-proofs)).
 
 **Limits.** The budget bounds autonomous runaway only: the LLM-and-tool loop,
-and in Python a workflow back edge the caller budgets
+and in either port a workflow back edge the caller budgets
 ([ADR 0007](adr/0007-compiled-workflow-back-edge-budgets.md)).
 
 ## G3 Typed fallbacks: no dead letters
@@ -345,9 +387,10 @@ net.
 In Python, `SessionExecutorRegistry.strong_owned(idle_timeout=...)` closes a
 session's runner once no turn has used it for that long and it rests at the
 marking it started from; the registry a `PetriWorkflow` or `PetriNet` node
-makes for itself uses 15 minutes. A runner whose marking holds state is
-checkpointed when the registry has a checkpoint store, and otherwise kept,
-with one warning; an idle run is saved as it rests and ended, so a timer due
+makes for itself uses 15 minutes. A runner whose marking holds state
+(including spent workflow credits) is checkpointed when the registry has a
+checkpoint store, and otherwise kept with one warning. An idle run is saved
+as it rests and ended, so a timer due
 in between fires again after a resume (at least once). `PetriRunner.close` is bounded (30 s by default): past it
 the run is killed, and `close` returns `False` only if even the kill does
 not end it within a second (a blocked synchronous action). Details are in
@@ -483,8 +526,9 @@ its tests in both ports.
   exact because the actions involved are synchronous.
 - **Pattern bounds are per turn.** Results carry no turn stamp, so only the
   permit bound is claimed across turns.
-- **Budget bounds are stated in seeds.** libpetri models a seed of N permits
-  as one token, so the claim is that a place never holds a second seed.
+- **Stock reask bounds are stated in seeds.** libpetri models a stock reask
+  seed of N permits as one token. Compiled-workflow budgets instead count
+  actual credits, split between remaining and spent places (ADR 0007).
 
 ### Evidence
 
@@ -501,10 +545,11 @@ its tests in both ports.
 | Deadlock-free | voice composition, env places `bounded(1)` | `VoiceSessionDemoTest` | [G5](#g5-escalation-ladders-timed-recovery-as-places), [G6](#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) |
 | One commit and one event per turn; exclusive verdicts; each deadlock-free | Patterns A, B, C | `Pattern{A,B,C}_*DemoTest`, YAML twins | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
 | The race permit never stacks across turns | Pattern A, two arrivals | `PatternA_SpeculativeRaceDemoTest` | [G4](#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) |
-| Every safety claim, deadlock freedom and recovery from an abort on sample DAGs (linear, router, fan-join, retrying, concurrent, budgeted cycle) | compiled workflows | Python: `tests/workflow/test_compile.py` | [Compile a Workflow](../README.md#compile-a-workflow) |
-| One turn at a time, the permit never doubles, one terminal output, each node serial, each join arrival single, with `maxConcurrency` K the permits never exceed K; with exactly k inputs, deadlock-free and one end per input; blind to priorities (what a priority orders rests on the arcs `WorkflowCompilerTest` pins); five mutants each violate the claim their guard upholds: on a chain a second idle token, a minted permit, a start without the permit, an empty end that does not wait for idle nodes; on a capped diamond a run that takes no permit but gives one back ("the permits never exceed 1"); a sixth, an arrival `Wf_Start` injects on the capped diamond, violates "j takes one arrival from a" as a non-vacuity check, not a broken guard (the claim is guarded twice, by `Wf_Start`'s inhibitor and the turn ends' resets, and removing only one leaves it proven) | compiled route-free DAGs (a chain, a diamond, and a nested fan-out with two joins and a cap), `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
-| With several terminals each keeps one output, each back-edge budget is seeded once; the claims above too; on a cycle no budget bounds, safety and deadlock freedom but not that a turn ends; two mutants each violate one of these claims: a run that mints budget, a terminal run twice that no longer replaces its earlier output | compiled graphs with routes, several terminals and cycles (a router with three terminals, a budgeted and an unbudgeted loop, a join on a cycle), `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerRoutesTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
-| A node's retry loop folded away, every claim keeps its verdict: Proven on the folded and on the run net at k = 1 and 2, checked on sample workflows (a retried node; a capped workflow with a retried node beside a sibling; a join of two retried predecessors); the fold itself is the net with one attempt per node | compiled workflows with node retries, `PetriWorkflow.verify(k)` | Java: `workflow/WorkflowCompilerTest` (`folding_the_retry_loop_keeps_the_verdicts`, `the_folded_net_is_the_net_with_one_attempt_per_node`) | [ADR 0014](adr/0014-java-node-architecture.md) |
+| Safety and turn claims, deadlock freedom and recovery from an abort on sample workflows | linear, routed, fan-join, retrying, capped and budgeted-cycle workflows | Python: `tests/workflow/test_compile.py` | [Compile a Workflow](../README.md#compile-a-workflow) |
+| One turn at a time; permit, idle, terminal and join-arrival bounds; a cap bounds concurrency permits; turn claims on the unfolded model | route-free DAGs with independent safety arrivals and a sequenced turn client, `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
+| Bounds on each terminal's output and on budget credits; turn claims also checked on an unbudgeted loop, without a termination promise | routed and multi-terminal graphs, budgeted and unbudgeted loops, and a cyclic join, `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerRoutesTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
+| Turn claims checked through public verification and against mutants; probes require a violating witness per normalized rule; both model builders agree arc for arc on the same Java fixture run nets | retry, fan-out, join, route, cap, loop and conflict shapes; Python also repeated arrivals and interrupted turns, `k=2` | Java: `workflow/TurnModelTest`, `workflow/WorkflowTopologyProbeTest`, `spec/SpecFixturesTest`; Python: `tests/workflow/test_turn_claims.py`, `test_turn_model_fixtures.py`, `test_topology_probe.py` | [ADR 0014](adr/0014-java-node-architecture.md) |
+| Safety and turn verdicts agree on the retry-folded and run nets at `k=1` and `k=2`; the folded shape is the one-attempt net | a retried node, a capped retry beside a sibling, and a join of retried predecessors | Java: `workflow/WorkflowCompilerTest` (`folding_the_retry_loop_keeps_the_verdicts`, `the_folded_net_is_the_net_with_one_attempt_per_node`) | [ADR 0014](adr/0014-java-node-architecture.md) |
 | Each blueprint's `prove:` claims, including a composed net that mounts the race twice and an `llm_agent` | YAML blueprints | Python: `tests/net`, `demos/patterns/yaml` | [YAML or JSON](../README.md#write-the-net-in-yaml-or-json) |
 | One answer at rest, no stranded reply, and a join only on matching names | Search and recommendations (one turn for count, two for orphan checks) | Python: `tests/net/test_authoring.py` | [Motif](../python/src/adk_libpetri/net/AUTHORING.md#search-and-recommendations-assemble-only-matching-replies) |
 | Rest counts and marked sinks; at most one name; isolated arrival and result contracts | Small blueprint nets with positive and negative cases | Python: `tests/net/test_prove_{count,alignment,contract}.py` | [Authoring guide](../python/src/adk_libpetri/net/AUTHORING.md) |

@@ -39,7 +39,7 @@ from adk_libpetri.workflow import (
 from support.fake_llm import ScriptedLlm, call, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, function_response, msg
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, function_response, msg
 
 QUESTION = "What discount does customer c123 get?"
 TIER = "Verified VIP Member"
@@ -212,15 +212,14 @@ def test_lookup_workflow_proofs() -> None:
             " place_bound(lookup_customer_data/terminalOutput, 1)"
         ),
         "lookup_customer_data runs serially: place_bound(lookup_customer_data/idle, 1)",
-        "deadlock_free",
-        "recovers from an abort: deadlock_free",
+        *TURN_CLAIMS,
+        *DEADLOCK_CLAIMS,
     }
     assert all(p.proven for p in proofs.values()), {k: p.result.verdict for k, p in proofs.items()}
-    assert proofs["deadlock_free"].kind == "deadlock"
-    assert proofs["recovers from an abort: deadlock_free"].kind == "deadlock"
-    assert {p.kind for label, p in proofs.items() if not label.endswith("deadlock_free")} == {
-        "safety"
-    }
+    assert {proofs[c].kind for c in DEADLOCK_CLAIMS} == {"deadlock"}
+    assert {proofs[c].kind for c in TURN_CLAIMS} == {"turn"}
+    others = set(proofs) - set(TURN_CLAIMS) - set(DEADLOCK_CLAIMS)
+    assert {proofs[label].kind for label in others} == {"safety"}
 
 
 async def test_compiled_lookup_workflow_is_a_drop_in_tool(orchestrator) -> None:  # type: ignore[no-untyped-def]

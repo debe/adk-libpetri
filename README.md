@@ -53,11 +53,12 @@ runner = InMemoryRunner(node=PetriWorkflow.from_compiled(compiled, orchestrator=
 `agent_class: adk_libpetri.workflow.PetriWorkflow` does the same from
 `root_agent.yaml`. The net schedules the work (triggers, routes, joins,
 retries, concurrency, interrupts, the turn), and each ADK node still runs
-through ADK's own node runner inside the invocation. The proofs add what a
-graph leaves to the runtime: one turn at a time per session, at most one
-terminal output, every node serial, no stuck turn, also after an abort (not
-claimed when a node can be interrupted) and, with
-`back_edge_budget`, a bounded loop
+through ADK's own node runner inside the invocation. The verifier checks
+one turn at a time per session, serialized nodes, at most one retained output
+per terminal at a time, and no stranded work at rest, including after an abort and in
+an interruptible workflow. Python also checks for two retained terminal
+outputs at ordinary finalization, which would fail the run. `back_edge_budget` limits
+traversals of a chosen edge; these checks do not prove termination
 ([ADR 0007](docs/adr/0007-compiled-workflow-back-edge-budgets.md)).
 
 The 24 runnable samples under `contributing/samples` in google/adk-python
@@ -177,7 +178,7 @@ produced it ([ADR 0009](docs/adr/0009-web-ui-and-builder-assistant.md)).
 | [One commit per turn: race, quorum, optimistic commit](docs/guarantees.md#g4-at-most-one-commit-per-turn-race-optimistic-commit-quorum) | A consumed permit, `exactly: 3`, an xor verdict | Python: a join waits for every branch, and losers are not cancelled; Java: the first escalation wins | Proven, ADK side pinned by a test |
 | [Silence escalation ladder](docs/guarantees.md#g5-escalation-ladders-timed-recovery-as-places) | Delayed rungs under an inhibitor | Not modelled | Tested on a virtual clock |
 | [Voice composition is deadlock-free](docs/guarantees.md#g6-full-duplex-vad-barge-in-chunk-drop-ordering-experimental) | Environment places modelled `bounded(1)` | Not modelled | Proven |
-| [Compiled workflow safety](#compile-a-workflow) | Turn permit, an idle place per node, a terminal-conflict place | Checked at runtime | Proven (Python) |
+| [Compiled workflow safety](#compile-a-workflow) | Turn permit, an idle place per node, explicit turn ends | Terminal conflicts checked at runtime | Checked in both ports for their supported graphs ([proof scope](docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn)) |
 | [Blueprint claims](#write-the-net-in-yaml-or-json) | The claims in `prove:` | Not modelled | Proven per claim |
 
 Each claim's scope, mechanism and test are in
@@ -271,17 +272,17 @@ Each one rules out a class of bug by construction.
 3. **Typed colours per domain concept.** Never one `Place<Map<String,
    Object>>` bag. The single bag-shaped colour, `LegacySessionWrite`, serves
    only the Session export bridge.
-4. **Zero forks.** ADK plugs in through `PetriAgent` (and, in Python,
-   `PetriWorkflow` and `PetriNet`). Where a defect lives in ADK's wrapper over genai, thin user
-   code wraps or bypasses it.
+4. **Zero forks.** ADK plugs in through `PetriAgent`, `PetriWorkflow` and,
+   in Python, `PetriNet`. Where a defect lives in ADK's wrapper over genai,
+   thin user code wraps or bypasses it.
 5. **Observability is an `EventStore` decorator chain.** `OtelEventStore`,
    `EventStore.logging()` and your own stores wrap each other.
    `failures()` is control flow: it ends a turn and never carries net
    state.
-6. **Autonomous loops are bounded structurally**, by the
-   [reask-budget pattern](docs/guarantees.md#g2-bounded-autonomous-loops-reask-budget):
-   the LLM-and-tool loop and, in Python, a workflow back edge the caller
-   budgets. Other loops need bounds of their own.
+6. **Autonomous loops are bounded structurally**: the LLM-and-tool loop
+   uses a [reask budget](docs/guarantees.md#g2-bounded-autonomous-loops-reask-budget),
+   and a compiled workflow can budget a [specific back edge](docs/adr/0007-compiled-workflow-back-edge-budgets.md).
+   Other loops need bounds of their own.
 7. **The framework is the composition primitives**: `NetSpec.compose` and
    blueprints in Python, `compose` and `SubnetDef.fromNet` in Java. Stock
    subnets are starting points ([catalog](docs/guarantees.md#stock-subnets)).

@@ -19,12 +19,13 @@ from typing import Any, ClassVar
 
 import pytest
 from google.adk import Event
-from google.adk.workflow import JoinNode, Node, RetryConfig, Workflow, node
+from google.adk.workflow import START, JoinNode, Node, RetryConfig, Workflow, node
 
 from adk_libpetri.workflow import PetriWorkflow, compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .adk_samples._harness import Run, run, run_both
+from .adk_samples._harness import Run, msg, run, run_both
+from .test_adk_2_13_parity import join_outputs
 
 
 def paths(r: Run) -> list[str]:
@@ -122,9 +123,8 @@ async def test_a_join_on_a_cycle_keeps_a_setup_steps_arrival(orchestrator) -> No
     native, petri, _ = await run_both(
         join_with_setup, ["go"], orchestrator, back_edge_budget={("check", "a"): 3}
     )
-    joins = ["root@1/j@1", "root@1/j@2", "root@1/j@3"]
     for r in (native, petri):
-        assert [p for p in paths(r) if p.startswith("root@1/j@")] == joins
+        assert join_outputs(r) == [(f"root@1/j@{n}", {"setup": "cfg", "a": n}) for n in (1, 2, 3)]
         assert r.final_output == "end ('cfg', 3)"
     assert paths(petri) == paths(native)
     assert errors(petri) == errors(native) == []
@@ -135,10 +135,8 @@ async def test_start_counts_as_arrived_at_a_join_on_a_cycle(orchestrator) -> Non
         join_with_start, ["go"], orchestrator, back_edge_budget={("check", "a"): 3}
     )
     for r in (native, petri):
-        assert [p for p in paths(r) if p.startswith("root@1/j@")] == [
-            "root@1/j@1",
-            "root@1/j@2",
-            "root@1/j@3",
+        assert join_outputs(r) == [
+            (f"root@1/j@{n}", {START.name: msg("go"), "a": n}) for n in (1, 2, 3)
         ]
         assert r.final_output == "end 3"
     assert paths(petri) == paths(native)
@@ -150,10 +148,8 @@ async def test_start_counts_as_arrived_at_a_join_off_a_cycle(orchestrator) -> No
         join_after_self_loop, ["go"], orchestrator, back_edge_budget={("a", "a"): 3}
     )
     for r in (native, petri):
-        assert sorted(p for p in paths(r) if p.startswith("root@1/j@")) == [
-            "root@1/j@1",
-            "root@1/j@2",
-            "root@1/j@3",
+        assert sorted(join_outputs(r), key=lambda row: row[0]) == [
+            (f"root@1/j@{n}", {START.name: msg("go"), "a": n}) for n in (1, 2, 3)
         ]
     # j fires once per run of a; which run's show ends last is scheduling
     # order (the report's "fan-out order"), so compare the runs as sets.
@@ -165,7 +161,7 @@ def test_the_net_reads_a_kept_arrival_and_consumes_the_rest() -> None:
     cw = compile_workflow(join_with_setup(), back_edge_budget={("check", "a"): 3})
     run = cw.spec.transition("Wf_j_Run")
     assert "wf/j/from/a" in {i.place.name for i in run.inputs}
-    assert {p.name for p in run.reads} == {"wf/j/from/setup"}
+    assert {p.name for p in run.reads} == {"wf/j/from/setup", "wf/turnActive"}
     assert (
         "j",
         "join over ['setup', 'a'] (consume semantics except ['setup'], whose arrival "
@@ -177,7 +173,7 @@ def test_the_net_reads_a_kept_arrival_and_consumes_the_rest() -> None:
         join_after_self_loop(), back_edge_budget={("a", "a"): 3}
     ).spec.transition("Wf_j_Run")
     assert "wf/j/from/a" in {i.place.name for i in run.inputs}
-    assert {p.name for p in run.reads} == {"wf/j/from/__START__"}
+    assert {p.name for p in run.reads} == {"wf/j/from/__START__", "wf/turnActive"}
 
 
 def test_a_join_whose_only_predecessor_is_start_fires_once() -> None:
@@ -191,7 +187,7 @@ def test_a_join_whose_only_predecessor_is_start_fires_once() -> None:
         "Wf_j_Run"
     )
     assert "wf/j/from/__START__" in {i.place.name for i in run.inputs}
-    assert not run.reads
+    assert [p.name for p in run.reads] == ["wf/turnActive"]  # START's arrival is not read
 
 
 @requires_z3
@@ -209,7 +205,7 @@ def test_a_join_with_kept_arrivals_proves_safety_and_deadlock_freedom(make, budg
     verdicts = {
         p.label: p.result.verdict
         for p in verify_workflow(cw, k=2)
-        if p.kind in ("safety", "deadlock")
+        if p.kind in ("safety", "turn", "deadlock")
     }
     assert all(v == "proven" for v in verdicts.values()), verdicts
 

@@ -17,7 +17,7 @@ from google.adk.workflow import Workflow
 from adk_libpetri.workflow import compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, run, run_both
 from . import agent
 
 SENTENCE = (
@@ -122,11 +122,11 @@ def test_report() -> None:
 def test_every_safety_claim_and_deadlock_freedom_is_proven() -> None:
     proofs = verify_workflow(compile_workflow(make()), k=1)
     verdicts = {p.label: p.result.verdict for p in proofs}
-    assert {p.kind for p in proofs} == {"safety", "deadlock"}
-    assert "deadlock_free" in verdicts
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)
     assert (
         "stream_sentence keeps one output: place_bound(stream_sentence/terminalOutput, 1)"
         in verdicts
     )
-    assert len(verdicts) == 3 + len(NODES) + 2
+    assert len(verdicts) == 3 + len(NODES) + len(TURN_CLAIMS) + len(DEADLOCK_CLAIMS)
     assert all(v == "proven" for v in verdicts.values()), verdicts

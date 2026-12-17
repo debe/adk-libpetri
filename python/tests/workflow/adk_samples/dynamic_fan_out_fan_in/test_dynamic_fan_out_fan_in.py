@@ -30,7 +30,7 @@ from adk_libpetri.workflow import compile_workflow, verify_workflow
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, run, run_both
 
 TURNS = ["AI, Cloud Computing, Quantum Computing", "Python, Go, Rust, TypeScript"]
 
@@ -167,12 +167,15 @@ def test_proofs() -> None:
         "permit never doubles: place_bound(turnPermit, 1)",
         "orchestrator keeps one output: place_bound(orchestrator/terminalOutput, 1)",
         "orchestrator runs serially: place_bound(orchestrator/idle, 1)",
-        "deadlock_free",
-        "recovers from an abort: deadlock_free",
+        *TURN_CLAIMS,
+        *DEADLOCK_CLAIMS,
     }
     assert all(p.proven for p in proofs.values()), {k: p.result.verdict for k, p in proofs.items()}
     assert {p.label: p.kind for p in proofs.values()} == {
-        label: ("deadlock" if label.endswith("deadlock_free") else "safety") for label in proofs
+        label: (
+            "deadlock" if label in DEADLOCK_CLAIMS else "turn" if label in TURN_CLAIMS else "safety"
+        )
+        for label in proofs
     }
 
 

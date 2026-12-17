@@ -387,12 +387,14 @@ class PetriWorkflowParityTest {
     }
 
     /**
-     * A turn disposed in flight (a client gone) ends in the net by itself:
-     * ADK cancels the node it was running, which interrupts the node's body,
-     * the run hands its idle token back, and the turn ends empty. The
+     * A turn disposed in flight (a client gone) ends in the net: the
+     * dispose's abort ({@code Wf_AbortTurn}) ends the turn and cancels the
+     * node it was running, as ADK's own cancel of the node does, which
+     * interrupts the node's body, and the run hands its idle token back. The
      * session's next turn then answers normally, and the net is back at rest.
-     * The gate the first body waits on is never opened, so nothing but that
-     * cancellation can end the first turn.
+     * The gate the first body waits on is never opened, so nothing but a
+     * cancellation can end the first turn. {@code PetriWorkflowAbortTest}
+     * checks which transitions end it.
      */
     @Test
     void a_disposed_turn_drains_and_the_next_turn_answers() throws Exception {

@@ -18,7 +18,7 @@ from google.adk.workflow import Workflow
 from adk_libpetri.workflow import compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, function_response, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, function_response, run, run_both
 from . import agent
 
 OUTPUT = {
@@ -153,14 +153,13 @@ def test_proofs(opts: dict[str, Any]) -> None:
     proofs = verify_workflow(cw, k=1)
     verdicts = {p.label: p.result.verdict for p in proofs}
     assert all(v == "proven" for v in verdicts.values()), verdicts
-    assert all(p.label.endswith("[on the match-free over-approximation]") for p in proofs)
-    assert {p.kind for p in proofs} == {"safety"}  # no routes, no deadlock claim
-    assert "deadlock_free" not in verdicts  # not claimed with interruptible nodes
-    suffix = " [on the match-free over-approximation]"
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
     assert set(verdicts) == {
-        "one turn at a time: place_bound(turnActive, 1)" + suffix,
-        "permit never doubles: place_bound(turnPermit, 1)" + suffix,
-        "summarize keeps one output: place_bound(summarize/terminalOutput, 1)" + suffix,
-        "fetch_weather runs serially: place_bound(fetch_weather/idle, 1)" + suffix,
-        "summarize runs serially: place_bound(summarize/idle, 1)" + suffix,
+        "one turn at a time: place_bound(turnActive, 1)",
+        "permit never doubles: place_bound(turnPermit, 1)",
+        "summarize keeps one output: place_bound(summarize/terminalOutput, 1)",
+        "fetch_weather runs serially: place_bound(fetch_weather/idle, 1)",
+        "summarize runs serially: place_bound(summarize/idle, 1)",
+        *TURN_CLAIMS,
+        *DEADLOCK_CLAIMS,
     }

@@ -32,7 +32,9 @@ class TurnRunsTest {
         assertThat(outputs.get()).isEqualTo(1);
         assertThat(b.done().isDone()).isTrue();
         assertThat(bChild.isDisposed()).isTrue();
-        assertThat(given.get()).isEqualTo(2);  // both idle tokens back, once each
+        // The failed run's outputs hand its node back; the cancelled one goes
+        // to the net's hand-back place, once.
+        assertThat(given.get()).isEqualTo(1);
 
         var late = runs.run(NONE);
         var subscribed = new AtomicInteger();
@@ -44,8 +46,8 @@ class TurnRunsTest {
     }
 
     /**
-     * A retried failure holds the run: it writes the retry token, hands no
-     * idle token back and fails nothing, so a sibling goes on running.
+     * A retried failure holds the run: it writes the retry token, is not
+     * cancelled and fails nothing, so a sibling goes on running.
      */
     @Test
     void a_held_run_hands_nothing_back_and_fails_no_sibling() {
@@ -97,13 +99,13 @@ class TurnRunsTest {
         assertThat(failures).containsExactly(new WorkflowCompiler.WorkflowFailure("a", moved));
         assertThat(retried.get()).isEqualTo(0);
         assertThat(bChild.isDisposed()).isTrue();
-        assertThat(given.get()).isEqualTo(2);
+        assertThat(given.get()).isEqualTo(1);  // b's cancel; a's failure outputs hand a back
     }
 
     /**
      * A hold and a cancel race on the one end: whichever comes first decides.
-     * A cancelled run's retry is not held, and its idle token goes back once;
-     * a held run is not cancelled, and hands nothing back.
+     * A cancelled run's retry is not held, and it goes to the hand-back
+     * place once; a held run is not cancelled.
      */
     @Test
     void a_hold_and_a_cancel_are_decided_by_the_one_end() {
@@ -201,16 +203,16 @@ class TurnRunsTest {
     @Test
     void a_child_that_settles_as_it_starts_ends_the_run() {
         var runs = new TurnRuns();
-        var given = new AtomicInteger();
+        var cancelled = new AtomicInteger();
         var outputs = new AtomicInteger();
-        var run = runs.run(given::incrementAndGet);
+        var run = runs.run(cancelled::incrementAndGet);
         Disposable child = Disposable.empty();
         assertThat(run.start(() -> {
             run.end(outputs::incrementAndGet);
             return child;
         })).isTrue();
         assertThat(run.done().isDone()).isTrue();
-        assertThat(given.get()).isEqualTo(1);
+        assertThat(cancelled.get()).isEqualTo(0);
         assertThat(outputs.get()).isEqualTo(1);
         assertThat(child.isDisposed()).isTrue();
     }

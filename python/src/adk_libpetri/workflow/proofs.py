@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import libpetri as lp
 
 from .. import colours as C
-from .._spec import NetSpec
-from .compiler import CONFLICT, RESUME_IN, TURN_ACTIVE, CompiledWorkflow, TurnScope
+from .compiler import CONFLICT, RESUME_IN, TURN_ACTIVE, CompiledWorkflow, TurnScope, turn_roles
+from .turn_model import CLAIMS, _never, in_flight_split, proof_spec, verify_turns
 
-Kind = Literal["safety", "deadlock", "route coverage"]
+Kind = Literal["safety", "turn", "deadlock", "route coverage"]
 
 
 DEFAULT_K = 2
@@ -36,7 +36,7 @@ class WorkflowProof:
     """What the proof assumed arrives from outside, e.g. ``userIn: at most 1
     arrival(s)``."""
     notes: tuple[str, ...] = ()
-    """Assumptions the verdict rests on (the match-free over-approximation)."""
+    """Additional assumptions the verdict rests on."""
 
     @property
     def proven(self) -> bool:
@@ -59,7 +59,7 @@ def workflow_properties(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]:
             cw.terminal_place(n).name, 1
         )
     if len(terminals) > 1:
-        label = "at most one terminal node outputs (ADK raises otherwise)"
+        label = "at most one retained terminal output at ordinary finalization"
         props[f"{label}: unreachable(terminalConflict)"] = lp.unreachable([CONFLICT.name])
     for n in cw.node_names:
         props[f"{n} runs serially: place_bound({n}/idle, 1)"] = lp.place_bound(
@@ -76,14 +76,9 @@ def route_coverage(cw: CompiledWorkflow) -> dict[str, lp.SmtProperty]:
     return {f"route coverage: unreachable({unmatched})": lp.unreachable(unmatched)}
 
 
-def _interrupt_matches(spec: NetSpec) -> bool:
-    return any(t.match is not None for t in spec.transitions)
-
-
 def claim_count(cw: CompiledWorkflow) -> int:
     """How many proofs :func:`verify_workflow` returns for ``cw`` (with ``deadlock``)."""
-    deadlock = not _interrupt_matches(cw.verification_spec)
-    return len(workflow_properties(cw)) + len(route_coverage(cw)) + 2 * int(deadlock)
+    return len(workflow_properties(cw)) + len(route_coverage(cw)) + len(CLAIMS) + 3
 
 
 def _options(cw: CompiledWorkflow, k: int, exact: bool, aborts: bool) -> dict[str, Any]:
@@ -105,83 +100,89 @@ def verify_workflow(
 ) -> list[WorkflowProof]:
     """One ``verify()`` per property; read ``proven`` (``unknown`` is not a proof).
 
-    Under ``arrivals(k)`` user inputs (``None``: :data:`DEFAULT_K`, two), with up
-    to ``k`` aborts arriving at any moment for the safety claims. Deadlock
-    freedom (with the permit and the egress as the only sinks) is checked under
-    exactly ``k`` arrivals and no abort, and again under at most ``k`` arrivals
-    with up to ``k`` aborts ("recovers from an abort"). The proofs run on
-    :attr:`CompiledWorkflow.verification_spec`, where each retry loop is folded
-    into its run; they hold on the executed net.
+    The safety claims and route coverage: under ``arrivals(k)`` user inputs
+    (``None``: :data:`DEFAULT_K`, two), with up to ``k`` aborts arriving at any
+    moment, on :attr:`CompiledWorkflow.verification_spec`, where each retry
+    loop is folded into its run; they hold on the executed net.
+
+    The turn claims (kind ``turn``) and deadlock freedom (kind ``deadlock``) on
+    the turn model of the run net (:mod:`adk_libpetri.workflow.turn_model`):
+    ``k`` inputs, each sent once the turn before it answered or its abort was
+    taken, as the adapters send them. No turn starts with anything of an
+    earlier one, no firing mixes two turns, an abort ends only its own turn,
+    nothing of a running turn is dropped, no new work starts once the turn failed,
+    was aborted or ended, and a turn ends once its work is done, by the end its
+    outputs call for. Work waits for its prerequisites and the unfolded run
+    respects the resource bounds. Each enabled firing must consume the graph's
+    prerequisites and offer exactly its declared outcomes. On an unbounded
+    fork, verification tracks whether a queue is empty rather than its length;
+    a reported counterexample can therefore require checking the lengths.
+    The join FIFO proof retains each predecessor's identity but allows
+    queued arrivals from different predecessors to be processed in any order.
+    An interruptible workflow also gets up to ``k`` resume batches.
+    Each parked run is checked against a batch before the turn may wait
+    again. A match can resume only its own node, including when several
+    nodes have parked. With ``deadlock=True`` the last three checks are deadlock
+    freedom with aborts only for cancelled runs, recovery under arbitrary aborts,
+    and total end markers plus turn-ending aborts equal to inputs and resumes sent at
+    quiescence. This does not assert termination.
     """
     k = DEFAULT_K if k is None else k
     if k < 1:
         raise ValueError(f"k is a number of user inputs, at least 1; got {k}")
     spec = cw.verification_spec
-    suffix = ""
-    notes: tuple[str, ...] = ()
-    if _interrupt_matches(spec):
-        # Interrupt ids arrive from the environment (unbounded ν-names, NU-040).
-        # Safety is proved on the net with the ν-match guards dropped: that only
-        # adds behaviours, so a bound or unreachability proved there holds on the
-        # real net. Deadlock freedom does not transfer and is not claimed.
-        spec = NetSpec(
-            spec.name,
-            tuple(replace(t, match=None) for t in spec.transitions),
-            spec.extra_places,
-            spec.ports,
-            spec.membership,
-        )
-        suffix = " [on the match-free over-approximation]"
-        notes = (
-            "proved on the net with the interrupt-id match guards dropped, which only "
-            "adds behaviours; deadlock freedom is not claimed",
-        )
-        deadlock = False
-    acts = cw.actions(_StructuralScope())
-    net = spec.build({t: a for t, a in acts.items() if t in spec.transition_names})
+    roles = turn_roles(cw)
+    options = {**verify_options, **_options(cw, k, False, True)}
+    if roles.queues or roles.arrivals:
+        split, _ = in_flight_split(spec, ())
+        spec = proof_spec(split, roles.queues, roles.arrivals)
+        net = spec.build({t.name: _never for t in spec.transitions})
+        options["assume_atomic_firing"] = True  # already split before projection
+    else:
+        acts = cw.actions(_StructuralScope())
+        net = spec.build({t: a for t, a in acts.items() if t in spec.transition_names})
     proofs: list[WorkflowProof] = []
     claims: tuple[tuple[Kind, dict[str, lp.SmtProperty]], ...] = (
         ("safety", workflow_properties(cw)),
         ("route coverage", route_coverage(cw)),
     )
+    scope = _scope(cw, k, False, True)
+    notes = (
+        ("Unbounded queues track empty or nonempty; a dequeue may leave further work.",)
+        if roles.queues
+        else ()
+    )
+    if roles.heads:
+        notes += ("Join arrivals retain their producer but may be processed out of FIFO order.",)
     for kind, props in claims:
         for label, prop in props.items():
-            result = lp.verify(net, prop, **_options(cw, k, False, True), **verify_options)
-            proofs.append(
-                WorkflowProof(label + suffix, result, kind, _scope(cw, k, False, True), notes)
-            )
-    if deadlock:
-        sinks = [
-            C.EVENT_OUT.name,
-            C.TURN_PERMIT.name,
-            "wf/quiet",
-            *(cw.idle_place(n).name for n in cw.node_names),
-        ]
-        if cw.max_concurrency:
-            sinks.append("wf/concurrency")
-        if len(cw.terminal_nodes) > 1:
-            sinks.append(CONFLICT.name)
-        # Without aborts every turn must end by itself; with them, an aborted
-        # turn must leave the net able to serve the next one.
-        for label, exact, aborts in (
-            ("deadlock_free", True, False),
-            ("recovers from an abort: deadlock_free", False, True),
-        ):
-            proofs.append(
-                WorkflowProof(
-                    label,
-                    lp.verify(
-                        net,
-                        lp.deadlock_free(),
-                        **_options(cw, k, exact, aborts),
-                        sink_places=sinks,
-                        **verify_options,
-                    ),
-                    "deadlock",
-                    _scope(cw, k, exact, aborts),
-                )
-            )
+            result = lp.verify(net, prop, **options)
+            proofs.append(WorkflowProof(label, result, kind, scope, notes))
+    turns = verify_turns(
+        cw.spec, roles, cw.initial_counts(), turn_sinks(cw), k, deadlock=deadlock, **verify_options
+    )
+    resumes = f" and up to {k} resume batch(es)" if roles.resume else ""
+    scope = f"{k} input(s){resumes}, each sent after the previous answer or taken abort"
+    for label, result in turns.items():
+        kind = "turn" if label in CLAIMS else "deadlock"
+        proofs.append(WorkflowProof(label, result, kind, scope, notes))
     return proofs
+
+
+def turn_sinks(cw: CompiledWorkflow) -> list[str]:
+    """The places the turn proofs may leave tokens on at rest: the egress, the
+    permit, ``wf/quiet``, each idle token, the concurrency permits and
+    each back-edge budget, split between remaining and spent credits."""
+    sinks = [
+        C.EVENT_OUT.name,
+        C.TURN_PERMIT.name,
+        "wf/quiet",
+        *(cw.idle_place(n).name for n in cw.node_names),
+    ]
+    if cw.max_concurrency:
+        sinks.append("wf/concurrency")
+    sinks += [f"wf/{kind}/{a}->{b}" for a, b in cw.budgets for kind in ("budget", "spent")]
+    return sinks
 
 
 def _scope(cw: CompiledWorkflow, k: int, exact: bool, aborts: bool) -> str:

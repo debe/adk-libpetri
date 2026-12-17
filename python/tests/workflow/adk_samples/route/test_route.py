@@ -22,7 +22,7 @@ from adk_libpetri.workflow import WorkflowTranslationError, compile_workflow, ve
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, llm_agents, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, llm_agents, run, run_both
 from . import agent as sample
 
 USER = "who are you"
@@ -211,15 +211,14 @@ def test_proofs() -> None:
     assert by_kind["route coverage"] == {
         "route coverage: unreachable(['wf/route_on_category/unmatched'])": "violated"
     }
-    assert by_kind["deadlock"] == {
-        "deadlock_free": "proven",
-        "recovers from an abort: deadlock_free": "proven",
-    }
+    assert by_kind["deadlock"] == dict.fromkeys(DEADLOCK_CLAIMS, "proven")
+    assert by_kind["turn"] == dict.fromkeys(TURN_CLAIMS, "proven")
     assert set(by_kind["safety"]) == {
         "one turn at a time: place_bound(turnActive, 1)",
         "permit never doubles: place_bound(turnPermit, 1)",
         *(f"{n} keeps one output: place_bound({n}/terminalOutput, 1)" for n in TERMINALS),
-        "at most one terminal node outputs (ADK raises otherwise): unreachable(terminalConflict)",
+        "at most one retained terminal output at ordinary finalization: "
+        "unreachable(terminalConflict)",
         *(f"{n} runs serially: place_bound({n}/idle, 1)" for n in NODES),
     }
     assert all(v == "proven" for v in by_kind["safety"].values()), by_kind["safety"]

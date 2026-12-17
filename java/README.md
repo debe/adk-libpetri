@@ -480,10 +480,30 @@ move to the Python port's architecture: `PetriWorkflow` (package
 `workflow`, `@Experimental`) compiles a `Workflow` of function nodes and
 joins (fan-out and fan-in, routed edges, several terminal nodes, cycles with
 or without a back-edge budget, `maxConcurrency`, a node's timeout, and its
-retry policy as a loop in the net) into a net, runs it as an ADK node
-(`App.rootNode`, or a child node) and
-proves it with Z3 (`verify(k)`); every other construct is refused with a
-`WorkflowTranslationException`. See
+retry policy as a loop in the net) and runs it as an ADK node
+(`App.rootNode`, or a child node). A fresh input gets its full allowance
+on each budgeted edge. Budgets and concurrency caps must be below
+`Integer.MAX_VALUE`. Capped runs compete for permits after pending edge
+and join deliveries finish, so a direct trigger cannot skip a ready join
+while its arrival is being installed. Ties use static order, not ADK's live
+queue: when routes or repeated triggers change the order, a different sibling
+can run first. A ready join blocks an ordinary end, not failure or abort.
+Unlike Python, Java does not support request-input resume or
+replacing an already-filled join slot with a repeated arrival. Unsupported
+constructs are refused with a `WorkflowTranslationException`.
+
+When a compiled turn is disposed and its abort is accepted, no new work
+starts, pending retries are dropped without waiting out their backoffs, and
+the adapter waits for the net to take the signal before admitting the next
+turn. An indeterminate send or acknowledgement retires the runner instead
+of reusing the old scope. Closing a session drains the net; it does not abort a live turn and
+can refuse an abort if already draining. Stock `PetriAgent` behavior is
+unchanged.
+
+`verify(k)` checks safety bounds on the retry-folded net with independent
+inputs and aborts. The turn checks instead keep retries and model a client
+that sends its next input only after an answer or a taken abort. The counts
+apply at rest and do not prove termination. See
 [ADR 0014](../docs/adr/0014-java-node-architecture.md).
 
 ## Source layout
@@ -513,6 +533,7 @@ src/main/java/org/libpetri/adk/
 │   ├── PetriAgent.java                    # normal, SSE, and live BaseAgent adapter
 │   ├── BidiPetriAgent.java                # Live/BIDI pump behind PetriAgent.Builder.live
 │   ├── CallerContent.java                 # package-private caller-content checks (PetriAgent, live bridge)
+│   ├── TurnSignals.java                   # package-private abort signalling (PetriAgent, NetNodeBase)
 │   ├── NetNodeBase.java                   # turn logic of a net run as an ADK node (experimental)
 │   ├── LiveConnection.java                # genai Live server-message boundary
 │   ├── SessionExecutorRegistry.java       # lazy Map<SessionKey, PetriRunner>
@@ -527,7 +548,7 @@ src/main/java/org/libpetri/adk/
 │   ├── AdkMembers.java                    # package-private: resolves the reflected ADK members, checking their types
 │   ├── PetriWorkflow.java                 # the net as an ADK node, plus verify(k)
 │   ├── TurnScope.java                     # package-private link from a session's net to the turn
-│   ├── TurnRuns.java                      # package-private: one turn's runs in flight and whether it is failing
+│   ├── TurnRuns.java                      # package-private: one turn's runs in flight and whether it is failing or aborted
 │   └── WorkflowTranslationException.java  # names each refused construct
 └── verify/AdkNetInvariants.java           # 3 structural checks + 2 SMT property factories
 ```

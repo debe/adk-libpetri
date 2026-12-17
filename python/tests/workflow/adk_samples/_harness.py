@@ -13,6 +13,16 @@ from google.genai import types
 
 from adk_libpetri._aio import OrchestratorLoop
 from adk_libpetri.workflow import CompiledWorkflow, PetriWorkflow, compile_workflow
+from adk_libpetri.workflow.turn_model import CLAIMS
+
+TURN_CLAIMS = tuple(CLAIMS)
+"""The turn claims ``verify_workflow`` proves of every workflow (kind ``turn``)."""
+DEADLOCK_CLAIMS = (
+    "deadlock free, aborted only for a cancelled run",
+    "recovers from an abort",
+    "one end or abort per input",
+)
+"""The claims of kind ``deadlock``, including for interruptible workflows."""
 
 Turn = str | types.Content | Callable[[list[Any]], types.Content]
 """A user turn: text, a ready message, or a function of the events so far

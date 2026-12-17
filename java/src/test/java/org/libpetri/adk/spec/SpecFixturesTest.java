@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Stream;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.libpetri.adk.subnet.LlmAgentSubnet;
@@ -27,6 +28,7 @@ import org.libpetri.adk.subnet.RouterSubnet;
 import org.libpetri.adk.subnet.StreamingLlmAgentSubnet;
 import org.libpetri.adk.subnet.ToolDispatchSubnet;
 import org.libpetri.adk.subnet.TransferRouterSubnet;
+import org.libpetri.adk.workflow.TurnModelTest;
 import org.libpetri.core.Arc;
 import org.libpetri.core.Interface;
 import org.libpetri.core.Place;
@@ -94,6 +96,46 @@ class SpecFixturesTest {
         assertEquals(Files.readString(golden, StandardCharsets.UTF_8), json,
                 f.file() + ".json drifted from the Java net; regenerate with "
                         + "./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true");
+    }
+
+    private static final Path TURN_MODELS = DIR.resolveSibling("turn-models");
+
+    /**
+     * The turn models of the workflow topology probe's shapes
+     * ({@code TurnModelTest.fixtureTexts()}), which Python's
+     * {@code tests/workflow/test_turn_model_fixtures.py} derives again from
+     * the run net each file holds. The write also removes a shape's file
+     * once the shape is gone, so no check reads a stale one.
+     */
+    @Test
+    void turnModelFixturesMatchTheProbeShapes() throws IOException {
+        Map<String, String> texts = TurnModelTest.fixtureTexts();
+        if (WRITE) {
+            Files.createDirectories(TURN_MODELS);
+            try (var old = Files.list(TURN_MODELS)) {
+                for (Path f : old.toList()) {
+                    String name = f.getFileName().toString();
+                    if (name.endsWith(".txt") && !texts.containsKey(name.substring(0, name.length() - 4))) {
+                        Files.delete(f);
+                    }
+                }
+            }
+            for (var e : texts.entrySet()) {
+                Files.writeString(TURN_MODELS.resolve(e.getKey() + ".txt"), e.getValue(), StandardCharsets.UTF_8);
+            }
+            return;
+        }
+        try (var files = Files.list(TURN_MODELS)) {
+            assertEquals(new java.util.TreeSet<>(texts.keySet().stream().map(s -> s + ".txt").toList()),
+                    new java.util.TreeSet<>(files.map(f -> f.getFileName().toString()).toList()),
+                    "spec/fixtures/turn-models holds a file per probe shape; regenerate with "
+                            + "./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true");
+        }
+        for (var e : texts.entrySet()) {
+            assertEquals(Files.readString(TURN_MODELS.resolve(e.getKey() + ".txt"), StandardCharsets.UTF_8),
+                    e.getValue(), e.getKey() + ".txt drifted from the Java turn model; regenerate with "
+                            + "./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true");
+        }
     }
 
     // ======================== Fingerprint ========================

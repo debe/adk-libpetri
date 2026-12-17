@@ -19,7 +19,7 @@ from google.adk.workflow import Workflow
 from adk_libpetri.workflow import WorkflowTranslationError, compile_workflow, verify_workflow
 from support.smt_proofs import requires_z3
 
-from .._harness import Run, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, Run, run, run_both
 from . import agent
 
 FINAL = "Final Result: GO (Original was: go)!"
@@ -151,11 +151,12 @@ def test_every_safety_claim_and_deadlock_freedom_is_proven() -> None:
     cw = compile_workflow(make(), state="legacy_read")
     proofs = verify_workflow(cw, k=1)
     verdicts = {p.label: p.result.verdict for p in proofs}
-    assert {p.kind for p in proofs} == {"safety", "deadlock"}
-    assert "deadlock_free" in verdicts
+    assert {p.kind for p in proofs} == {"safety", "turn", "deadlock"}
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)
     assert (
         "read_state_via_param keeps one output: "
         "place_bound(read_state_via_param/terminalOutput, 1)" in verdicts
     )
-    assert len(verdicts) == 3 + 4 + 2  # turn, permit, terminal; 4 idles; 2 deadlock claims
+    # turn, permit, terminal; 4 idles; the turn and deadlock claims
+    assert len(verdicts) == 3 + 4 + len(TURN_CLAIMS) + len(DEADLOCK_CLAIMS)
     assert all(v == "proven" for v in verdicts.values()), verdicts

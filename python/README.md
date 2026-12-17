@@ -95,35 +95,59 @@ moves into the net is the scheduling, and with it the claims Z3 can prove:
 | one turn at a time | `place_bound(wf/turnActive, 1)` |
 | the permit never doubles | `place_bound(turnPermit, 1)` |
 | each terminal node keeps one output (its last, as ADK) | `place_bound(wf/<node>/terminalOutput, 1)` |
-| at most one terminal node outputs (ADK raises at runtime) | `unreachable(wf/terminalConflict)` |
+| can ordinary finalization find two retained outputs? (ADK raises) | check `unreachable(wf/terminalConflict)`; may be violated |
 | every node runs serially | `place_bound(wf/<node>/idle, 1)` |
-| no turn gets stuck | `deadlock_free` (not claimed when the workflow has `interruptible` nodes) |
-| recovers from an abort | `deadlock_free` with aborts arriving (not claimed with `interruptible` nodes) |
+| turns stay separate, no work is lost or starts too late, and the right end fires | turn-model observations stay unreachable |
+| work waits for its inputs and stays within the resource bounds | turn-model readiness and bound checks |
+| each firing consumes its prerequisites and delivers its complete outcome | turn-model firing check |
+| no work is stranded at rest | `deadlock_free` with an abort only for a cancelled run |
+| recovers from an abort | `deadlock_free` with arbitrary aborts |
+| outcome total at rest matches requests sent | count end markers and aborts that end a turn at quiescence |
 | route coverage, a lint (ADK logs a warning and ends the branch) | `unreachable(wf/<node>/unmatched)` |
 
-Each proof has a `kind`: `"safety"`, `"deadlock"` or `"route coverage"`.
+Each proof has a `kind`: `"safety"`, `"turn"`, `"deadlock"` or `"route coverage"`.
 Route coverage is a lint, not a safety claim: ADK's own loop samples exit
 through a route with no edge, so a violation there is expected. A
 `WorkflowProof` reads as a blueprint's `NetProof` does (`proven`,
 `violated`, `scope`, `notes`), and `PetriWorkflow.verify(k=...)` runs
 `verify_workflow` on a loaded node. `k=None`, the default in both, is each
 one's own default: two user inputs for a workflow (so "one turn at a time"
-can fail), the claims' turns for a blueprint. A workflow's safety claims let
-up to `k` aborts (`turnAbort`) arrive at any moment; `deadlock_free` takes
-exactly `k` inputs and no abort, and "recovers from an abort" at most `k`
-inputs and up to `k` aborts. Each proof's `scope` names what it assumed
-(`userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any
-moment`).
+can fail), the claims' turns for a blueprint. The safety checks and route
+lint fold retries and allow independent arrivals of up to `k` inputs,
+`k` aborts and, when supported, `k` resumes. The turn and deadlock checks
+keep retries intact. Their client sends `k` fresh inputs and, for
+interruptible workflows, up to `k` resume batches. It waits for the previous
+answer or taken abort before sending another request. Accounting counts all
+end markers and turn-ending aborts at rest, not stray aborts dropped after
+an ordinary end. An unused resume opportunity does
+not require an outcome. `deadlock=False` skips both deadlock checks and the
+accounting check. Each proof's `scope` names its arrival assumptions.
+For queues fed by an unbudgeted cycle, `notes` says when the verifier
+tracks empty versus nonempty. This covers arbitrary lengths, but a
+counterexample may need checking against the concrete queue.
+The join FIFO proofs retain the producer of each arrival but permit
+reordering between producers. They do not prove FIFO order.
+A resume can only match the node that parked.
 
 Translation, in short:
 
 - **Routes** become XOR branches, with `DEFAULT_ROUTE` as the no-match branch.
-- **`JoinNode`** becomes one place per predecessor. Each firing consumes the
-  arrivals, except START's and, for a join on a cycle, the arrival of a
-  predecessor the loop cannot reach again, which it reads (matching ADK's
-  kept arrivals on cycles, introduced in 2.14).
-- **Terminal nodes** run with `use_as_output`; each keeps its last output on
-  its own place, and two with output fail the run as ADK does.
+- **`JoinNode`** uses one slot per predecessor. START's arrival goes straight
+  to its slot; another arrival takes a missing-slot token while it installs
+  its value. Competing predecessors share a FIFO in order of arrival at the
+  join. A budgeted edge enqueues only after it spends a credit, so arrival
+  order need not be completion order. A repeat can replace its
+  slot while the set is incomplete; once ready, later arrivals queue for the
+  next firing. A firing consumes arrivals except those kept across firings:
+  START and, on a cycle, predecessors the loop cannot reach again. A join
+  with no fresh arrivals to consume keeps none, so it cannot fire forever.
+  Normal and waiting ends require at least one missing slot per join;
+  failure and abort need not wait for a ready join.
+- **Terminal nodes** run with `use_as_output`. Each keeps its latest run's
+  output, if any. Two retained outputs fail ordinary finalization, as in
+  ADK. A waiting turn reports its requests and clears those outputs instead.
+  Unlike ADK, the net does not replay them on resume, so it can miss a
+  conflict with output from before the wait.
 - **`retry_config`** on a `Workflow` applies to static children without
   their own policy. A child's policy replaces the inherited one. Both YAML
   spellings and programmatic compilation use ADK's effective graph. For an
@@ -135,13 +159,10 @@ Translation, in short:
   The node stays busy through the backoff, as under ADK's retry loop. Jitter
   is dropped: a firing window would be the TPN reading, but libpetri
   force-disables a window transition that misses its latest bound. The
-  proofs run on a net where each retry loop is folded into its run
+  safety and route checks fold each retry loop into its run
   (`CompiledWorkflow.verification_spec`): a retry token stands for the run
-  still in flight, and the loop never strands a token, so the verdicts hold
-  on the executed net (`test_folding_the_retry_loop_keeps_the_verdicts`
-  and, for resumed runs,
-  `test_folding_keeps_the_verdicts_for_a_resumed_run_that_retries` check one
-  against the other). When a dynamic child's error (`ctx.run_node`)
+  still in flight. The turn and deadlock checks keep the full loop,
+  including its backoff and cleanup. When a dynamic child's error (`ctx.run_node`)
   propagates out of the node, a retry rewinds the children's run counters,
   as ADK's does for its `DynamicNodeFailError`: the next attempt replays the
   children the failed one completed and runs the failed child again under
@@ -172,21 +193,27 @@ Translation, in short:
   that interrupt by construction (`auth_config`, a tool with
   `require_confirmation`) are compiled interruptible without being named.
 - **Run ids** restart at `@1` with each workflow run, as ADK allocates them.
-- **Conditional cycles** are kept. An unbudgeted cycle still gets deadlock
-  freedom and safety, but not termination, and the report lists it as
-  approximated. `back_edge_budget={("a", "b"): K}` bounds one, which makes
-  termination provable
+- **Conditional cycles** are kept. `back_edge_budget={("a", "b"): K}`
+  allows `K` traversals of that edge and fails with `LoopBudgetExhausted`
+  on one more. A fresh input restores spent credits before starting; a
+  resume keeps the remaining allowance
   ([ADR 0007](https://github.com/debe/adk-libpetri/blob/main/docs/adr/0007-compiled-workflow-back-edge-budgets.md)).
 
-`deadlock_free` means no reachable marking is stuck short of the turn's end;
-it is not a termination proof for unbudgeted cycles. "Recovers from an
-abort" is the same claim with aborts arriving: an aborted turn leaves the net
-able to serve the next one. With `interruptible`
-nodes the resume transition carries a ν-match guard on the interrupt id, and
-interrupt ids arrive from the environment as unbounded ν-names. `verify_workflow` then proves the safety claims on
-the net with the match guards dropped, an over-approximation whose bounds hold
-on the real net (the proof label ends in `[on the match-free
-over-approximation]`), and does not claim deadlock freedom.
+`deadlock_free` means no work is stranded at a reachable resting marking;
+it and the outcome count do not prove that a turn eventually ends.
+"Recovers from an abort" checks deadlock freedom with arbitrary aborts
+of the current request. Once the abort is pending, no new turn work starts;
+bookkeeping already in flight can finish before the abort is taken. A
+compiled workflow waits for an accepted abort to be taken before admitting
+another turn; a close drains instead of aborting a live turn. A resume
+checks every parked run against its batch before it can wait again. Without
+`rerun_on_resume`, replies accumulate in response order until all arrive.
+With it, a partial reply or a correction to an earlier answer reruns the
+node. It must ask again for answers it still needs. Asking again invalidates
+any earlier answer to that id. Pending groups and partial joins survive a
+waiting end, not failure, abort or a fresh input.
+The proofs cover both outcomes of the interrupt-id lookup, not the action's
+comparison of the ids.
 
 What cannot be compiled faithfully is rejected:
 
@@ -476,12 +503,12 @@ session's net while a server runs:
   used to take each other's answers.
 - **An aborted or cancelled invocation aborts its turn** (ADK's server sets
   `abort_signal` and cancels the task when the client presses stop or goes
-  away), and the session keeps serving. The next turn is admitted only once
-  the net has taken the aborted turn's `turnAbort` (and, after a failure,
-  `turnFailed`), so one turn's abort never meets the next caller's input.
-  An abort that finds an input queued and no turn in flight withdraws that
-  input (`LlmAgent_WithdrawQueued`, `Wf_AbortQueued`,
-  `Wf_AbortQueuedResume`). The stock `LlmAgent` cancels the aborted turn's
+  away), and the session keeps serving. `PetriWorkflow` waits for the net
+  to take an accepted abort before admitting the next turn. With a queued
+  input or resume and no active turn, it starts that turn and then aborts
+  it before any node runs. Stock `PetriAgent` signaling is unchanged:
+  the stock `LlmAgent` withdraws queued input on abort
+  (`LlmAgent_WithdrawQueued`), or cancels an active turn's
   in-flight model call or tool round, as ADK does, keeps the permit until
   it lands, drops that late result, then hands the permit on
   ([G1](https://github.com/debe/adk-libpetri/blob/main/docs/guarantees.md#g1-one-turn-at-a-time-and-no-stranded-turn)).
@@ -509,7 +536,9 @@ session's net while a server runs:
   a pending timer never lets it drain; a timer that comes due in between
   fires again after the session resumes (at least once, as for any
   checkpoint). The registry a `PetriWorkflow` or `PetriNet` node makes for
-  itself uses 15 minutes; pass your own registry to choose.
+  itself uses 15 minutes; pass your own registry to choose. A workflow with
+  spent edge credits no longer rests at its initial marking, so without a
+  checkpoint store this policy keeps its runner rather than evicting it.
   `registry.using(...)` holds a runner for a turn, so a runner in use is
   never idle, and `registry.get(key)` counts as a use.
 - **Closing is bounded.** `PetriRunner.close(timeout=30 s)` drains and kills

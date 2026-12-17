@@ -7,13 +7,20 @@ from google.adk.workflow import FunctionNode, Workflow
 
 from adk_libpetri._aio import OrchestratorLoop
 from adk_libpetri.workflow import WorkflowTranslationError, compile_workflow, verify_workflow
-from adk_libpetri.workflow.compiler import RESUME_IN
+from adk_libpetri.workflow.compiler import RESUME_IN, turn_roles
+from adk_libpetri.workflow.turn_model import CLAIMS, verify_turns
 from support.smt_proofs import requires_z3
 
 from . import samples
 
+DEADLOCK = (
+    "deadlock free, aborted only for a cancelled run",
+    "recovers from an abort",
+    "one end or abort per input",
+)
 
-def _verdicts(cw, k=2, kinds=("safety", "deadlock")):  # type: ignore[no-untyped-def]
+
+def _verdicts(cw, k=2, kinds=("safety", "turn", "deadlock")):  # type: ignore[no-untyped-def]
     return {p.label: p.result.verdict for p in verify_workflow(cw, k=k) if p.kind in kinds}
 
 
@@ -66,13 +73,16 @@ def test_folding_the_retry_loop_keeps_the_verdicts() -> None:
         label: lp.verify(net, prop, **P._options(cw, 1, False, True)).verdict
         for label, prop in P.workflow_properties(cw).items()
     }
+    # The turn and deadlock claims are of the run net itself; on the folded
+    # net they come out the same.
     sinks = ["eventOut", "turnPermit", "wf/quiet", "wf/flaky/idle"]
-    unfolded["deadlock_free"] = lp.verify(
-        net, lp.deadlock_free(), **P._options(cw, 1, True, False), sink_places=sinks
-    ).verdict
-    unfolded["recovers from an abort: deadlock_free"] = lp.verify(
-        net, lp.deadlock_free(), **P._options(cw, 1, False, True), sink_places=sinks
-    ).verdict
+    roles, marking = turn_roles(cw), cw.initial_counts()
+    turns = verify_turns(cw.spec, roles, marking, sinks, 1)
+    unfolded.update({label: r.verdict for label, r in turns.items()})
+    on_folded = verify_turns(cw.verification_spec, turn_roles(cw, folded=True), marking, sinks, 1)
+    assert {label: r.verdict for label, r in on_folded.items()} == {
+        label: r.verdict for label, r in turns.items()
+    }
     assert unfolded == folded
     assert set(folded.values()) == {"proven"}
 
@@ -81,14 +91,11 @@ def test_folding_the_retry_loop_keeps_the_verdicts() -> None:
 @pytest.mark.parametrize("inherited", [False, True], ids=["own", "inherited"])
 def test_folding_keeps_the_verdicts_for_a_resumed_run_that_retries(inherited: bool) -> None:
     """``Wf_N_ResumeRun`` feeds the retry loop too; folded, the verdicts still agree."""
-    from dataclasses import replace
-
     import libpetri as lp
     from google.adk.agents import Context
     from google.adk.events.request_input import RequestInput
     from google.adk.workflow import START, RetryConfig, node
 
-    from adk_libpetri._spec import NetSpec
     from adk_libpetri.workflow import proofs as P
 
     policy = RetryConfig(max_attempts=3, initial_delay=0.01, jitter=0.0)
@@ -104,20 +111,18 @@ def test_folding_keeps_the_verdicts_for_a_resumed_run_that_retries(inherited: bo
     cw = compile_workflow(wf, interruptible=["review"])
     assert {"Wf_review_ResumeRun", "Wf_review_Retry"} <= set(cw.spec.transition_names)
     folded = {p.label: p.result.verdict for p in verify_workflow(cw, k=1)}
-    # As verify_workflow does for interrupts: safety on the match-free net.
-    spec = cw.spec
-    spec = NetSpec(
-        spec.name,
-        tuple(replace(t, match=None) for t in spec.transitions),
-        spec.extra_places,
-        spec.ports,
-        spec.membership,
-    )
-    net = spec.build(cw.actions(P._StructuralScope()))
-    suffix = " [on the match-free over-approximation]"
+    net = cw.spec.build(cw.actions(P._StructuralScope()))
     unfolded = {
-        label + suffix: lp.verify(net, prop, **P._options(cw, 1, False, True)).verdict
+        label: lp.verify(net, prop, **P._options(cw, 1, False, True)).verdict
         for label, prop in {**P.workflow_properties(cw), **P.route_coverage(cw)}.items()
+    }
+    sinks = P.turn_sinks(cw)
+    roles, marking = turn_roles(cw), cw.initial_counts()
+    turns = verify_turns(cw.spec, roles, marking, sinks, 1)
+    unfolded.update({label: r.verdict for label, r in turns.items()})
+    on_folded = verify_turns(cw.verification_spec, turn_roles(cw, folded=True), marking, sinks, 1)
+    assert {label: r.verdict for label, r in on_folded.items()} == {
+        label: r.verdict for label, r in turns.items()
     }
     assert unfolded == folded
     assert set(folded.values()) == {"proven"}
@@ -293,20 +298,28 @@ def test_a_workflow_proof_has_the_net_proofs_surface() -> None:
     by_kind = {p.kind: p for p in proofs}
     by_label = {p.label: p for p in proofs}
     with_aborts = "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment"
+    turns = "2 input(s), each sent after the previous answer or taken abort"
     assert by_kind["safety"].scope == with_aborts
-    assert by_label["deadlock_free"].scope == "userIn: exactly 2 arrival(s)"
-    assert by_label["recovers from an abort: deadlock_free"].scope == with_aborts
-    assert by_kind["safety"].notes == ()
+    for label in (*CLAIMS, *DEADLOCK):
+        assert by_label[label].scope == turns
+    assert by_kind["turn"].kind == "turn"
+    assert by_kind["deadlock"].kind == "deadlock"
+    assert by_kind["safety"].notes == by_kind["turn"].notes == by_kind["deadlock"].notes == ()
 
 
-def test_the_match_free_over_approximation_is_a_note() -> None:
-    proofs = verify_workflow(compile_workflow(samples.hitl(), interruptible=["ask"]), k=2)
-    assert proofs
-    assert all(p.notes for p in proofs)
-    # An interruptible net's proofs let resumes arrive too, and say so.
-    assert {p.scope for p in proofs} == {
+def test_resumes_are_covered_by_the_turn_and_deadlock_claims() -> None:
+    cw = compile_workflow(samples.hitl(), interruptible=["ask"])
+    proofs = verify_workflow(cw, k=2)
+    assert {p.scope for p in proofs if p.kind == "safety"} == {
         "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment; "
         f"{RESUME_IN.name}: at most 2 arrival(s)"
+    }
+    turns = {p.label: p for p in proofs if p.kind in ("turn", "deadlock")}
+    assert set(turns) == {*CLAIMS, *DEADLOCK}
+    assert all(p.proven for p in turns.values())
+    assert {p.scope for p in turns.values()} == {
+        "2 input(s) and up to 2 resume batch(es), "
+        "each sent after the previous answer or taken abort"
     }
 
 
@@ -314,7 +327,8 @@ def test_k_none_is_two_user_inputs_and_k_must_be_positive() -> None:
     cw = compile_workflow(samples.linear())
     scopes = [p.scope for p in verify_workflow(cw)]
     assert scopes == [p.scope for p in verify_workflow(cw, k=2)]
-    assert "userIn: exactly 2 arrival(s)" in scopes
+    assert "userIn: at most 2 arrival(s); turnAbort: at most 2 arrival(s), at any moment" in scopes
+    assert "2 input(s), each sent after the previous answer or taken abort" in scopes
     with pytest.raises(ValueError, match="at least 1"):
         verify_workflow(cw, k=0)
 
@@ -378,3 +392,71 @@ def test_a_node_named_like_a_drop_keeps_its_own_run_action() -> None:
     acts = cw.actions(TurnScope())
     assert getattr(acts["Wf_DropStale_wf_x_Run"], "__name__", "") != "drop_stale"
     assert getattr(acts["Wf_DropStale_wf_failed"], "__name__", "") == "drop_stale"
+
+
+def _join_on_a_cycle() -> Workflow:
+    """START -> (a, b) -> j -> r; r routes again to a, or done to t."""
+    from google.adk.events.event import Event
+    from google.adk.workflow import JoinNode
+
+    def a(node_input: object) -> str:
+        return "a"
+
+    def b(node_input: object) -> str:
+        return "b"
+
+    def r(node_input: object) -> Event:
+        return Event(output="r", route="done")
+
+    def t(node_input: object) -> str:
+        return "t"
+
+    na, nb, nr = FunctionNode(func=a), FunctionNode(func=b), FunctionNode(func=r)
+    j = JoinNode(name="j")
+    return Workflow(
+        name="wf",
+        edges=[
+            ("START", na),
+            ("START", nb),
+            (na, j),
+            (nb, j),
+            (j, nr),
+            (nr, {"again": na, "done": FunctionNode(func=t)}),
+        ],
+    )
+
+
+@requires_z3
+def test_the_abort_waits_for_the_bookkeeping_in_flight() -> None:
+    """Wf_AbortTurn reads wf/quiet, as every turn end does. Without the read a
+    Wf_Edge_r_a in flight at the abort puts a's trigger down after the next
+    Wf_Start, in the next turn, which then holds two triggers for a."""
+    from dataclasses import replace
+
+    import libpetri as lp
+
+    from adk_libpetri.workflow import proofs
+    from adk_libpetri.workflow.compiler import QUIET
+
+    cw = compile_workflow(_join_on_a_cycle(), back_edge_budget={("r", "a"): 2})
+    abort = next(t for t in cw.verification_spec.transitions if t.name == "Wf_AbortTurn")
+    assert QUIET in abort.reads
+
+    def bound(spec):  # type: ignore[no-untyped-def]
+        acts = cw.actions(proofs._StructuralScope())
+        net = spec.build({t: a for t, a in acts.items() if t in spec.transition_names})
+        options = proofs._options(cw, 2, False, True)
+        return lp.verify(net, lp.place_bound("wf/a/trigger", 1), **options)
+
+    assert bound(cw.verification_spec).verdict == "proven"
+    spec = cw.verification_spec
+    unread = replace(
+        spec,
+        transitions=tuple(
+            replace(t, reads=tuple(p for p in t.reads if p != QUIET))
+            if t.name == "Wf_AbortTurn"
+            else t
+            for t in spec.transitions
+        ),
+    )
+    assert bound(unread).verdict == "violated"

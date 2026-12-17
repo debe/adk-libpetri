@@ -250,6 +250,43 @@ class PetriWorkflowDagParityTest {
         assertThat(petriTurn.traces()).containsExactlyElementsIn(nativeTurn.traces());
     }
 
+    @Test
+    void a_ready_join_and_a_failing_sibling_compete_in_edge_order_for_the_only_permit() {
+        for (boolean joinFirst : List.of(true, false)) {
+            var work = first("work");
+            var join = new Edge(work, JoinNode.create("join"));
+            var fail = new Edge(work, FunctionNodes.of("fail", Object.class, String.class, (ctx, in) -> {
+                throw new IllegalArgumentException("sibling failed");
+            }));
+            var start = new Edge(Start.INSTANCE, work);
+            Edge first = joinFirst ? join : fail;
+            Edge second = joinFirst ? fail : join;
+            assertSiblingOrder(joinFirst, List.of(start, first, second));
+            // The extra edge is another trigger, not a prerequisite of fail's first run.
+            assertSiblingOrder(joinFirst, List.of(start, first, second, new Edge(join.to(), fail.to())));
+        }
+    }
+
+    private void assertSiblingOrder(boolean joinFirst, List<Edge> edges) {
+        var wf = Workflow.builder().name("wf").maxConcurrency(1).edges(edges).build();
+        var nativeTurn = outcomes(wf, "ada").getFirst();
+        assertThat(nativeTurn.error()).hasMessageThat().isEqualTo("sibling failed");
+        assertThat(nativeTurn.traces().stream().anyMatch(t -> t.path().equals("wf@1/join@1"))).isEqualTo(joinFirst);
+        // Once without a budget and once with each edge budgeted in turn.
+        for (int i = 0; i <= edges.size(); i++) {
+            var builder = PetriWorkflow.builder(wf).orchestratorExecutor(executor).executorFactory(health.factory());
+            if (i < edges.size()) {
+                Edge edge = edges.get(i);
+                builder.backEdgeBudget(edge.from().name(), edge.to().name(), 1);
+            }
+            try (var node = builder.build()) {
+                var actual = outcomes(node, "ada").getFirst();
+                assertThat(actual.error()).isInstanceOf(nativeTurn.error().getClass());
+                assertThat(actual.traces()).containsExactlyElementsIn(nativeTurn.traces()).inOrder();
+            }
+        }
+    }
+
     /** {@code maxConcurrency(1)}: one node at a time, natively in queue order. */
     @Test
     void max_concurrency_one_runs_one_node_at_a_time_in_the_native_order() {

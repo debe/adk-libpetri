@@ -20,7 +20,6 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
-import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
@@ -156,11 +155,6 @@ import org.libpetri.core.Place;
  * tool dispatch).
  */
 public final class PetriAgent extends BaseAgent {
-
-    private static final System.Logger LOG = System.getLogger(PetriAgent.class.getName());
-
-    /** How long a turn's end waits for the net to take its turn-end signals. */
-    private static final Duration SIGNAL_TAKEN_TIMEOUT = Duration.ofSeconds(5);
 
     private final SessionExecutorRegistry registry;
     private final Function<SessionKey, PetriRunner> runnerFactory;
@@ -673,10 +667,10 @@ public final class PetriAgent extends BaseAgent {
                 // cancel the next turn.
                 long number = failedNumber.get();
                 var deposited = number > 0 && number <= signalledByInject
-                        ? CompletableFuture.allOf(runner.failureSignals.get(), signalAborts(runner))
+                        ? CompletableFuture.allOf(runner.failureSignals.get(), TurnSignals.signalAborts(runner))
                         : runner.failureSignals.get();
-                releaseOnceTaken(runner, deposited,
-                        consumed(runner, TurnEnds.turnEndPlaces(runner)), release);
+                TurnSignals.releaseOnceTaken(runner, deposited,
+                        TurnSignals.consumed(runner, TurnEnds.turnEndPlaces(runner)), release);
             } else if (settled.get()) {
                 releaseOncePublished(runner, release);
             } else {
@@ -698,23 +692,8 @@ public final class PetriAgent extends BaseAgent {
      * as the abort's own.
      */
     private static void abandon(PetriRunner runner, Runnable release) {
-        releaseOnceTaken(runner, signalAborts(runner),
-                consumed(runner, TurnEnds.turnEndPlaces(runner)), release);
-    }
-
-    /**
-     * Signals every abort place the runner declares; the returned future
-     * completes once each signal is deposited or refused.
-     */
-    private static CompletableFuture<Void> signalAborts(PetriRunner runner) {
-        try {
-            // A closed runner refuses the token and completes the future too.
-            return CompletableFuture.allOf(TurnEnds.abortPlaces(runner).stream()
-                    .map(runner::signal)
-                    .toArray(CompletableFuture<?>[]::new));
-        } catch (RuntimeException e) {
-            return CompletableFuture.completedFuture(null);
-        }
+        TurnSignals.releaseOnceTaken(runner, TurnSignals.signalAborts(runner),
+                TurnSignals.consumed(runner, TurnEnds.turnEndPlaces(runner)), release);
     }
 
     /**
@@ -751,55 +730,9 @@ public final class PetriAgent extends BaseAgent {
         }
         long settled = runner.failuresDone.get();
         if (runner.failureSignalled.getAndSet(false)) {
-            awaitTaken(runner, consumed(runner, TurnEnds.turnEndPlaces(runner)));
+            TurnSignals.awaitTaken(runner, TurnSignals.consumed(runner, TurnEnds.turnEndPlaces(runner)));
         }
         return settled;
-    }
-
-    /**
-     * The places of {@code places} that some transition of {@code runner}'s
-     * net consumes: only those are waited on, since a signal nothing takes
-     * would stay on its place for good.
-     */
-    private static List<Place<Void>> consumed(PetriRunner runner, List<Place<Void>> places) {
-        var taken = new java.util.HashSet<String>();
-        for (var t : runner.net().transitions()) {
-            for (var in : t.inputSpecs()) taken.add(in.place().name());
-        }
-        var consumed = new ArrayList<Place<Void>>();
-        for (var place : places) {
-            if (taken.contains(place.name())) consumed.add(place);
-        }
-        return consumed;
-    }
-
-    /**
-     * Runs {@code release} once {@code deposited} has completed and every
-     * place of {@code signals} reads empty in the runner's marking: the net
-     * has taken the turn-end signals. Each stock consumer of them is a
-     * priority 30 or 31 token mover, so this is quick; a net that leaves one
-     * on its place is waited for at most {@link #SIGNAL_TAKEN_TIMEOUT}, then
-     * released anyway. The wait runs on a virtual thread of its own:
-     * {@code deposited} completes on the orchestrator thread, which must stay
-     * free to take the signals.
-     *
-     * <p>With no signal to wait for, the release still hops and first takes
-     * one snapshot, as {@link #releaseOncePublished} does: a failed turn
-     * settles on the orchestrator thread inside the event store's append of
-     * the failure, and releasing there would bind the next turn's span before
-     * the failed firing's span is out.
-     */
-    private static void releaseOnceTaken(PetriRunner runner, CompletableFuture<?> deposited,
-                                         List<Place<Void>> signals, Runnable release) {
-        deposited.whenComplete((accepted, error) -> Thread.ofVirtual()
-                .name("petri-agent-turn-release")
-                .start(() -> {
-                    try {
-                        awaitTaken(runner, signals);
-                    } finally {
-                        release.run();
-                    }
-                }));
     }
 
     /**
@@ -814,7 +747,7 @@ public final class PetriAgent extends BaseAgent {
      * release runs on a virtual thread of its own, after a foreign-thread
      * snapshot (served only between firings) finds {@code EVENT_OUT} empty,
      * or after one snapshot on a net that keeps its events. Bounded by
-     * {@link #SIGNAL_TAKEN_TIMEOUT}, like {@link #releaseOnceTaken}.
+     * {@link TurnSignals#SIGNAL_TAKEN_TIMEOUT}, like {@link TurnSignals#releaseOnceTaken}.
      */
     private static void releaseOncePublished(PetriRunner runner, Runnable release) {
         boolean drains = runner.net().transitions().stream()
@@ -824,41 +757,11 @@ public final class PetriAgent extends BaseAgent {
                 .name("petri-agent-turn-release")
                 .start(() -> {
                     try {
-                        awaitTaken(runner, drained);
+                        TurnSignals.awaitTaken(runner, drained);
                     } finally {
                         release.run();
                     }
                 });
-    }
-
-    private static void awaitTaken(PetriRunner runner, List<? extends Place<?>> signals) {
-        long deadline = System.nanoTime() + SIGNAL_TAKEN_TIMEOUT.toNanos();
-        try {
-            while (!taken(runner, signals)) {
-                if (System.nanoTime() - deadline >= 0) {
-                    LOG.log(System.Logger.Level.DEBUG,
-                            "turn-end signals {0} still marked after {1}; admitting the next turn",
-                            signals, SIGNAL_TAKEN_TIMEOUT);
-                    return;
-                }
-                Thread.sleep(1);
-            }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        } catch (RuntimeException e) {
-            // A drained or closed runner cannot be snapshotted; nothing will
-            // take the signals any more.
-            LOG.log(System.Logger.Level.DEBUG, "turn-end signals not observable; admitting the next turn", e);
-        }
-    }
-
-    private static boolean taken(PetriRunner runner, List<? extends Place<?>> signals) {
-        var marking = runner.snapshot().marking();
-        for (var place : signals) {
-            var tokens = marking.get(place.name());
-            if (tokens != null && !tokens.isEmpty()) return false;
-        }
-        return true;
     }
 
     private static boolean isPartial(Event e) {

@@ -39,9 +39,9 @@ import org.libpetri.adk.runner.SessionKey;
 
 /**
  * A compiled retry's backoff on a virtual clock: {@code Wf_N_BackoffI}
- * waits exactly ADK's delay for attempt I, and a sibling's failure during
- * the wait cancels the retry, handing the idle token back, with no time
- * passing.
+ * waits exactly ADK's delay for attempt I, and a sibling's failure or the
+ * turn's dispose during the wait cancels the retry, handing the idle token
+ * back, with no time passing.
  */
 class PetriWorkflowRetryClockTest {
 
@@ -178,8 +178,9 @@ class PetriWorkflowRetryClockTest {
      * A session-end close made while a node of a live turn waits to retry
      * waits until the net is quiescent, i.e. for the rest of the turn: the
      * node's remaining attempts and backoffs, then its successor, all run
-     * during the close. Java has no abort family yet (ADR 0014 roadmap 4),
-     * so the net's drain waits for every enabled backoff. a fails twice, so
+     * during the close. A close serves a live turn, as {@code PetriAgent}'s
+     * and the Python port's drain do: it signals no abort, so the net's
+     * drain waits for every enabled backoff. a fails twice, so
      * the close is still open after the first backoff and returns only
      * after the second one and t.
      */
@@ -213,27 +214,57 @@ class PetriWorkflowRetryClockTest {
 
     /**
      * A turn disposed while a node waits to retry, then the session closed:
-     * the close waits only for the pending backoff, and the next attempt
-     * starts nothing (its caller has ended), so no later attempt or backoff
-     * runs, though a fails every attempt it gets.
+     * the dispose's abort ended the turn in the net and
+     * {@code Wf_a_DropRetry_retry1} dropped the retry, so the close returns
+     * with the clock never moved, and no later attempt runs, though a fails
+     * every attempt it gets.
      */
     @Test
-    void a_close_after_a_disposed_turn_waits_only_the_pending_backoff() throws Exception {
+    void a_close_after_a_disposed_turn_returns_without_waiting_for_the_backoff() throws Exception {
         var log = new ConcurrentLinkedQueue<String>();
         var a = failing("a", 3, retry(3), log);
         var subscription = events(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a)).build())
                 .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io()).subscribe(e -> { }, e -> { });
         awaitMarking(m -> holds(m, "wf/a/retry1"));
         clock.awaitTimer();
+        long before = clock.nanoTime();
         subscription.dispose();
         var closing = java.util.concurrent.CompletableFuture.supplyAsync(
                 () -> petri.close(new SessionKey("app", "u", "s")));
-        // A fixed wait bounding a negative assertion: the close has not returned.
-        assertThrows(java.util.concurrent.TimeoutException.class, () -> closing.get(300, TimeUnit.MILLISECONDS));
-        clock.advance(DELAY);
         assertThat(closing.get(5, TimeUnit.SECONDS)).isTrue();
+        assertThat(clock.nanoTime()).isEqualTo(before);
         assertThat(log).containsExactly("a attempt 1");
         assertThat(petri.runner(new SessionKey("app", "u", "s"))).isEmpty();
+    }
+
+    @Test
+    void a_drain_that_refuses_the_disposes_abort_can_stop_without_a_marker() throws Exception {
+        var log = new ConcurrentLinkedQueue<String>();
+        var a = failing("a", 3, retry(3), log);
+        var subscription = events(Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a)).build())
+                .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io()).subscribe(e -> { }, e -> { });
+        awaitMarking(m -> holds(m, "wf/a/retry1"));
+        clock.awaitTimer();
+        var key = new SessionKey("app", "u", "s");
+        var net = petri.runner(key).orElseThrow();
+        var markers = net.adkEvents().test();
+        // Close's drain stops accepting signals before the caller leaves.
+        net.drainAsync();
+        subscription.dispose();
+        var waiting = next("y").toFuture();
+        assertThat(net.awaitTermination(Duration.ofMillis(100))).isFalse();
+        assertThat(waiting.isDone()).isFalse();
+        clock.advance(DELAY);
+        assertThat(net.awaitTermination(Duration.ofSeconds(5))).isTrue();
+        markers.assertNoValues().assertComplete();
+        // Egress completion, not a marker, must settle the disposed turn.
+        // Only then can the next invocation reach the stopped runner.
+        var error = waiting.get(5, TimeUnit.SECONDS).stream().filter(Notification::isOnError)
+                .map(Notification::getError).findFirst().orElseThrow();
+        assertThat(error).isInstanceOf(IllegalStateException.class);
+        assertThat(error).hasMessageThat().containsMatch("no longer accepts input|stopped before");
+        assertThat(log).containsExactly("a attempt 1");
+        assertThat(petri.close(key)).isTrue();
     }
 
     /** Waits, in real time, until {@code log} holds {@code size} entries. */
@@ -248,14 +279,15 @@ class PetriWorkflowRetryClockTest {
     }
 
     /**
-     * A turn disposed while a node waits to retry: the net waits out the
-     * backoff, the next attempt starts nothing (its caller has ended), and
-     * the idle token comes back. The session's next turn waits for that:
-     * it runs only once the backoff is over (no abort family yet, ADR 0014
-     * decision 5), and then answers.
+     * A turn disposed while a node waits to retry: its abort ends the turn
+     * in the net ({@code Wf_AbortTurn}) and {@code Wf_a_DropRetry_retry1}
+     * hands the idle token back at once, as ADK cancels a disposed run's
+     * pending retry. The session's next turn runs and answers with the
+     * clock never moved, and attempt 2 never runs, however far the clock
+     * moves after.
      */
     @Test
-    void a_disposed_turn_waits_out_its_backoff_and_the_next_attempt_runs_nothing() throws InterruptedException {
+    void a_disposed_turn_drops_its_pending_retry_and_the_next_turn_runs_at_once() throws InterruptedException {
         var log = new ConcurrentLinkedQueue<String>();
         var runs = new java.util.concurrent.atomic.AtomicInteger();
         var a = FunctionNodes.builder(Object.class, String.class).name("a").config(retry(3)).body((ctx, in) -> {
@@ -269,23 +301,18 @@ class PetriWorkflowRetryClockTest {
                 .subscribeOn(io.reactivex.rxjava3.schedulers.Schedulers.io()).subscribe(e -> { }, e -> { });
         awaitMarking(m -> holds(m, "wf/a/retry1"));
         clock.awaitTimer();
+        long before = clock.nanoTime();
         subscription.dispose();
-        var second = next("y");
-        second.subscribe();
-        // Nothing moves before the backoff is over: no clock, no next turn
-        // (a fixed wait, bounding the negative assertions below).
-        Thread.sleep(200);
-        assertThat(holds(marking(), "wf/a/retry1")).isTrue();
-        assertThat(log).containsExactly("a(x) attempt 1");
-        assertThat(second.test().values()).isEmpty();
-        clock.advance(DELAY);
-        var signals = second.timeout(10, TimeUnit.SECONDS).blockingGet();
+        var signals = next("y").timeout(10, TimeUnit.SECONDS).blockingGet();
+        assertThat(clock.nanoTime()).isEqualTo(before);
         assertThat(signals.stream().filter(Notification::isOnError).toList()).isEmpty();
         assertThat(signals.stream().filter(Notification::isOnNext).map(n -> n.getValue().output().orElse(null))
                 .toList()).contains("a(y) attempt 1");
         assertThat(log).containsExactly("a(x) attempt 1", "a(y) attempt 1").inOrder();
         awaitMarking(m -> holds(m, "wf/a/idle") && holds(m, "turnPermit"));
         assertThat(marking().keySet()).containsExactly("turnPermit", "wf/quiet", "wf/a/idle");
+        clock.advanceAndSettle(Duration.ofMinutes(5));
+        assertThat(runs.get()).isEqualTo(2);
     }
 
     /**

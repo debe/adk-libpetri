@@ -83,10 +83,10 @@ def diagrams() -> list[Diagram]:
         "Wf_counter_Run",
         "Wf_Edge_counter_counter",
         "Wf_Edge_counter_counter_Exhausted",
+        "Wf_Refund_counter_counter",
         "Wf_finish_Run",
     )
-    # Wf_Start puts K budget tokens on the place each turn, as the Java reask
-    # budget's BuildPrompt does; the diagram marks it like reask-budget.dot.
+    # The K credits start on the budget and come back from spent between runs.
     loop_seeds = _seeds(looping, loop_view) | {"wf/budget/counter->counter": "●×K"}
     heroes = []
     for name, dot in (("race", "hero-race"), ("race_naive", "hero-race-naive")):

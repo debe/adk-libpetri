@@ -23,7 +23,7 @@ from adk_libpetri.workflow import (
 from support.fake_llm import ScriptedLlm, text
 from support.smt_proofs import requires_z3
 
-from .._harness import llm_agents, msg, run, run_both
+from .._harness import DEADLOCK_CLAIMS, TURN_CLAIMS, llm_agents, msg, run, run_both
 from . import agent
 
 NAME = "Scarlett Johansson"
@@ -160,7 +160,7 @@ def test_proofs() -> None:
     cw = compile_workflow(make(), state="legacy_read")
     verdicts = {p.label: p.result.verdict for p in verify_workflow(cw, k=1)}
     assert all(v == "proven" for v in verdicts.values()), verdicts
-    assert "deadlock_free" in verdicts
+    assert set(TURN_CLAIMS) | set(DEADLOCK_CLAIMS) <= set(verdicts)
 
 
 INVALID = "Please provide a valid 4-digit year (e.g., 1955)."

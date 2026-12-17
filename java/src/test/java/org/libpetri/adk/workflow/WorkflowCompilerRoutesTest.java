@@ -24,6 +24,7 @@ import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIf;
+import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.adk.workflow.CompiledWorkflow.BackEdge;
 import org.libpetri.core.Arc;
 import org.libpetri.core.Place;
@@ -95,15 +96,17 @@ class WorkflowCompilerRoutesTest {
         var failed = WorkflowCompiler.FAILED;
         assertThat(t.get("Wf_r_Run").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(ir, td), Arc.Out.and(ir, tp), Arc.Out.and(ir, tq), Arc.Out.and(ir, tp, tq),
-                Arc.Out.and(ir), Arc.Out.and(ir, failed)));
+                Arc.Out.and(WorkflowCompiler.cancelled("r")), Arc.Out.and(ir, failed)));
         assertThat(compiled.terminals().stream().map(Node::name).toList()).containsExactly("p", "q", "d").inOrder();
 
         // Terminal runs run at the same time, as natively: no claim token.
         var ip = WorkflowCompiler.idle("p");
         var op = WorkflowCompiler.terminal("p");
-        assertArcs(t.get("Wf_p_Run"), 0, List.of(tp, ip), List.of(), List.of(failed), List.of(op));
+        assertArcs(t.get("Wf_p_Run"), 0, List.of(tp, ip), List.of(WorkflowCompiler.TURN_ACTIVE),
+                List.of(failed, AdkColours.TURN_ABORT), List.of());
         assertThat(t.get("Wf_p_Run").outputSpec()).isEqualTo(Arc.Out.xor(
-                Arc.Out.and(ip, op), Arc.Out.and(ip), Arc.Out.and(ip, failed)));
+                Arc.Out.and(ip, op), Arc.Out.and(ip), Arc.Out.and(WorkflowCompiler.cancelled("p")),
+                Arc.Out.and(ip, failed)));
         assertThat(compiled.structure().places().stream().map(Place::name).toList())
                 .doesNotContain("wf/outputClaim");
 
@@ -116,18 +119,18 @@ class WorkflowCompilerRoutesTest {
                 WorkflowCompiler.idle("d"));
         var work = List.<Place<?>>of(WorkflowCompiler.trigger("r"), tp, tq, td);
         assertArcs(t.get("Wf_EndTurnConflict_p_q"), -95, List.of(WorkflowCompiler.TURN_ACTIVE, op, oq), reads,
-                WorkflowCompilerTest.concatAll(work, List.of(od, failed)), List.of());
+                WorkflowCompilerTest.concatAll(work, List.of(od, failed, AdkColours.TURN_ABORT)), List.of());
         // One output ends the turn only with no other terminal's.
         assertArcs(t.get("Wf_EndTurnOutput_p"), -100, List.of(WorkflowCompiler.TURN_ACTIVE, op), reads,
-                WorkflowCompilerTest.concatAll(work, List.of(oq, od, failed)), List.of());
+                WorkflowCompilerTest.concatAll(work, List.of(oq, od, failed, AdkColours.TURN_ABORT)), List.of());
         assertArcs(t.get("Wf_EndTurnEmpty"), -100, List.of(WorkflowCompiler.TURN_ACTIVE), reads,
-                WorkflowCompilerTest.concatAll(work, List.of(op, oq, od, failed)), List.of());
+                WorkflowCompilerTest.concatAll(work, List.of(op, oq, od, failed, AdkColours.TURN_ABORT)), List.of());
     }
 
     /**
      * A selection that fires no edge lands on {@code wf/r/unmatched}, which is
-     * pending like a join arrival: {@code Wf_Start} inhibits it and every end
-     * clears it, and it holds no turn open.
+     * pending like a join arrival: {@code Wf_Start} inhibits it, it holds no
+     * turn open, and its drop takes it once the turn is over.
      */
     @Test
     void a_selection_that_fires_nothing_lands_on_the_unmatched_place() {
@@ -141,13 +144,14 @@ class WorkflowCompilerRoutesTest {
         assertThat(unmatched.name()).isEqualTo("wf/r/unmatched");
         assertThat(t.get("Wf_r_Run").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(ir, unmatched), Arc.Out.and(ir, WorkflowCompiler.trigger("p")),
-                Arc.Out.and(ir), Arc.Out.and(ir, WorkflowCompiler.FAILED)));
+                Arc.Out.and(WorkflowCompiler.cancelled("r")), Arc.Out.and(ir, WorkflowCompiler.FAILED)));
         assertThat(t.get("Wf_Start").inhibitors().stream().map(Arc.Inhibitor::place).toList()).contains(unmatched);
         for (String end : List.of("Wf_EndTurnOutput_p", "Wf_EndTurnEmpty", "Wf_EndTurnFailed")) {
-            assertThat(t.get(end).resets().stream().map(Arc.Reset::place).toList()).contains(unmatched);
+            assertThat(t.get(end).resets()).isEmpty();
             assertThat(t.get(end).inhibitors().stream().map(Arc.Inhibitor::place).toList())
                     .doesNotContain(unmatched);
         }
+        assertThat(t.get("Wf_DropStale_wf_r_unmatched").inputSpecs()).containsExactly(Arc.In.atLeast(1, unmatched));
     }
 
     /**
@@ -155,8 +159,10 @@ class WorkflowCompilerRoutesTest {
      * selection "again" goes to {@code wf/edge/b->a}, which {@code Wf_Edge_b_a}
      * moves to a's trigger while the budget lasts and
      * {@code Wf_Edge_b_a_Exhausted} turns into a failure once it is spent.
-     * {@code Wf_Start} resets and seeds the budget, every end resets it, and
-     * the edge place is work.
+     * A fresh session seeds the credits; each traversal spends one and
+     * only a queued input enables refunds. The edge place is work. Both edge transitions do the turn's work: they
+     * read {@code wf/turnActive} and are inhibited by {@code wf/failed} and
+     * {@code turnAbort}.
      */
     @Test
     void a_budgeted_back_edge_has_the_python_compilers_edge_and_budget_transitions() {
@@ -164,26 +170,42 @@ class WorkflowCompilerRoutesTest {
         var t = transitions(compiled);
         var edge = WorkflowCompiler.edge("b", "a");
         var budget = WorkflowCompiler.budget("b", "a");
-        assertThat(List.of(edge.name(), budget.name())).containsExactly("wf/edge/b->a", "wf/budget/b->a");
+        var spent = WorkflowCompiler.spent("b", "a");
+        assertThat(List.of(edge.name(), budget.name(), spent.name()))
+                .containsExactly("wf/edge/b->a", "wf/budget/b->a", "wf/spent/b->a").inOrder();
         var quiet = WorkflowCompiler.QUIET;
         var failed = WorkflowCompiler.FAILED;
         var ta = WorkflowCompiler.trigger("a");
         var tt = WorkflowCompiler.trigger("t");
         var ib = WorkflowCompiler.idle("b");
 
-        assertArcs(t.get("Wf_Edge_b_a"), 10, List.of(edge, budget, quiet), List.of(), List.of(), List.of());
-        assertThat(t.get("Wf_Edge_b_a").outputSpec()).isEqualTo(Arc.Out.and(ta, quiet));
-        assertArcs(t.get("Wf_Edge_b_a_Exhausted"), -10, List.of(edge, quiet), List.of(), List.of(budget),
-                List.of());
+        var active = List.<Place<?>>of(WorkflowCompiler.TURN_ACTIVE);
+        assertArcs(t.get("Wf_Edge_b_a"), 10, List.of(edge, budget, quiet), active,
+                List.of(failed, AdkColours.TURN_ABORT), List.of());
+        assertThat(t.get("Wf_Edge_b_a").inputSpecs())
+                .containsExactly(Arc.In.one(edge), Arc.In.one(budget), Arc.In.one(quiet));
+        assertThat(t.get("Wf_Edge_b_a").outputSpec()).isEqualTo(Arc.Out.and(ta, spent, quiet));
+        assertArcs(t.get("Wf_Edge_b_a_Exhausted"), -10, List.of(edge, quiet), active,
+                List.of(budget, failed, AdkColours.TURN_ABORT), List.of());
         assertThat(t.get("Wf_Edge_b_a_Exhausted").outputSpec()).isEqualTo(Arc.Out.and(failed, quiet));
         assertThat(t.get("Wf_b_Run").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(ib, WorkflowCompiler.unmatched("b")), Arc.Out.and(ib, edge),
-                Arc.Out.and(ib, tt), Arc.Out.and(ib, edge, tt), Arc.Out.and(ib), Arc.Out.and(ib, failed)));
-        assertThat(t.get("Wf_Start").outputSpec()).isEqualTo(Arc.Out.and(WorkflowCompiler.TURN_ACTIVE, ta, budget));
-        assertThat(t.get("Wf_Start").resets().stream().map(Arc.Reset::place).toList()).containsExactly(budget);
-        for (String end : List.of("Wf_EndTurnOutput_t", "Wf_EndTurnEmpty", "Wf_EndTurnFailed")) {
-            assertThat(t.get(end).resets().stream().map(Arc.Reset::place).toList()).contains(budget);
+                Arc.Out.and(ib, tt), Arc.Out.and(ib, edge, tt), Arc.Out.and(WorkflowCompiler.cancelled("b")),
+                Arc.Out.and(ib, failed)));
+        var permit = AdkColours.TURN_PERMIT;
+        var refund = t.get("Wf_Refund_b_a");
+        assertArcs(refund, 0, List.of(spent, permit), List.of(WorkflowCompiler.INPUT), List.of(), List.of());
+        assertThat(refund.inputSpecs()).containsExactly(Arc.In.one(spent), Arc.In.one(permit));
+        assertThat(refund.outputSpec()).isEqualTo(Arc.Out.and(budget, permit));
+        assertThat(t.get("Wf_Start").outputSpec()).isEqualTo(Arc.Out.and(WorkflowCompiler.TURN_ACTIVE, ta));
+        assertThat(t.get("Wf_Start").resets()).isEmpty();
+        assertThat(compiled.initialMarking().get(budget)).hasSize(3);
+        assertThat(compiled.initialMarking()).doesNotContainKey(spent);
+        for (String end : List.of("Wf_EndTurnOutput_t", "Wf_EndTurnEmpty", "Wf_EndTurnFailed",
+                WorkflowCompiler.ABORT_TURN)) {
+            assertThat(t.get(end).resets()).isEmpty();
         }
+        assertThat(compiled.sinks()).containsAtLeast(budget, spent);
         for (String end : List.of("Wf_EndTurnOutput_t", "Wf_EndTurnEmpty")) {
             assertThat(t.get(end).inhibitors().stream().map(Arc.Inhibitor::place).toList()).contains(edge);
         }
@@ -202,7 +224,7 @@ class WorkflowCompilerRoutesTest {
                 Arc.Out.and(ib, WorkflowCompiler.unmatched("b")), Arc.Out.and(ib, WorkflowCompiler.trigger("a")),
                 Arc.Out.and(ib, WorkflowCompiler.trigger("t")),
                 Arc.Out.and(ib, WorkflowCompiler.trigger("a"), WorkflowCompiler.trigger("t")),
-                Arc.Out.and(ib), Arc.Out.and(ib, WorkflowCompiler.FAILED)));
+                Arc.Out.and(WorkflowCompiler.cancelled("b")), Arc.Out.and(ib, WorkflowCompiler.FAILED)));
         assertThat(t.keySet().stream().filter(n -> n.startsWith("Wf_Edge_")).toList()).isEmpty();
         assertThat(compiled.unbudgetedCycles()).containsExactly(List.of("a", "b", "a"));
         // A budget on an edge that is not the DFS back edge bounds the cycle too.
@@ -233,8 +255,8 @@ class WorkflowCompilerRoutesTest {
         var fromA = WorkflowCompiler.from("j", "a");
         var fromB = WorkflowCompiler.from("j", "b");
         var ij = WorkflowCompiler.idle("j");
-        assertArcs(t.get("Wf_j_Run"), 0, List.of(fromA, ij), List.of(fromB), List.of(WorkflowCompiler.FAILED),
-                List.of());
+        assertArcs(t.get("Wf_j_Run"), 0, List.of(fromA, ij), List.of(fromB, WorkflowCompiler.TURN_ACTIVE),
+                List.of(WorkflowCompiler.FAILED, AdkColours.TURN_ABORT), List.of());
         assertThat(t.keySet().stream().filter(n -> n.contains("Latest")).toList()).isEmpty();
     }
 
@@ -252,11 +274,12 @@ class WorkflowCompilerRoutesTest {
         var ip = WorkflowCompiler.idle("p");
         assertThat(t.get("Wf_p_Run").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(ip, WorkflowCompiler.newOutput("p")), Arc.Out.and(ip),
-                Arc.Out.and(ip, WorkflowCompiler.FAILED)));
+                Arc.Out.and(WorkflowCompiler.cancelled("p")), Arc.Out.and(ip, WorkflowCompiler.FAILED)));
         assertThat(t.get("Wf_p_Run").resets()).isEmpty();
         var replace = t.get("Wf_NewOutput_p");
-        assertArcs(replace, 40, List.of(WorkflowCompiler.newOutput("p"), WorkflowCompiler.QUIET), List.of(),
-                List.of(), List.of(WorkflowCompiler.terminal("p")));
+        assertArcs(replace, 40, List.of(WorkflowCompiler.newOutput("p"), WorkflowCompiler.QUIET),
+                List.of(WorkflowCompiler.TURN_ACTIVE), List.of(WorkflowCompiler.FAILED, AdkColours.TURN_ABORT),
+                List.of(WorkflowCompiler.terminal("p")));
         assertThat(replace.outputSpec()).isEqualTo(Arc.Out.and(WorkflowCompiler.terminal("p"),
                 WorkflowCompiler.QUIET));
         assertThat(t.get("Wf_EndTurnOutput_p").inhibitors().stream().map(i -> i.place()).toList())
@@ -274,7 +297,7 @@ class WorkflowCompilerRoutesTest {
         var t = transitions(compiled);
         assertThat(t.get("Wf_a_Run").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.trigger("c")),
-                Arc.Out.and(WorkflowCompiler.idle("a")),
+                Arc.Out.and(WorkflowCompiler.cancelled("a")),
                 Arc.Out.and(WorkflowCompiler.idle("a"), WorkflowCompiler.FAILED)));
         assertThat(compiled.initialMarking().keySet().stream().map(Place::name).toList())
                 .containsExactly("wf/a/idle", "wf/b/idle", "wf/c/idle", "wf/quiet");
@@ -299,14 +322,16 @@ class WorkflowCompilerRoutesTest {
         assertThat(again.name()).isEqualTo("wf/p/trigger/2");
         assertThat(t.get("Wf_r_Run").outputSpec()).isEqualTo(Arc.Out.xor(
                 Arc.Out.and(ir, WorkflowCompiler.unmatched("r")), Arc.Out.and(ir, tp),
-                Arc.Out.and(ir, tp, again), Arc.Out.and(ir), Arc.Out.and(ir, WorkflowCompiler.FAILED)));
-        assertArcs(t.get("Wf_Again_wf_p_trigger_2"), 10, List.of(again, WorkflowCompiler.QUIET), List.of(),
-                List.of(), List.of());
+                Arc.Out.and(ir, tp, again), Arc.Out.and(WorkflowCompiler.cancelled("r")),
+                Arc.Out.and(ir, WorkflowCompiler.FAILED)));
+        assertArcs(t.get("Wf_Again_wf_p_trigger_2"), 10, List.of(again, WorkflowCompiler.QUIET),
+                List.of(WorkflowCompiler.TURN_ACTIVE), List.of(WorkflowCompiler.FAILED, AdkColours.TURN_ABORT),
+                List.of());
         assertThat(t.get("Wf_Again_wf_p_trigger_2").outputSpec()).isEqualTo(Arc.Out.and(tp, WorkflowCompiler.QUIET));
         for (String end : List.of("Wf_EndTurnOutput_p", "Wf_EndTurnEmpty")) {
             assertThat(t.get(end).inhibitors().stream().map(Arc.Inhibitor::place).toList()).contains(again);
         }
-        assertThat(t.get("Wf_EndTurnFailed").resets().stream().map(Arc.Reset::place).toList()).contains(again);
+        assertThat(t.get("Wf_DropStale_wf_p_trigger_2").inputPlaces()).contains(again);
     }
 
     /** A cycle and the nodes after it are compiled, so each node's own constructs are still named. */
@@ -469,10 +494,51 @@ class WorkflowCompilerRoutesTest {
     }
 
     @Test
+    void a_limit_whose_overflow_check_cannot_be_represented_is_refused_at_compile_time() {
+        var edge = new BackEdge(Start.INSTANCE.name(), "t");
+        var wf = Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, fn("t"))).build();
+        var e = assertThrows(WorkflowTranslationException.class,
+                () -> WorkflowCompiler.compile(wf, Map.of(edge, Integer.MAX_VALUE)));
+        assertThat(e.problems().getFirst().construct()).isEqualTo("budget");
+        assertThat(e.getMessage()).contains("2147483646");
+        assertThat(WorkflowCompiler.compile(wf, Map.of(edge, Integer.MAX_VALUE - 1)).budgets())
+                .containsEntry(edge, Integer.MAX_VALUE - 1);
+        assertThat(refused(Workflow.builder().name("wf").maxConcurrency(Integer.MAX_VALUE)
+                .edges(new Edge(Start.INSTANCE, fn("t"))).build())).isEqualTo("maxConcurrency");
+    }
+
+    @Test
     void a_budget_on_a_builder_of_a_compiled_workflow_is_refused() {
         var builder = PetriWorkflow.builder(WorkflowCompiler.compile(loop()));
         var e = assertThrows(IllegalStateException.class, () -> builder.backEdgeBudget("b", "a", 2));
         assertThat(e).hasMessageThat().contains("WorkflowCompiler.compile(workflow, budgets)");
+    }
+
+    /**
+     * The abort family on a budgeted loop, with an unmatched selection
+     * ({@code wf/b/unmatched}) and a terminal that may run again
+     * ({@code wf/t/newOutput}): credits persist across turns, and each
+     * stale place of the turn has its
+     * own {@code Wf_DropStale_*}, the edge place ({@code wf/edge/b->a})
+     * included, with Python's naming ('/' as '_', "->" kept).
+     */
+    @Test
+    void the_start_waits_for_the_turns_drops_and_the_budget_refund() {
+        CompiledWorkflow compiled = WorkflowCompiler.compile(loop(), Map.of(new BackEdge("b", "a"), 3));
+        var t = transitions(compiled);
+        var spent = WorkflowCompiler.spent("b", "a");
+        var stale = new ArrayList<Place<?>>(WorkflowCompiler.work(compiled.graph()));
+        stale.add(WorkflowCompiler.terminal("t"));
+        stale.addAll(WorkflowCompiler.pending(compiled.graph()));
+        stale.add(WorkflowCompiler.FAILED);
+        assertThat(t.get(WorkflowCompiler.ABORT_TURN).resets()).isEmpty();
+        assertThat(t.get(WorkflowCompiler.START).resets()).isEmpty();
+        assertThat(t).containsKey("Wf_DropStale_wf_edge_b->a");
+        assertThat(t.values().stream().filter(x -> x.name().startsWith("Wf_DropStale_"))
+                .map(x -> x.inputSpecs().get(0).place()).toList()).containsExactlyElementsIn(stale);
+        assertThat(t.get("Wf_Start").inhibitors().stream().map(Arc.Inhibitor::place).toList())
+                .containsExactlyElementsIn(WorkflowCompilerTest.concatAll(stale, List.of(spent)));
+        assertThat(stale).containsAtLeast(WorkflowCompiler.unmatched("b"), WorkflowCompiler.newOutput("t"));
     }
 
     // -- proofs ---------------------------------------------------------------
@@ -493,7 +559,7 @@ class WorkflowCompilerRoutesTest {
     void a_router_with_three_terminals_proves_every_claim() {
         var results = verify(WorkflowCompiler.compile(router3()));
         assertThat(results.keySet()).containsAtLeast("p keeps one output", "q keeps one output",
-                "d keeps one output", "deadlock free", "one end per input");
+                "d keeps one output", "deadlock free, aborted only for a cancelled run", "one end or abort per input");
         assertThat(results).doesNotContainKey("one terminal output");
         assertThat(results).doesNotContainKey("one terminal run at a time");
         assertProven(results);
@@ -504,7 +570,7 @@ class WorkflowCompilerRoutesTest {
     void a_budgeted_loop_proves_every_claim() {
         var results = verify(WorkflowCompiler.compile(loop(), Map.of(new BackEdge("b", "a"), 3)));
         assertThat(results.keySet()).containsAtLeast("the budget of b->a is seeded once", "one terminal output",
-                "deadlock free", "one end per input");
+                "deadlock free, aborted only for a cancelled run", "one end or abort per input");
         assertProven(results);
     }
 
@@ -512,13 +578,7 @@ class WorkflowCompilerRoutesTest {
     @Test
     @EnabledIf("z3Available")
     void an_unbudgeted_loop_proves_its_safety_and_deadlock_freedom() {
-        var results = verify(WorkflowCompiler.compile(loop()));
-        results.forEach((claim, result) -> {
-            if (!claim.equals("one end per input")) {
-                assertWithMessage("%s: %s", claim, result.report()).that(result.isProven()).isTrue();
-            }
-        });
-        assertThat(results.get("one end per input").isViolated()).isFalse();
+        assertProven(verify(WorkflowCompiler.compile(loop())));
     }
 
     @Test
@@ -528,6 +588,52 @@ class WorkflowCompilerRoutesTest {
         assertThat(results).containsKey("j takes one arrival from b");
         assertThat(results).containsKey("j takes one arrival from a");
         assertProven(results);
+    }
+
+    /**
+     * These mutants mint arbitrarily many credits. Ask the same property on
+     * the same closed net as verify(2), without trying to prove unrelated
+     * bounds on an infinite graph. Only a counterexample passes (VER-017).
+     */
+    private static void assertCreditViolation(CompiledWorkflow mutant, String claim) {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var node = PetriWorkflow.builder(mutant).orchestratorExecutor(executor).build();
+            var graph = mutant.graph();
+            var property = node.safetyClaims(graph).get(claim);
+            var result = node.verifier(node.net(true), 2, graph).enumerationMaxClasses(4096)
+                    .property(property).verify();
+            assertWithMessage("%s: %s", claim, result.report()).that(result.isViolated()).isTrue();
+        }
+    }
+
+    /** Reading a spent credit instead of taking it lets one traversal be refunded twice. */
+    @Test
+    @EnabledIf("z3Available")
+    void a_refund_that_keeps_the_spent_credit_is_caught() {
+        CompiledWorkflow budgeted = WorkflowCompiler.compile(loop(), Map.of(new BackEdge("b", "a"), 3));
+        var spent = WorkflowCompiler.spent("b", "a");
+        assertCreditViolation(mutant(budgeted, "Wf_Refund_b_a", t -> {
+            var b = Transition.builder(t.name()).inputs(Arc.In.one(AdkColours.TURN_PERMIT))
+                    .outputs(t.outputSpec()).read(spent).timing(t.timing()).priority(t.priority());
+            t.reads().forEach(b::readArc);
+            t.inhibitors().forEach(b::inhibitorArc);
+            t.resets().forEach(b::resetArc);
+            return b.build();
+        }), "the budget of b->a is seeded once");
+    }
+
+    /**
+     * An abort that does not wait for {@code wf/quiet} can end the turn while
+     * a bookkeeping firing is in flight: here {@code Wf_Edge_r_a}, whose
+     * trigger for a then lands after the next {@code Wf_Start}, in the next
+     * turn. Both runs of a can deliver to the same slot before b delivers.
+     */
+    @Test
+    @EnabledIf("z3Available")
+    void an_abort_that_does_not_wait_for_the_bookkeeping_is_caught() {
+        CompiledWorkflow compiled = WorkflowCompiler.compile(joinOnACycle(), Map.of(new BackEdge("r", "a"), 2));
+        assertViolated(mutant(compiled, WorkflowCompiler.ABORT_TURN, t -> rebuilt(t, inputsOf(t), t.outputSpec(),
+                p -> !p.equals(WorkflowCompiler.QUIET))), "j takes one arrival from a");
     }
 
     /**
@@ -541,10 +647,11 @@ class WorkflowCompilerRoutesTest {
         var ib = WorkflowCompiler.idle("b");
         var edge = WorkflowCompiler.edge("b", "a");
         var budget = WorkflowCompiler.budget("b", "a");
-        assertViolated(mutant(budgeted, "Wf_b_Run", t -> rebuilt(t, inputsOf(t), Arc.Out.xor(
+        assertCreditViolation(mutant(budgeted, "Wf_b_Run", t -> rebuilt(t, inputsOf(t), Arc.Out.xor(
                 Arc.Out.and(ib, WorkflowCompiler.unmatched("b")), Arc.Out.and(ib, edge, budget),
-                Arc.Out.and(ib, WorkflowCompiler.trigger("t")), Arc.Out.and(ib),
-                Arc.Out.and(ib, WorkflowCompiler.FAILED)), p -> true)), "the budget of b->a is seeded once");
+                Arc.Out.and(ib, WorkflowCompiler.trigger("t")), Arc.Out.and(ib, edge, WorkflowCompiler.trigger("t")),
+                Arc.Out.and(WorkflowCompiler.cancelled("b")), Arc.Out.and(ib, WorkflowCompiler.FAILED)), p -> true)),
+                "the budget of b->a is seeded once");
 
         var r = fn("r");
         var p = fn("p");

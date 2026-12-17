@@ -8,7 +8,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import javax.annotation.Nullable;
@@ -17,13 +16,14 @@ import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.adk.runner.NetNodeBase;
 import org.libpetri.adk.runner.PetriRunner;
 import org.libpetri.adk.runner.SessionKey;
-import org.libpetri.analysis.EnvironmentAnalysisMode;
-import org.libpetri.core.EnvironmentPlace;
 import org.libpetri.core.PetriNet;
 import org.libpetri.core.Place;
 import org.libpetri.smt.SmtProperty;
 import org.libpetri.smt.SmtVerificationResult;
 import org.libpetri.smt.SmtVerifier;
+import org.libpetri.smt.StateSpaceCache;
+import org.libpetri.smt.opennet.OpenNetClosure;
+import org.libpetri.smt.opennet.OpenNetContract;
 
 /**
  * An ADK {@link Workflow} compiled into a net and run as an ADK node: a
@@ -38,15 +38,19 @@ import org.libpetri.smt.SmtVerifier;
  * petri.close(petri.sessionKey(context));   // or petri.close() on shutdown
  * }</pre>
  *
- * <p>A close waits until the session's net is quiescent. Made while a
- * node of a running turn waits to retry, it waits for the rest of the
- * turn: the node's remaining attempts and backoffs, and the nodes after
- * it, run after the session ended. Made after the turn was disposed, it
- * waits only for the pending backoff, and the next attempt starts nothing.
- * Under ADK's default retry policy the backoffs add up to at most 15 s (1,
- * 2, 4 and 8 s); only a policy with more attempts or longer delays waits
- * longer. Java has no abort family yet to drop a pending retry (ADR 0014
- * roadmap 4).
+ * <p>A turn disposed before its end (a client gone) signals
+ * {@code turnAbort}, and the net's abort family, the Python port's, ends
+ * it: {@code Wf_AbortTurn} hands the permit back without an end marker, the
+ * turn's runs in flight are cancelled and none starts, and
+ * {@code Wf_N_DropRetry_*} hands a pending retry's idle token back, so the
+ * next turn need not wait out the aborted backoff. A close waits until
+ * the session's net is quiescent, including abort cleanup. Made
+ * while a node of a running turn waits to retry, it serves the turn to its
+ * end, as {@code PetriAgent}'s close does: the node's remaining attempts
+ * and backoffs, and the nodes after it, run after the session ended.
+ * Under ADK's default retry policy the backoffs add up to at most 15 s
+ * per node run (1, 2, 4 and 8 s). An abort refused by an ongoing drain
+ * does not cut that wait short.
  *
  * <p>It has the workflow's name, so the events its nodes send carry the same
  * author and node paths as a native run. The net's transitions run the nodes
@@ -54,8 +58,10 @@ import org.libpetri.smt.SmtVerifier;
  * are ADK's. A node's retries are a loop in the net, each attempt one ADK
  * child run under the same run id, with ADK's retry decision and delay; its
  * terminal runs run at the same time, as natively, and the net writes the
- * turn's output as ADK's scheduler does. Events differ in three cases (ADR
- * 0014): when a node's port rejects its input, ADK checks it in the caller,
+ * turn's output as ADK's scheduler does. Under a concurrency cap, ties use
+ * static declaration order, not ADK's live queue: a route or a repeated
+ * trigger can change which sibling runs first. Three other event differences
+ * (ADR 0014): when a node's port rejects its input, ADK checks it in the caller,
  * so the error event carries the workflow's path, not the node's (under a
  * retry the net retries the rejection silently, reading the input again
  * for each attempt: an attempt it retries leaves no event, and a turn the
@@ -68,8 +74,7 @@ import org.libpetri.smt.SmtVerifier;
  * caller as it starts the child, before the child's timeout starts, so the
  * node's timeout does not bound the decoding, where natively it does (a
  * decoding slower than the timeout fails the node natively; compiled, the
- * node answers). A disposed turn's net waits out a pending backoff before
- * the session's next turn, and the next attempt starts nothing. A resume by invocation id of an invocation in which the node
+ * node answers). A resume by invocation id of an invocation in which the node
  * already ran (its session holds the node's events from it: a failed turn, or
  * a finished one with no output) is refused, on every attempt in that call
  * ({@link NetNodeBase}); reruns within one Runner call, such as an enclosing
@@ -150,6 +155,12 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         return runner.inject(WorkflowCompiler.INPUT, new WorkflowCompiler.WfToken(nodeInput));
     }
 
+    /** Wf_AbortTurn emits no marker; Wf_DropAbort follows a turn already ended. */
+    @Override
+    protected boolean abortEndsTurn() {
+        return true;
+    }
+
     @Override
     protected void bind(TurnScope scope, Context context) {
         scope.open(context);
@@ -171,36 +182,47 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      *       several), every node serial (its idle token bounded by 1), each
      *       join arrival single ({@code wf/J/from/P} bounded by 1: a join
      *       that compiles takes each arrival before the next can come),
-     *       each back-edge budget seeded once per turn, and, with
+     *       each remaining back-edge budget bounded by its initial credits, and, with
      *       {@code maxConcurrency} K, no run minting a permit
      *       ({@code wf/concurrency} bounded by K; that each run takes one is
      *       the net's arcs, which {@code WorkflowCompilerTest} pins);</li>
-     *   <li>deadlock freedom, and one end marker per input, when exactly
-     *       {@code k} inputs arrive.</li>
+     *   <li>the turn claims, on the turn model of the run net
+     *       ({@link TurnModel}: each turn's tokens and firings told apart
+     *       from the next one's, with a client that sends each input once
+     *       the turn before it answered or its abort was taken, as
+     *       {@code NetNodeBase} does): a turn starts with nothing of an
+     *       earlier one, no firing takes tokens of two turns, an abort ends
+     *       only its own turn, nothing of a running turn is dropped, no new work
+     *       starts once the turn failed, was aborted or ended, and a turn ends
+     *       once its work is done, by the end its outputs call for. Joins
+     *       require every arrival, exhaustion requires an empty budget, and
+     *       permit, output and budget bounds hold with retries present. Each
+     *       enabled firing must take its prerequisites and offer every complete
+     *       outcome required by the graph;</li>
+     *   <li>on the same model, "deadlock free, aborted only for a cancelled
+     *       run" (a run ends cancelled only once its turn failed or was
+     *       aborted, so a client that aborts no other turn is the strictest
+     *       one), "recovers from an abort" (any abort, at any moment) and
+     *       a total of {@code k} end markers and turn-ending aborts at quiescence.</li>
      * </ul>
-     * Two terminals with an output are a run-time failure natively, so no
-     * claim says it never happens. On a cycle no budget bounds
-     * ({@link CompiledWorkflow#unbudgetedCycles()}) a turn may go round
-     * without end: the claims hold for every marking it reaches, and "one end
-     * per input" covers only the turns that end.
-     * The claims are blind to priorities: what a priority orders (a join
-     * firing before {@code Wf_EndTurnEmpty} may end the turn) rests on the
-     * compiled arcs and priorities, pinned arc by arc in
-     * {@code WorkflowCompilerTest}, not on a proof.
-     * The claims are proved on the net with its retry loops folded away
-     * ({@code WorkflowCompiler.fold}), as the Python port proves them: a
-     * pending retry stands for its run still in flight, holding the node's
-     * idle token as the run does, and the loop strands no token (a failure
-     * cancels it), so every marking of the run net maps to one of the
-     * folded net with the same transitions enabled outside the loops, at a
-     * cost that does not grow with the attempts. {@code WorkflowCompilerTest}
-     * pins the fold (the folded net is the net with one attempt per node)
-     * and checks that the run net proves the same claims at k = 1 and 2 on
-     * sample workflows; a check that both nets are proven cannot catch a
-     * fold that drops behaviour, which the structural pin does. Timing plays
-     * no part in the proofs, so neither do the backoffs.
+     * The safety claims (the first two items) hold with up to {@code k}
+     * inputs and up to {@code k} aborts arriving at any moment, on the net
+     * with its retry loops folded away ({@code WorkflowCompiler.fold}), as
+     * the Python port proves them: a pending retry stands for its run still
+     * in flight, holding the node's idle token as the run does, so every
+     * marking of the run net maps to one of the folded net with the same
+     * transitions enabled outside the loops. {@code WorkflowCompilerTest}
+     * pins the fold. The turn model is of the run net itself, retry loops
+     * included. Two terminals with an output are a run-time failure
+     * natively, so no claim says it never happens. On a cycle no budget
+     * bounds ({@link CompiledWorkflow#unbudgetedCycles()}) a turn may go
+     * round without end: accounting at quiescence does not imply termination.
+     * For unbounded queues, verification tracks empty versus nonempty and
+     * allows a dequeue to leave further work. A counterexample in this
+     * abstraction may need checking against the actual queue lengths.
+     * The claims do not rely on priorities or timing.
      *
-     * Each property gets its own verifier. Needs the {@code z3} binary
+     * Needs the {@code z3} binary
      * ({@link SmtVerifier}). Use {@code k >= 2}, as the Python port's default
      * does: with one input, no second turn can start while the first runs,
      * so "one turn at a time" holds trivially.
@@ -208,7 +230,9 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      * @return each claim by name, with libpetri's result
      */
     public Map<String, SmtVerificationResult> verify(int k) {
-        return verify(net(true), k);
+        var results = new LinkedHashMap<>(verify(net(true), k));
+        results.putAll(turnClaims(k));
+        return results;
     }
 
     /**
@@ -220,30 +244,60 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
                 : WorkflowCompiler.bind(compiled, newScope());
     }
 
-    /** As {@link #verify(int)}, on {@code net}: this workflow's {@link #net(boolean)}. */
+    /**
+     * The safety claims of {@link #verify(int)} on {@code net}: this
+     * workflow's {@link #net(boolean)}. The turn claims are
+     * {@link #turnClaims(PetriNet, int)}.
+     */
     Map<String, SmtVerificationResult> verify(PetriNet net, int k) {
         if (k < 1) {
             throw new IllegalArgumentException("k must be at least 1: " + k);
         }
         var results = new LinkedHashMap<String, SmtVerificationResult>();
-        safetyClaims().forEach((label, property) -> results.put(label,
-                verifier(net, EnvironmentAnalysisMode.arrivals(k)).property(property).verify()));
-        Place<?>[] sinks = compiled.sinks().toArray(Place<?>[]::new);
-        results.put("deadlock free", verifier(net, EnvironmentAnalysisMode.arrivals(k, k))
-                .sinkPlaces(sinks)
-                .property(SmtProperty.deadlockFree())
-                .verify());
-        results.put("one end per input", verifier(net, EnvironmentAnalysisMode.arrivals(k, k))
-                .sinkPlaces(sinks)
-                .property(SmtProperty.quiescentCount(
-                        List.of(AdkColours.EVENT_OUT), k, OptionalInt.of(k)))
-                .verify());
+        var graph = compiled.graph();
+        var verifier = verifier(net, k, graph);
+        safetyClaims(graph).forEach((label, property) -> results.put(label, verifier.property(property).verify()));
         return results;
     }
 
-    /** The safety claims of {@link #verify(int)}, by name, in order. */
-    private Map<String, SmtProperty> safetyClaims() {
+    /**
+     * The claims of the run net's turn model ({@link TurnModel}): the run
+     * net with its retry loops, each turn's tokens and firings told apart
+     * from the next one's, with a client that sends the inputs and aborts
+     * as {@code NetNodeBase} does.
+     */
+    Map<String, SmtVerificationResult> turnClaims(int k) {
+        return turnClaims(net(false), k);
+    }
+
+    /** As {@link #turnClaims(int)}, of {@code run}: this workflow's run net, or a net derived from it. */
+    Map<String, SmtVerificationResult> turnClaims(PetriNet run, int k) {
+        return turnClaims(run, k, false);
+    }
+
+    /** As {@link #turnClaims(PetriNet, int)}; with {@code untilBroken}, up to the first claim not proven. */
+    Map<String, SmtVerificationResult> turnClaims(PetriNet run, int k, boolean untilBroken) {
+        return turnClaims(run, k, untilBroken, false);
+    }
+
+    Map<String, SmtVerificationResult> turnClaims(PetriNet run, int k, boolean untilBroken, boolean folded) {
+        var marking = new LinkedHashMap<String, Integer>();
+        compiled.initialMarking().forEach((place, tokens) -> marking.put(place.name(), tokens.size()));
         var graph = compiled.graph();
+        var roles = WorkflowCompiler.turnRoles(graph, compiled.structure(), compiled.workflow().maxConcurrency().isPresent(), folded);
+        return TurnModel.verify(run, roles, marking,
+                compiled.sinks().stream().map(Place::name).toList(), k, CLASS_LIMIT, untilBroken);
+    }
+
+    TurnModel.Roles turnRoles() {
+        return WorkflowCompiler.turnRoles(compiled.graph(), compiled.structure(),
+                compiled.workflow().maxConcurrency().isPresent(), false);
+    }
+
+    private static final int CLASS_LIMIT = 250_000;
+
+    /** The safety claims of {@link #verify(int)}, by name, in order. */
+    Map<String, SmtProperty> safetyClaims(WorkflowCompiler.Graph graph) {
         var safety = new LinkedHashMap<String, SmtProperty>();
         safety.put("one turn at a time", SmtProperty.placeBound(WorkflowCompiler.TURN_ACTIVE, 1));
         safety.put("the permit never doubles", SmtProperty.placeBound(AdkColours.TURN_PERMIT, 1));
@@ -264,25 +318,35 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
                 }
             }
         }
-        compiled.budgets().keySet().forEach(e -> safety.put("the budget of " + e + " is seeded once",
-                SmtProperty.placeBound(WorkflowCompiler.budget(e.from(), e.to()), 1)));
+        compiled.budgets().forEach((e, credits) -> safety.put("the budget of " + e + " is seeded once",
+                SmtProperty.placeBound(WorkflowCompiler.budget(e.from(), e.to()), credits)));
         compiled.workflow().maxConcurrency().ifPresent(cap -> safety.put(
                 "the permits never exceed " + cap,
                 SmtProperty.placeBound(WorkflowCompiler.CONCURRENCY, cap)));
         return safety;
     }
 
-    private SmtVerifier verifier(PetriNet net, EnvironmentAnalysisMode mode) {
-        // The net's arcs, with actions bound to a scope no turn opens: the
-        // verifier never runs them, but refuses a net whose actions could not
-        // produce its declared outputs.
-        return SmtVerifier.forNet(net)
+    /** Up to k independent arrivals on each port, at any moment. */
+    SmtVerifier verifier(PetriNet net, int k, WorkflowCompiler.Graph graph) {
+        // Close the same two arrival groups as arrivals(k) once. VER-017
+        // cannot share an enumeration across per-property arrival rewrites.
+        var contract = OpenNetContract.builder()
                 .initialMarking(b -> {
                     compiled.initialMarking().forEach((place, tokens) -> b.tokens(place, tokens.size()));
                     b.tokens(AdkColours.TURN_PERMIT, 1);
                 })
-                .environmentPlaces(EnvironmentPlace.of(WorkflowCompiler.INPUT))
-                .environmentMode(mode);
+                .arriveAtMost(k, WorkflowCompiler.INPUT)
+                .arriveAtMost(k, AdkColours.TURN_ABORT)
+                .build();
+        var closed = OpenNetClosure.closeOpenNet(net, contract);
+        // As in VER-004, the environment's injections are atomic. Splitting
+        // them too would enumerate reservations for every optional arrival.
+        var split = WorkflowQueues.bounds(closed.net(), closed.environment().keySet(), WorkflowCompiler.queues(graph));
+        return SmtVerifier.forNet(split).initialMarking(closed.initialMarking())
+                .assumeAtomicFiring(true)  // VER-004 already applied before any queue projection
+                .linearBound(false)
+                .stateSpaceCache(new StateSpaceCache())
+                .enumerationMaxClasses(CLASS_LIMIT);
     }
 
     /** Builds a {@link PetriWorkflow}. */
@@ -305,7 +369,8 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
          * {@link LoopBudgetExhaustedException}. Any edge may be budgeted; on
          * a cycle it bounds that cycle, and once every cycle is bounded
          * ({@link CompiledWorkflow#unbudgetedCycles()} empty) {@code verify}
-         * covers every turn. Checked on {@link #build()}.
+         * covers every turn. The range 1..2147483646 leaves room for the
+         * verifier's overflow check. Checked on {@link #build()}.
          *
          * @throws IllegalStateException if the builder was given a compiled
          *                               workflow, whose budgets are compiled in

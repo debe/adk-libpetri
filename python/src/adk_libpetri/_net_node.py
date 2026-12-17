@@ -281,6 +281,8 @@ class NetNodeBase(BaseNode):
         egress: HotStream[Any] | None = None,
         relay: Callable[[Any], bool] | None = None,
         before_abort: Callable[[], Awaitable[None] | None] | None = None,
+        *,
+        strict_abort: bool = False,
     ) -> AsyncGenerator[Any, None]:
         ic = ctx.get_invocation_context()
         return run_turn(
@@ -291,6 +293,7 @@ class NetNodeBase(BaseNode):
             egress=egress,
             relay=relay,
             before_abort=before_abort,
+            strict_abort=strict_abort,
         )
 
     # -- the result ------------------------------------------------------------

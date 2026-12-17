@@ -4,10 +4,9 @@
 - **Date:** 2026-10-06
 - **Scope:** Python `0.1.0`, `from_workflow` (stable since `1.0.0`). Amends
   design commitment 6. Java follows it since ADR 0014's slice 3
-  (`PetriWorkflow.Builder.backEdgeBudget`, `LoopBudgetExhaustedException`),
-  with the same names and arcs. The one exception is the retry loop of
-  ADR 0014's slice 4: Java's `Wf_N_BackoffI` takes no `wf/quiet` (see
-  Consequences).
+  (`PetriWorkflow.Builder.backEdgeBudget`, `LoopBudgetExhaustedException`).
+  The credit accounting below is shared by both ports since ADR 0014's
+  slice 5; only Python supports request-input resume.
 
 ## Context
 
@@ -21,28 +20,31 @@ bounds the wrong thing is worse than none: it hides the design question of
 ADK 2's `Workflow` allows cycles through routed edges: a node may route back
 to an earlier node. ADK bounds nothing; a cycle runs as long as its routes
 say. Compiling such a workflow into a net keeps the cycle, and Z3 can still
-prove the safety properties (one turn at a time, serialized nodes, at most one
-terminal output, deadlock freedom), but not that the turn terminates.
+check safety bounds and deadlock freedom without requiring the turn to
+terminate.
 
 ## Decision
 
 `compile_workflow(..., back_edge_budget={(a, b): K})` routes the edge `a -> b`
-through `wf/edge/a->b` and a budget place `wf/budget/a->b` seeded with `K`
-permits at `Wf_Start`:
+through `wf/edge/a->b`. The initial marking contains `K` individual credit
+tokens in `wf/budget/a->b` and none in `wf/spent/a->b`:
 
-- `Wf_Edge_a_b` (priority 10) takes the edge token and one permit and
-  triggers `b`;
-- `Wf_Edge_a_b_Exhausted` (priority -10, inhibited by the budget) fails the
-  run with a typed `LoopBudgetExhausted`, raised from the compiled node so
-  that ADK records the error event and `Runner.run_async` raises, as for a
-  failing `Workflow`.
+- `Wf_Edge_a_b` takes the edge token, one remaining credit and `wf/quiet`.
+  It routes the arrival onward, puts the credit in `wf/spent/a->b`, and
+  returns `wf/quiet`.
+- `Wf_Edge_a_b_Exhausted` requires an empty budget and fails the run with
+  `LoopBudgetExhausted` (`LoopBudgetExhaustedException` in Java). ADK
+  records the error as for a failing `Workflow`.
+- `Wf_Refund_a_b` reads a queued fresh input (`userIn`) and takes one spent
+  credit and `turnPermit`; it returns the credit to the budget and releases
+  the permit. `Wf_Start` is inhibited by spent credits, so a fresh run
+  cannot start until every refund has landed.
 
-The budget is seeded when a workflow run starts (`Wf_Start`) and reset when
-the run ends, so no allowance outlives its run. A run that pauses on a
-`RequestInput` keeps its permits across the pause: one ADK workflow run
-spans those turns. Budgets
-are opt-in per edge. An unbudgeted cycle compiles and is reported as
-"unbudgeted cycle: termination is not provable".
+Start, end and abort do not reset either credit place. Remaining and spent
+credits may rest between turns. A Python run that waits on `RequestInput`
+keeps its remaining allowance when resumed, since a resume is not a fresh
+input. Budgets are opt-in per edge; an unbudgeted cycle can still compile
+and can run indefinitely.
 
 Commitment 6 is amended to read: budget places bound autonomous loops
 structurally: the LLM-and-tool loop in `LlmAgentSubnet`, and, in compiled
@@ -53,15 +55,14 @@ loop it bounds.
 
 - The budget is the caller's statement about their workflow (a counter that
   should reach 3 gets a budget of, say, 5), not a default the library picks.
-- Proofs state budgets in seeds, as elsewhere: libpetri models a K-permit
-  seed as one token, so `place_bound(budget, 1)` is the claim that matters.
-- A bookkeeping transition that consumes one place and produces another holds
-  its token in no place while it fires. The verifier found that this let a
-  turn end mid-retry. Every such transition (budgeted edges, the resume match,
-  and the retry backoff of the first compiler, which unrolled retries)
-  therefore takes and returns a seeded `wf/quiet` token, which every turn
-  end reads. Java's retry backoff takes no `wf/quiet`: a pending retry
-  holds the node's idle token, which every end reads, so no end can fire
-  mid-retry anyway, and a timed transition that another firing disables
-  restarts its clock (libpetri TIME-012), which a shared `wf/quiet` would
-  do to every backoff (ADR 0014 decisions 4 and 5).
+- Proofs count actual credits, not whole budget seeds. Traversal and refund
+  move credits between the two places; neither creates a fresh allowance.
+  Spent credits also mean the runner no longer rests at its initial marking,
+  which matters for [Python's idle sweep](../guarantees.md#session-lifetime).
+- The verifier found that an end could fire while bookkeeping still held a
+  token in flight. Live bookkeeping (including budgeted edges and Python's
+  resume match) holds `wf/quiet`, which ends and abort read. Neither port's
+  retry backoff takes `wf/quiet`: it already holds the node's idle token to
+  block ordinary ends, and sharing `wf/quiet` could restart its backoff
+  clock (libpetri TIME-012). An accepted abort can drop the pending retry
+  without waiting out that clock (ADR 0014 decisions 4 and 5).

@@ -56,7 +56,7 @@ class Resumed:
 @dataclass(frozen=True, slots=True)
 class ResumeTrigger:
     parked: Parked
-    response: Any
+    responses: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)

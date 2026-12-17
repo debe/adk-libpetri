@@ -42,14 +42,20 @@ final class TurnRuns {
     private final Object outputLock = new Object();
     private boolean failing;
 
-    /** A new run of this turn; {@code giveBack} hands its idle token (and permit) back. */
-    Run run(Runnable giveBack) {
-        return new Run(giveBack);
+    /**
+     * A new run of this turn. Its outputs hand back what the run took;
+     * {@code cancelled} puts it on the net's hand-back place instead, when
+     * the run is cancelled or never starts, so the net, not the action,
+     * decides when the node goes back.
+     */
+    Run run(Runnable cancelled) {
+        return new Run(cancelled);
     }
 
     /**
      * Fails the turn: no run starts after this, and the runs in flight are
-     * cancelled, as on a run's own failure.
+     * cancelled, as on a run's own failure. An abort ends the turn the same
+     * way ({@code TurnScope.abort}).
      */
     void failTurn() {
         List<Run> cancels;
@@ -102,18 +108,18 @@ final class TurnRuns {
     /**
      * One node run's end, whichever comes first: the child settling, a
      * failure, a failure that the node's retry policy retries, or a cancel
-     * because a sibling failed. Only the first writes outputs, and every end
-     * but a retried failure hands the idle token back: the retry token the
-     * net then holds keeps it until the last attempt ends.
+     * because a sibling failed or the turn was aborted. Only the first
+     * writes outputs: a cancel writes the hand-back token, every other end
+     * the outputs it is given.
      */
     final class Run {
         private final AtomicBoolean ended = new AtomicBoolean();
         private final CompletableFuture<Void> done = new CompletableFuture<>();
-        private final Runnable giveBack;
+        private final Runnable cancelled;
         private @Nullable Disposable subscription;
 
-        private Run(Runnable giveBack) {
-            this.giveBack = giveBack;
+        private Run(Runnable cancelled) {
+            this.cancelled = cancelled;
         }
 
         /** Completes once the run has ended and written its outputs. */
@@ -148,13 +154,13 @@ final class TurnRuns {
             if (!ended.compareAndSet(false, true)) {
                 return false;
             }
-            finish(true, outputs);
+            finish(outputs);
             return true;
         }
 
         /**
-         * Ends the run with a retry's {@code outputs}, the retry token, and
-         * hands nothing back: the turn goes on, as natively a node waiting
+         * Ends the run with a retry's {@code outputs}, the retry token, which
+         * holds what the run took: the turn goes on, as natively a node waiting
          * to retry cancels nothing. A run that had already ended (cancelled
          * by a sibling's failure) does nothing.
          */
@@ -162,7 +168,7 @@ final class TurnRuns {
             if (!ended.compareAndSet(false, true)) {
                 return false;
             }
-            finish(false, outputs);
+            finish(outputs);
             return true;
         }
 
@@ -178,7 +184,7 @@ final class TurnRuns {
             synchronized (TurnRuns.this) {
                 failing = true;
             }
-            finish(true, failure);
+            finish(failure);
             failTurn();
         }
 
@@ -194,14 +200,24 @@ final class TurnRuns {
             if (started != null) {
                 started.dispose();
             }
-            finish(true, () -> { });
+            finish(cancelled);
         }
 
-        private void finish(boolean handsBack, Runnable outputs) {
+        /**
+         * Ends the run with the hand-back token: the child was cancelled, or
+         * the run never started because the turn is failing. False if it had
+         * already ended.
+         */
+        boolean cancelled() {
+            if (!ended.compareAndSet(false, true)) {
+                return false;
+            }
+            finish(cancelled);
+            return true;
+        }
+
+        private void finish(Runnable outputs) {
             try {
-                if (handsBack) {
-                    giveBack.run();
-                }
                 outputs.run();
             } finally {
                 synchronized (TurnRuns.this) {

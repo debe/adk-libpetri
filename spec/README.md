@@ -8,11 +8,19 @@ port (Java, Python, and later ports) implements, stated once, language-neutral.
   Java's `SpecFixturesTest` writes them (`-Dspec.fixtures.write=true`) and
   golden-checks them; Python's `tests/conformance` golden-checks the same
   files, so a topology drift in either port fails that port's build.
+- `fixtures/turn-models/*.txt`: each Java workflow topology-probe shape's
+  run net and the turn models Java derives from it (ADR 0014 decision 6).
+  The same `SpecFixturesTest` run writes and golden-checks them (and
+  removes files for retired shapes); Python's
+  `tests/workflow/test_turn_model_fixtures.py` derives the models again
+  from each file's run net and compares them arc for arc, including the
+  projection of queues an unbudgeted fork can grow. Regenerate both
+  sets with `cd java && ./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true`.
 - [`coverage-matrix.md`](coverage-matrix.md): requirement -> Java test -> Python test.
 - `api/python.txt`: the Python port's public API (every name in a public
   package's `__all__`, with signatures and `@experimental` flags), written
   and golden-checked by `python/tests/test_public_api.py`
   (`PUBLICAPI_WRITE=1` regenerates it), so an API change shows up as a diff.
 
-A behaviour that only one port has (Python's `from_workflow`, say) is still
-specified here, marked with the ports that implement it.
+A behaviour that only one port has (request-input resume in compiled
+workflows, for example) is still specified here with its port named.

@@ -1,3 +1,578 @@
+# Java workflow slice 5: the abort family (ADR 0014 roadmap 4, split)
+
+Decision (2026-12-17, the engineer): roadmap item 4 is split. Slice 5 is the abort family alone; requestInput park and resume is slice 6, agent nodes slice 7.
+
+## What it fixes
+
+A disposed turn (a client gone, a timeout) runs on in the net today:
+- ADK cancels our child runs when the caller's scope closes, and each
+  cancelled run ends with no output (`WorkflowCompiler.settle`).
+- A pending backoff still waits out its delay, and the attempt after it
+  then meets an ended caller.
+- The session's next turn and a close both wait for all of that.
+
+Native ADK disposes the whole run at once (`Scheduler` `doFinally`, the
+`ActivationScope` cancel): no further attempt runs and no event is sent.
+Slice 4 documents three differences that this causes. Slice 5 removes
+them.
+
+## Contract
+
+**Inventory: the paths.**
+- The turn's dispose path: `NetNodeBase.turn` and `releaseOnEnd`.
+- The close path: `NetNodeBase.close(key)` and `close()`, then the
+  registry drain.
+- ADK's cancel of child runs, which arrives as a `CancellationException`
+  in `settle`.
+- Each net transition's action: `TurnScope`, `TurnRuns.Run.cancel`, and
+  `ChildRuns.finishTurn`.
+
+**Inventory: the writers.**
+- `turnAbort` is written only by the dispose path, through the
+  `PetriRunner.signal` env place.
+- `turnPermit` is written by `Wf_AbortTurn`.
+- The idle tokens are written by `Wf_N_DropRetry_*` and the run's
+  hand-back branch.
+
+**Inventory: the boundaries.** Two threads are involved:
+- the orchestrator thread, where the aborts are deposited and taken;
+- the invocation's scheduler, where the next turn is admitted.
+
+**Topology, with Python's names** (`python/src/adk_libpetri/workflow/compiler.py:1150-1380`):
+
+| Transition | Inputs, reads, inhibitors | Effect | Priority |
+|---|---|---|---|
+| `Wf_AbortTurn` | `turnAbort` + `wf/turnActive` | resets every work place, terminal output, `unmatched`, budget, `wf/failed` and pending join arrival; outputs `turnPermit`; the action is `TurnScope.abort()` | 30 |
+| `Wf_DropStale_<place>` | one per stale place, reads `turnPermit` | drains the place; `Wf_Start` is inhibited by every stale place | 30 |
+| `Wf_AbortQueued` | `turnAbort` + `userIn`, inhibitor `wf/turnActive` | drops the abort with its queued input | 31 |
+| `Wf_DropAbort` | `turnAbort`, reads `turnPermit` | drops the abort | 30 |
+| `Wf_N_DropRetry_<retryI or again>` | reads `turnPermit` | gives the node's idle back, the same shape as `CancelRetry` | 30 |
+
+- A run that is aborted, or that ends after its turn was aborted, hands
+  back only its idle token: the hand-back branch of the run's XOR.
+- Name clashes are refused by the existing `refuseClashes` and
+  `refusePlaceClashes`.
+- **Not part of this slice:**
+  - `wf/parked`, `Wf_AbortQueuedResume` and anything about resume
+    (slice 6);
+  - agent nodes (slice 7).
+
+**Dispose path.** Move `PetriAgent`'s helpers into one package-private
+class in `runner/` that both callers share, with no behaviour change for
+`PetriAgent`:
+- `signalAborts`;
+- `consumed`;
+- `releaseOnceTaken`;
+- `awaitTaken`.
+
+`NetNodeBase` then signals every abort place the runner declares when a
+turn is disposed before its end. It admits the next turn once the abort
+is taken, which is `PetriAgent`'s rule: an abort, once in the marking,
+outranks anything the old turn can still emit. The outcome is still read
+once.
+
+**Close.** A close while a turn is live still serves that turn, as
+`PetriAgent` and Python's drain do. After a disposed turn, a close no
+longer waits for a backoff.
+
+**Proofs.** `verify(k)` adds Python's claims:
+- the safety claims hold with `turnAbort` as an environment place, up to
+  k aborts;
+- "recovers from an abort": the net stays deadlock free under at most k
+  arrivals and k aborts.
+
+The folded proof net has no `DropRetry` and no `CancelRetry`, as in
+Python. The full net still gets the same verdicts as the folded one.
+
+**Non-goals.**
+- requestInput, park and resume;
+- agent nodes;
+- the workflow's own retry and timeout;
+- registry parity;
+- aborting a live turn on close;
+- any `PetriAgent` behaviour change.
+
+**Must-change tests.** They go in a new `PetriWorkflowAbortTest`, plus
+flips in `PetriWorkflowRetryClockTest`. All run on `ManualClock` where
+time matters, with `NetHealth` on.
+- A turn disposed while a node runs:
+  - the next turn answers at once;
+  - the session's events equal native's for the same dispose.
+- A turn disposed during a backoff:
+  - the next turn is admitted without advancing the clock;
+  - attempt 2 never runs (a counter);
+  - a close returns without advancing the clock.
+- An abort that comes before the turn starts fires `Wf_AbortQueued`.
+- An abort that comes when the net is idle fires `Wf_DropAbort`.
+- The structure pins in `WorkflowCompilerTest`:
+  - every abort-family name and arc matches Python;
+  - `Wf_Start` is inhibited by the stale places.
+- `verify(k)` gives the new claims Proven. A mutant that drops one reset
+  of `Wf_AbortTurn`, or that leaves `Wf_N_DropRetry_*` out of the full
+  net, gets Violated or a deadlock.
+- The slice 4 tests that pin the three removed differences now assert the
+  new behaviour.
+
+**Must-stay-untouched tests.**
+- Every other slice 2 to 4 workflow test;
+- the `PetriAgent` turn and abort tests, which guard the helper move;
+- the foils;
+- the `SpecFixturesTest` and `ReadmeDiagramsTest` goldens;
+- the Z3 proofs;
+- `AdkSeamsTest`.
+
+**Borg lessons in every worker prompt, word for word:**
+- "a test may pass because one mechanism covers for another";
+- "search every doc that states the old scope";
+- "check the exact CI run for the pushed SHA".
+
+**Docs.** Drop the three differences everywhere they are stated:
+- `PetriWorkflow` javadoc;
+- ADR 0014 decisions 4 and 5, plus the roadmap, where item 4 is split
+  into abort (done), requestInput and agent nodes;
+- `docs/guarantees.md`;
+- `spec/07-workflow.md` and the coverage matrix;
+- `java/README.md`;
+- `CLAUDE.md`'s workflow bullet;
+- the CHANGELOG.
+
+## Loop
+
+Build, then the gate:
+- `./mvnw -B -o verify` with z3;
+- `javadoc:javadoc` with no warnings;
+- `lizard -C 10`;
+- PMD, with no new kinds of finding;
+- `WorkflowTurnBench` before and after. Abandoning a turn costs nothing
+  per firing, but the added transitions cost something per turn, so the
+  numbers go in ADR 0014.
+
+Then review rounds, run as a Workflow. There are five lenses (adk-parity,
+concurrency, net-design, tests, docs), each with a verifier. Each round
+reviews the last fix first. Findings are classified, then fixed by class.
+The loop stops only on a clean review of the fixed revision; 5 rounds is
+the escalation trigger. Then one neutral commit with no trailer, and the
+push after your word.
+
+
+## Contract amendment (the engineer, 2026-12-17): no gap in topology
+
+Verbatim: "there should not be any gap in topology we should absolutely ensure
+that the proposed petrinets are absolutely safe, with their proofs. What is
+debateable is how you unittest the layer up to adk and their integration part.
+okay... this happens and we need a bug fix. But topology is not accepted"
+
+- Every topology mechanism of the compiled net is guarded by a proof claim. That covers each
+  transition, arc, reset, inhibitor and read of the abort family, and the retry loop. The claim
+  runs on the net that runs, not only the folded one. Removing that mechanism alone makes a
+  claim Violated or deadlock.
+- A runtime test alone never guards a topology mechanism. Runtime tests guard the ADK layer:
+  NetNodeBase, TurnSignals, ChildRuns, event parity and threading.
+- Safety may not rest on priorities or timing that the verifier abstracts away. Where it does
+  today, change the topology so it is safe by construction (for example a read of
+  wf/turnActive where a run must belong to a turn), then prove it.
+- The gaps the builder reported become required work, not documented limits:
+  - no proof catches a missing Wf_N_DropRetry;
+  - only the budget reset of Wf_AbortTurn is caught by a proof on its own;
+  - Wf_AbortQueued is guarded only at run time;
+  - the wf/quiet read is guarded on one shape only.
+- Python has the same claims and the same fixes, including the wf/quiet read on Wf_AbortTurn.
+  A gap found in one port is fixed in every port.
+- If a property cannot be expressed in libpetri's verifier, stop and escalate to the engineer
+  with the property and why. Never downgrade it to a test.
+
+## Contract amendment 2 (the engineer's choice, 2026-12-17): topology plus a turn model
+
+The engineer chose: "Topology + turn model". No libpetri change. The same work goes into Java and Python.
+
+**Context.** The mechanism probes ran on the run net at k=2. 126 of 149 single-mechanism
+mutants still proved. libpetri's verifier is untimed, priority-blind (NONE) and value-blind.
+`arrivals` feeds each env place independently. It splits a firing into
+`t`/`complete:<t>` (VER-004).
+
+**A. Safe by construction (topology; it ships in the run net).**
+1. **An abort outranks the turn's work without priority.** Every transition that does turn work
+   is inhibited by `turnAbort`: runs, retries, backoffs, edges, joins, ends and bookkeeping. The
+   abort family itself is not. Then, without `Wf_AbortTurn`, a pending abort deadlocks the turn,
+   and "recovers from an abort" catches it (property 4, liveness).
+2. **The hand-back is a decision the net makes, not the action.** A run's XOR branch "no
+   output" goes to `wf/N/cancelled`. Only the following consume it:
+   - `Wf_N_HandBack_Failed`, which reads `wf/failed`;
+   - `Wf_N_HandBack_Aborted`, which reads `turnPermit` or is otherwise tied to the abort.
+
+   No hand-back is possible in a live turn that is not failing. The same rule applies to
+   every other "ends with nothing" exit: DropRetry, CancelRetry and the drops.
+3. **Where the run net keeps a mechanism only for priority or timing**, make it structural
+   or remove it. The engineer accepts removing redundant mechanisms (for example resets
+   that the drops make redundant), as long as every remaining mechanism is guarded.
+
+**B. The turn model (a verification copy, derived mechanically from the run net).**
+1. **Epochs.** Every turn-scoped place gets two copies, epoch 0 and epoch 1, including the
+   in-flight places libpetri adds.
+   - Each run-net transition becomes one copy per assignment of epochs to its input and
+     read tokens.
+   - A copy whose tokens mix epochs, or do not match the current turn's epoch, marks an
+     observer place `obs/mixed`.
+   - The places that span turns (`turnPermit`, the idles, `wf/quiet`, budgets as declared)
+     stay single.
+2. **A dirty start.** `Wf_Start` of epoch e has one ghost variant per previous-epoch place
+   (read of that place), which marks `obs/stale`.
+   - Claim: `unreachable(obs/stale)`. When a turn starts, nothing of the previous turn is
+     left: no token and no in-flight firing.
+   - By induction, two epochs are enough.
+3. **The client is environment transitions.** For each epoch, the client sends `userIn_e`,
+   then may send `turnAbort_e`, then the next epoch. This replaces independent `arrivals`
+   (VER-022, where libpetri supports it; else a bounded generator subnet).
+   - Every run-net transition that takes `turnAbort` gets copies per (abort epoch, turn
+     epoch).
+   - A mismatch marks `obs/wrongAbort`.
+   - Claim: `unreachable(obs/wrongAbort)`. An abort ends only its own turn.
+4. **Ghost partitions for exits.** Each exit transition gets two ghost variants:
+   - a live variant, which reads `wf/turnActive_e` and is inhibited by `wf/failed_e`, and
+     marks `obs/lost`;
+   - the remaining variants, which carry the other conditions and mark nothing.
+
+   The variants together enable exactly when the original does. The exit transitions are
+   DropRetry, CancelRetry, HandBack and the drops.
+   - Claim: `unreachable(obs/lost)`. Nothing of a live, non-failing turn is dropped.
+5. **Projection test.** Forgetting epochs, ghosts and observers maps the copy onto the run net
+   exactly, with the same transitions and arcs. A test checks this in both ports, so the copy
+   cannot drift from the net that runs.
+6. **Claims on the copy:**
+   - `obs/mixed`, `obs/stale`, `obs/wrongAbort` and `obs/lost` are unreachable;
+   - every existing safety claim holds;
+   - "recovers from an abort" holds, with the client model;
+   - "one end per input" is accounting: outcomes equal inputs at quiescence.
+
+**C. Acceptance.**
+- Rerun the mechanism probe on the new run net and its copy, both ports, at k=2. Every
+  single-mechanism mutant gives Violated or deadlock on at least one shape, and each
+  claim gives Proven on the correct net.
+- Report any Unknown with its cause. A raised timeout is acceptable; a missing guard is not.
+- The probe becomes a permanent test, one mutant per mechanism, so a new mechanism without
+  a guard fails the build. Shard it if it is slow, and report the cost.
+- Public path: `PetriWorkflow.verify(k)` and `verify_workflow` prove the copy's claims and
+  report them. Each claim is tested Proven through the public API. Violated is shown on the
+  mutant table through the package-private entry.
+- Run the tracer bullet first: one shape, the copy and 3 mutants, plus a cost measurement.
+  Then check in before the full build.
+- If a claim cannot be expressed in libpetri's verifier, stop and escalate.
+
+## Amendment 2 decisions after the tracer (2026-12-17)
+
+These follow from the engineer's rule: no gap in topology, and topology is safe by construction.
+1. **Design changes accepted:**
+   - mixed-epoch and ghost firings are read-only monitors;
+   - the client is strict, as `NetNodeBase` is (the ADK layer, guarded by the race test);
+   - two client models: free aborts for the observers, recovery and accounting; aborts only after a cancelled run for "deadlock free";
+   - `obs/lost` excludes only the exits that read `wf/failed`.
+2. **Redundant mechanisms are removed in both ports:**
+   - every reset of `Wf_AbortTurn` except budgets;
+   - `Wf_AbortQueued`'s `wf/turnActive` inhibitor;
+   - `Wf_Start`'s `turnAbort` inhibitor, together with `Wf_AbortQueued` itself if, once the inhibitor is gone, the mutant table shows it unguarded. Then an abort that arrives before its turn starts is taken by `Wf_AbortTurn` right after `Wf_Start`, and no node runs, because the runs are inhibited by `turnAbort`.
+
+   The mutant table on the final net decides. No mechanism stays unguarded.
+3. **The join-readiness fix is in scope** (slice 2 and 3 topology, both ports). A turn end must not be enabled while a join is ready or any turn work is enabled or in flight. `obs/early` is a claim.
+4. **Python reimplements VER-004's in-flight split.** Java writes the turn-model copy of every probe shape into `spec/fixtures`. Python builds its own copy and golden-checks it against them arc for arc, so the two ports cannot drift.
+5. **Every mechanism must be guarded on at least one probe shape.** Add shapes until the table has no Proven mutant. If a mechanism cannot be guarded on any shape, it is redundant: remove it, or escalate.
+
+## Checklist
+
+- [ ] Build (fresh builder, this contract)
+- [ ] Gate: verify, javadoc, lizard, PMD, WorkflowTurnBench before/after
+- [ ] Review rounds until a clean review of the fixed revision
+- [ ] Commit (neutral, no trailer); push on the engineer's word
+
+## Build notes (slice 5)
+
+Built to the contract, uncommitted. Deviations, each with its reason:
+
+- **`Wf_AbortTurn` also reads `wf/quiet`** (Python's does not). Without
+  it a bookkeeping firing in flight (`Wf_Edge_*`, `Wf_Again_*`,
+  `Wf_NewOutput_T`) can deposit after the abort and after the next
+  `Wf_Start`, into the next turn: "j takes one arrival from a" was
+  Violated on the join on a cycle (a 22-step counterexample). Every Java
+  turn end already reads `wf/quiet`. Guarded by
+  `an_abort_that_does_not_wait_for_the_bookkeeping_is_caught`. Python had
+  the same window and now reads `wf/quiet` too (review round 1),
+  guarded by `test_the_abort_waits_for_the_bookkeeping_in_flight`.
+- **Drop names are numbered, not refused**, as Python's compiler does
+  (`_2`, `_3` against every earlier transition name), where the contract
+  says clashes are refused by `refuseClashes`. `refuseClashes` still runs
+  on the whole net, abort family included.
+- **No proof catches a missing `Wf_N_DropRetry_*`.** On the full net
+  without it every claim is Proven: the proofs are timing-blind, and the
+  backoff, the retry and its hand-back drain the token anyway. The clock
+  tests guard it (mutant M4). The contract's "Violated or a deadlock" for
+  that mutant does not hold.
+- **The empty-end mutant** (`Wf_EndTurnEmpty` without the idle reads)
+  now proves on the full net, because the stale drops drain the late
+  output (one mechanism covering for another).
+  `each_claim_catches_the_net_that_breaks_it` checks it on the net
+  without the drops (`assertViolatedWithout`).
+- **Of `Wf_AbortTurn`'s resets only the budget's is caught by a proof
+  alone**: every other reset has a stale drop behind it. Dropping all
+  resets but `wf/failed` (M12) is caught.
+- **`Wf_AbortQueued` is guarded at run time only** (a bare
+  `PetriRunner` over `WorkflowCompiler.bind` with an idle token held
+  back, since through ADK the queued case is a narrow race): without it
+  `Wf_DropAbort` drops the abort and the input starts a turn nobody
+  waits for, which is still deadlock-free.
+- **`TurnScope.abort` needed its own test**: on a dispose, ADK's cancel
+  of the child run covers for it (M3 passed the suite at first).
+  `the_abort_cancels_the_runs_in_flight_itself` signals `turnAbort` on
+  the session's net while ADK still runs the turn.
+- **Two clock tests renamed**, since their names stated the old
+  behaviour: `a_disposed_turn_drops_its_pending_retry_and_the_next_turn_runs_at_once`,
+  `a_close_after_a_disposed_turn_returns_without_waiting_for_the_backoff`.
+  `PetriWorkflowParityTest.a_disposed_turn_drains_and_the_next_turn_answers`
+  keeps its name and assertions; only its javadoc changed.
+- **`TurnSignals` logs under `PetriAgent`'s logger name**, so
+  `PetriAgent`'s warnings keep their category; `NetNodeBase`'s release
+  warnings go there too. The release thread keeps the name
+  `petri-agent-turn-release`.
+- ADR 0014's roadmap: item 4 is the abort family (done), 5 requestInput,
+  6 agent nodes, the rest renumbered.
+
+Mutants, one mechanism at a time (sources restored after each, `diff -r`
+clean):
+
+| Mutant | Fails |
+|---|---|
+| M1 `NetNodeBase` signals no abort | AbortTest disposed-while-running, both disposed clock tests |
+| M2a next turn admitted on the turn's end only (the reviewed code) | `a_dispose_that_races_the_turns_end_admits_the_next_turn_once_the_abort_is_taken`: 10 of 10 runs |
+| M2b early release: signal, then admit at once | the same race test: 10 of 10 runs (fixed code: 0 of 10) |
+| M2c next turn not admitted once the abort is taken | AbortTest disposed-while-running, ParityTest disposed turn, clock disposed test |
+| M3 `TurnScope.abort` a no-op | `the_abort_cancels_the_runs_in_flight_itself` (added for it) |
+| M4 no `Wf_N_DropRetry_*` | both disposed clock tests, retry-loop pin |
+| M5 no stale drops | every "proves every claim" test, pins |
+| M6 no `Wf_AbortQueued` | `an_abort_before_its_turn_starts_drops_the_queued_input`, pins |
+| M7 no `Wf_DropAbort` | `an_abort_on_an_idle_net_is_dropped`, every proof test, pins |
+| M8 abort keeps the budgets | budgeted loop and join-on-cycle proofs, abort-resets pin |
+| M9 abort does not read `wf/quiet` | join-on-cycle proof, pins |
+| M10 drops bound by name only | `a_node_named_like_a_drop_runs_as_a_node` |
+| M11 drop names not numbered | `places_that_differ_only_in_slash_and_underscore_get_their_own_drops` |
+| M12 abort resets only `wf/failed` | budgeted loop and join-on-cycle proofs, pins |
+| M13 `TurnSignals.consumed` finds nothing | `PetriAgentTurnsTest.a_failure_between_turns_is_settled_before_the_next_input`, AbortTest |
+
+Gate (local only; no CI result is claimed):
+- `./mvnw -B -o verify`: 536 + 9 tests, 0 failures (final tree);
+- `javadoc:javadoc`: 0 warnings;
+- `lizard -C 10` on `runner/` and `workflow/`: the same 3 warnings as
+  HEAD, all in unchanged methods, none new;
+- PMD (bestpractices, errorprone, multithreading) on main: 236 findings,
+  the same kinds and counts as HEAD (two new ones, `LooseCoupling` on
+  `staleDrops` and `UseVarargs` on `abortStructure`, were fixed);
+- `PetriWorkflowAbortTest`, `PetriWorkflowRetryClockTest` and
+  `NetNodeBaseTest` 5 times under a parallel full verify (load 7 to 13):
+  19/19 each time;
+- `WorkflowTurnBench` before/after: allocations in ADR 0014 Benchmarks;
+  timings too noisy to compare (load 7 to 24).
+
+Open questions (resolved): Python's `Wf_AbortTurn` had the `wf/quiet`
+window and is fixed; `TurnSignals` keeps `PetriAgent`'s logger name.
+
+### Gate after review round 1 and the probes (local only, no CI result claimed)
+
+- Java `./mvnw -B -o verify`: 537 + 9 tests, 0 failures; javadoc 0
+  warnings; lizard the same 3 warnings as HEAD; PMD 236 findings, the
+  same kinds and counts as HEAD (`signalAborts` now delegates to
+  `signal`, so the move adds no `AvoidCatchingGenericException`).
+- Python `REQUIRE_Z3=1 pytest`: 1644 passed, 1 xfailed; ruff, `ruff
+  format --check` (281 files), pyright 0 errors; `tests/readme_diagrams`
+  9 passed, no DOT or hero drift.
+- `npm run build` ran (node 24, graphviz 2.42.4). The modified SVGs in
+  the tree are re-renders of unchanged DOT by a newer graphviz, not
+  changes of this slice.
+
+### Review round 1 fixes
+
+- Class 1: a dispose racing the turn's own end admitted the next turn
+  before the net took the abort. `NetNodeBase` now admits it once the
+  turn has settled and the net has taken every signal; when the net
+  refuses the signals (a close's drain), it waits for the turn's own end.
+  Regression test holds the orchestrator in the `eventOut` append
+  (M2a, M2b above).
+- Class 2: Python `Wf_AbortTurn` reads `wf/quiet`; CHANGELOG Python note;
+  ADR 0014 and spec/07 record it.
+- Class 3: docs as listed (empty-end qualifier, Verification rows, ADR
+  decisions 4 and 6, one claims term, Python 30 s drain, roadmap item 7,
+  Consequences bullet, `NetNodeBaseTest` javadoc).
+- Class 4: the abort mutants copy reads, inhibitors and timing.
+
+### Amendment: mechanism probes on the net that runs (STOP, escalated)
+
+A throwaway probe (`MechanismProbeTest`, deleted again; copy in the
+scratchpad) removed one mechanism at a time from the bound run net
+(`node.net(false)`, retry loop included) and ran every claim at k = 2.
+Shapes: chain, a retried node, fan-out with a retried branch into a join,
+a budgeted loop, a join on a cycle. Base net: all Proven on every shape
+(0.5 s chain to 2.2 s fan-out).
+
+| Mechanism removed alone | Current topology | With `wf/turnActive` reads on runs, retries, backoffs, edges |
+|---|---|---|
+| `Wf_AbortTurn` | all Proven | all Proven |
+| `Wf_AbortTurn` budget reset | Violated (loop, join on cycle) | Violated |
+| every other `Wf_AbortTurn` reset | all Proven | all Proven |
+| `Wf_AbortTurn` `wf/quiet` read | Violated on join on cycle only | the same |
+| `Wf_DropStale` of terminal output, failed, unmatched, join arrivals | Violated ("recovers from an abort"); Unknown after 2 to 6 min on retried shapes | the same |
+| `Wf_DropStale` of triggers, edges, new output | all Proven | Violated on chain, loop, join on cycle; Unknown on fan-out |
+| each drop's `turnPermit` read | all Proven | all Proven |
+| `Wf_AbortQueued`, its inhibitor | all Proven | all Proven |
+| `Wf_DropAbort` | Violated | Violated |
+| `Wf_DropAbort`'s read | all Proven | all Proven |
+| `Wf_N_DropRetry_*` | all Proven | Violated (retry1, retried shape, 91 s); others Unknown after 2 to 5 min |
+| `Wf_N_DropRetry_*`'s read | all Proven | all Proven |
+| `Wf_N_CancelRetry_*` | Violated on fan-out (deadlock, one end, recovers); Proven on a lone retried node | the same |
+| `Wf_N_Retry` / `Wf_N_Backoff*` `wf/failed` inhibitors | all Proven | all Proven |
+| `Wf_Start` inhibitors | Violated on join on cycle for its places; others Proven | the same |
+
+Totals: 149 mutants on the current topology, 126 all Proven; 49 on the
+fan-out shape, 38; 220 with the `turnActive` reads, 172.
+
+Verifier semantics (libpetri 11.1.0 sources, quoted):
+- `SmtVerifier`: "Operates on the marking projection (integer vectors) -
+  no timing"; "Guards ... are ignored - over-approximation is sound".
+- VER-004: "SMT verification operates on untimed Petri net semantics
+  (marking projection, integer token counts)".
+- `PrioritySemantics.NONE` (the default): "Ignore priority; expand every
+  base-enabled transition"; it "treats a delayed low-priority transition
+  as free to fire before an immediate high-priority one". `CONFLICT`
+  exists only as a Route-B option.
+- Value-blind: "it carries token counts, not token values. Every
+  value-dependent choice ... is over-approximated as freely available".
+- Inhibitors are enabling conditions; resets "clear then add post"
+  (exact). `arrivals(k)` adds an independent source per env place, any
+  moment, with no order between places (VER-006).
+
+Why the remaining mechanisms cannot be guarded by a claim the verifier
+expresses (escalated, not downgraded to tests):
+1. Turn identity: "no token of an aborted turn is consumed in a later
+   turn" (resets, permit reads, most `Wf_Start` inhibitors, `wf/quiet`
+   off the join on a cycle). Tokens carry no turn, so a stale token and
+   a new turn's token are the same count; only a place a claim bounds
+   (join arrivals, budgets) shows the mix.
+2. Protocol identity: "an abort ends only the turn of its own input"
+   (`Wf_AbortQueued`, `Wf_DropAbort`'s read). `arrivals` makes `userIn`
+   and `turnAbort` independent; the client protocol (an abort follows
+   its own input) is not in the net. Options: a client model as
+   environment transitions (VER-022), or `Wf_DropAbort` inhibited by
+   `userIn`.
+3. Value-blind retry: a pending retry ending only by its next attempt, a
+   failure or an abort (`DropRetry`'s read, `CancelRetry` on a lone
+   node, the `wf/failed` inhibitors) is indistinguishable from a run's
+   hand-back branch the verifier treats as freely available.
+4. Liveness: "an abort ends the turn" (`Wf_AbortTurn` itself). With it
+   gone the turn still ends by its own path in the untimed net.
+Options for the engineer: turn epochs (a ν-net name per turn), observer
+places per claim, `wf/turnActive` reads (closes the trigger, edge and
+new-output drops and one `DropRetry`, at 2 to 5 min Unknowns on retried
+shapes), removing resets the drops make redundant. The Python probes
+were not run, and whether libpetri-py's verifier has the same semantics
+was not checked.
+
+Proof cost on the run net, k = 2: base 0.5 to 2.2 s per shape; mutants
+Violated in 0.3 to 5 s on small shapes, Unknown after 2 to 6 min on the
+retried and fan-out shapes. k = 1 was not measured separately.
+
+### Amendment 2 tracer (one shape, then the fan-out shape for cost; stopped for check-in)
+
+Prototype in `java/src/test/java/org/libpetri/adk/workflow/TurnModelTracerTest.java`
+(test scope, skipped unless `-Dtracer=true`; nothing in `src/main` changed).
+`byConstruction` applies A as a rewrite of the run net; `copy` derives the turn
+model mechanically; the probe removes each transition, read, inhibitor and reset
+of the rewritten run net alone and proves the copy derived from that mutant.
+
+Verifier facts checked (libpetri 11.1.0 Java sources; libpetri-py 8.3.1 stubs):
+- VER-004's split applies to the copy because the copy calls libpetri's own
+  `InFlight.split(net, coloured, environment)` (public), with the client's
+  transitions as the environment ("A transition that models the environment
+  ... stays atomic"), then verifies with `assumeAtomicFiring(true)`, so the
+  verifier does not split twice. Monitors added after the split read the
+  `inflight:<t>` places. libpetri-py 8.3.1 has no public split: the Python
+  port would reimplement the rule (spec 07-verification.md, VER-004 "shall
+  split exactly the transitions that ...").
+- VER-022 environment transitions exist only inside the open-net contract
+  (`OpenNetContract.environment(...)`, Python `OpenNetContractBuilder.environment`),
+  which judges quiescent markings against a contract, not `SmtProperty`
+  claims. The client is therefore a closed generator subnet (the design's
+  fallback). That also makes the copy a closed net, and with the copy
+  untimed and priority-free (what the verifier reads anyway) the exact
+  enumeration route runs: "skipped ... for nets with environment places ...
+  and for timed nets" (`enumerationMaxClasses` javadoc). The first copy,
+  timed, with ghost transitions instead of monitors (323 places, 682
+  transitions), timed out on every claim at k = 1 (873 s).
+- Two epochs: every in-flight firing that deposits turn-scoped tokens holds
+  a node's idle, `wf/quiet` or the permit, so none spans a turn start. This
+  is checked, not assumed: `obs/stale` monitors fire when `Wf_Start` is
+  enabled while any turn-scoped token or any `inflight:<t>` place of either
+  epoch is marked.
+
+Design as built (changes to the amendment's text, each with its reason):
+- Mixed and ghost firings are read-only monitors (enabled exactly when the
+  run transition is under that epoch assignment and the extra condition
+  holds; they mark `obs/*` once and change nothing else). The copy keeps one
+  transition per run transition per epoch, so the projection check is
+  exact, arc for arc, and its size stays near twice the run net. Sound: the
+  first mixed firing of a run needs a marking the uniform copy reaches.
+- The client is strict, as `NetNodeBase` is: the next input only once the
+  turn answered or its abort was taken. With independent arrivals an abort
+  of turn n+1 can arrive while turn n runs, and no run net can tell them apart.
+- Two client models: free aborts (observer claims, "recovers from an
+  abort", accounting) and aborts only after a run was cancelled while not
+  failing ("deadlock free"). With free aborts every stuck turn is rescued
+  by an abort, so deadlock freedom alone would be vacuous.
+- `obs/lost` is an exit firing in a live turn, except exits that read
+  `wf/failed` (failure cleanup). With "and not failing" a drop of
+  `wf/failed` itself was never watched.
+- `obs/busy`: turn work enabled while failing, while an abort is pending,
+  or without its turn. `obs/wrongAbort`: an abort consumed with another
+  epoch's turn or input, or a turn end after its abort was sent.
+
+Results (single retried node; k = 1 and 2; seconds per proof):
+- Copy: 53 places, 150 transitions (86 monitors) for a run net of 14 and 22.
+  Base: all claims Proven, 0.2 to 0.5 s; projection errors 0.
+- Requested mutants, on the rewritten run net with the abort's resets
+  removed (A3), k = 2:
+  `no Wf_AbortTurn`: Violated (deadlock free, recovers, one end per input);
+  the reset of `wf/a/trigger`: unguarded while the resets exist (the drop
+  covers it) and redundant: with the resets removed, `no Wf_DropStale_wf_a_trigger`
+  is Violated (recovers) and `Wf_a_Run without read wf/turnActive` is
+  Violated (`obs/busy`), both Proven while the reset covered for them;
+  `Wf_a_DropRetry_* without read turnPermit`: Violated (`obs/lost`) for all three stages;
+  `no Wf_a_DropRetry_*`: Violated (recovers);
+  `no Wf_AbortQueued`: Violated (recovers, one end per input);
+  `Wf_DropAbort without inhibitor userIn`: Violated (`obs/wrongAbort`).
+- Redundant under the strict client, so A3 removes them: `Wf_AbortQueued`'s
+  `wf/turnActive` inhibitor, and either `Wf_Start`'s `turnAbort` inhibitor or
+  `Wf_AbortQueued` (each covers for the other). With both removed
+  (`-Dtracer.variant=startFree,noQueued`) every remaining abort-family
+  mechanism is guarded on this shape.
+- Still Proven on this shape, all needing another shape: `wf/failed`
+  inhibitors and `CancelRetry` (a failure of another node), the ends'
+  `wf/quiet` reads (bookkeeping), `Run`/`Retry` resets of the terminal
+  output (a loop), `HandBack_Failed`, `EndTurnEmpty` (unreachable here once
+  a hand-back needs a failure or an abort).
+- Fan-out with a retried branch into a join (run net 24, 34; copy 76
+  places, 234 transitions): base Proven in 0.8 to 0.9 s; 128 mutants at k =
+  2, each 1 to 4.7 s; it guards the `wf/failed` inhibitors, `CancelRetry`
+  and `HandBack_Failed` of `a` and `s`; 42 still Proven (ends' idle reads
+  and trigger inhibitors, the ends' resets, `wf/quiet` reads, `no Wf_j_Run`).
+
+Finding beyond the abort family (needs a decision): the ends wait for a
+ready join by priority only. An `obs/early` monitor (a turn end enabled
+while turn work is enabled or in flight) is Violated on the fan-out base
+net at k = 1 in 8 steps: both arrivals of `j` present, `j` idle, and
+`Wf_EndTurnEmpty` (priority -100) enabled with `Wf_j_Run`. Priority-blind,
+the turn ends empty and resets the arrivals. This is the same class of gap
+as the abort's, in the slice 2 and 3 topology, and it is why `no Wf_j_Run`
+and the ends' idle reads are unguarded. A structural fix needs the ends to
+see a join's readiness (for example a per-turn `wf/J/missing` count the
+arrivals consume, which the ends read), in both ports.
+
+Outputs: `/tmp/claude-1000/s/982475130815/scratchpad/tracer/` (`mut-resets.txt`,
+`mut-noresets.txt`, `var-*.txt`, `fanmut.txt`, `early-*.log`).
+
 # Java workflow slice 4, v2: retries in the net (the engineer's decision)
 
 The first design (ADK's `runAttempts` retrying inside one run) is

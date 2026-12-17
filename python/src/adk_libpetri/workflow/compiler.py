@@ -23,13 +23,19 @@ Translation (``N`` a node, places named ``wf/N/...``):
   counts as arrived for the whole run, and, for a join on a cycle, that of a
   predecessor the join cannot reach (a setup step before the loop), which the
   loop never runs again. A predecessor's repeat arrival replaces its earlier
-  one (``Wf_J_Latest_P``), as ADK keeps the latest output, and a join still
-  missing a predecessor when the run ends does not hold the turn open.
+  one (``Wf_J_Latest_P``) while the set is incomplete. A join with competing
+  predecessors processes arrivals from one FIFO, one head at a time. A
+  budgeted edge enqueues only after it spends a credit.
+  Installing an arrival takes one ``wf/J/missing`` token, replacing it takes
+  the old arrival instead. Once every slot is filled, further arrivals wait for
+  the join to take the ready set, as in ADK's trigger buffer. Every end
+  but failure reads each join's missing place, so a ready join holds the
+  turn open and a partial join does not.
 * **terminal output** -- one ``wf/N/terminalOutput`` per terminal node, holding
-  its last output as ADK's ``node_outputs`` does. The node runs with
-  ``use_as_output``, so its own event is the workflow's output event. Two
-  terminal nodes with output end the turn on ``wf/terminalConflict`` (ADK's
-  "multiple terminal outputs" error), which a proof can show unreachable.
+  its latest run's output, if any. The node runs with ``use_as_output``, so
+  its own event is the workflow's output event. Two retained outputs at
+  ordinary finalization mark ``wf/terminalConflict`` (ADK's "multiple
+  terminal outputs" error). A waiting end clears them without a conflict.
 * **parallel worker** -- one transition, retry policy included: ADK retries
   each failed item in place, and never the worker for an item's failure (ADK
   2.14), so the net compiles no retry loop for it. A nested ``Workflow``, a
@@ -43,8 +49,8 @@ Translation (``N`` a node, places named ``wf/N/...``):
   ``wf/N/retryI``, whose timed ``Wf_N_BackoffI`` (ADK's delay for attempt
   ``i``, without its random jitter) moves it to ``wf/N/again``, where
   ``Wf_N_Retry`` runs the next attempt. The node stays busy through the
-  backoff, as under ADK's retry loop. One retry transition, not one per
-  attempt, keeps the proofs flat in the number of attempts. Every attempt is
+  backoff, as under ADK's retry loop. Each delay has its own backoff, but
+  all retries use the same retry transition. Every attempt is
   the same ADK run (same node path) and sees its ``ctx.attempt_count``;
   whether to retry is ADK's
   own ``_should_retry_node``. A resumed run retries the same way: its
@@ -56,11 +62,12 @@ Translation (``N`` a node, places named ``wf/N/...``):
 * **max_concurrency** -- a seeded ``wf/concurrency`` permit place.
 * **RequestInput** (opt-in per node: ``interruptible``) -- the run parks on
   ``wf/parked``; the next turn's function response arrives on ``wf/resumeIn``
-  and a ν-join on the interrupt id resumes the node (``Wf_N_ResumeRun``, which
-  retries like ``Wf_N_Run``).
+  as part of one batch. Each parked run is checked against the batch once:
+  resume it by interrupt id (``Wf_N_ResumeRun``, which retries like ``Wf_N_Run``)
+  or park it again. Neither a new ask nor the waiting end can overtake the scan.
 * **conditional cycles** -- kept; ``back_edge_budget={(a, b): K}`` routes the
-  edge through a budget place with the reask-budget motif (ADR 0007), which
-  makes termination provable.
+  edge through K credits. Each traversal moves one credit to the spent
+  place. Only a fresh input refunds them, never a resume (ADR 0007).
 * **turn** -- ``Wf_Start`` takes the input + ``TURN_PERMIT`` (a new workflow
   run: run ids restart at ``@1``, as ADK allocates them per run); the turn
   ends (``Wf_EndTurn*``, priority -100) once every node is idle and no work is
@@ -68,6 +75,17 @@ Translation (``N`` a node, places named ``wf/N/...``):
   on the :class:`TurnScope` (output, pending interrupts or failure) and emits
   a marker event; :class:`~adk_libpetri.workflow.PetriWorkflow` hands the
   result to ADK the way ``Workflow`` does, and adds no event of its own.
+* **abort** -- ``turnAbort`` (the node's dispose path) ends the turn in flight
+  with no marker (``Wf_AbortTurn``). Every transition that does the turn's
+  work needs a live turn and is inhibited by ``wf/failed`` and the
+  abort, so no new work starts once the turn failed or its abort is down; a
+  cancelled run hands its node back through ``Wf_N_HandBack_Failed`` or
+  ``Wf_N_HandBack_Aborted``, and what the turn leaves drains while no turn is
+  active (``Wf_DropStale_*``). An abort with no turn active waits for its
+  turn's input (``Wf_DropAbort`` is inhibited by it), so a turn that starts
+  with its abort down ends right after ``Wf_Start``, before any node runs.
+  :mod:`~adk_libpetri.workflow.turn_model` proves what a turn must and must
+  not do.
 """
 
 from __future__ import annotations
@@ -94,7 +112,6 @@ from .._net_node import NetNodeBase
 from .._spec import (
     Action,
     Ctx,
-    Match,
     NetSpec,
     Out,
     Place,
@@ -103,7 +120,6 @@ from .._spec import (
     and_,
     at_least,
     delayed,
-    exactly,
     one,
     out,
     xor,
@@ -117,6 +133,7 @@ from .report import (
     WorkflowTranslationError,
 )
 from .tokens import NodeOutput, Parked, Resumed, ResumeTrigger, Retry, WfToken, WorkflowFailure
+from .turn_model import ArrivalQueue, Flow, Roles
 
 MultiRoute = Literal["reject", "first"]
 StateMode = Literal["reject", "legacy_read"]
@@ -128,12 +145,31 @@ unchanged, as ``Workflow`` passes it to START's successors."""
 TURN_ACTIVE: Place[None] = Place("wf/turnActive")
 CONFLICT: Place[None] = Place("wf/terminalConflict")
 FAILED: Place[WorkflowFailure] = Place("wf/failed", WorkflowFailure)
-PARKED: Place[Parked] = Place("wf/parked", Parked)
-PARKING: Place[Parked] = Place("wf/parking", Parked)
-"""A node run's interrupt, parked by ``Wf_Park`` while its turn is active; one
+
+
+@dataclass(frozen=True, slots=True)
+class _Waiting:
+    """All interrupts of one run share one token and one resumed attempt."""
+
+    pending: tuple[Parked, ...]
+    answered: dict[str, Any]
+
+
+PARKED: Place[_Waiting] = Place("wf/parked", _Waiting)
+PARKING: Place[_Waiting] = Place("wf/parking", _Waiting)
+"""A node run's interrupts, parked by ``Wf_Park`` while its turn is active; a run
 that lands after its turn was aborted is dropped (``Wf_DropStale_wf_parking``)."""
 RESUME_IN: Place[Resumed] = Place("wf/resumeIn", Resumed)
-RESUMED: Place[Resumed] = Place("wf/resumed", Resumed)
+
+
+@dataclass(frozen=True, slots=True)
+class _Answers:
+    """One invocation's complete set of answers, indexed by interrupt id."""
+
+    by_id: dict[str, Resumed]
+
+
+RESUMED: Place[_Answers] = Place("wf/resumed", _Answers)
 CONCURRENCY: Place[None] = Place("wf/concurrency")
 QUIET: Place[None] = Place("wf/quiet")
 """Held by every bookkeeping transition (budgeted edge, resume match) while it
@@ -152,6 +188,20 @@ def _trigger(n: str) -> Place[WfToken]:
 
 def _from(n: str, p: str) -> Place[WfToken]:
     return Place(f"wf/{n}/from/{p}", WfToken)
+
+
+@dataclass(frozen=True, slots=True)
+class _Arrival:
+    predecessor: str
+    token: WfToken
+
+
+def _queue(j: str) -> Place[_Arrival]:
+    return Place(f"wf/{j}/incoming", _Arrival)
+
+
+def _incoming(j: str, q: str) -> Place[WfToken]:
+    return Place(f"wf/{j}/incoming/{q}", WfToken)
 
 
 def _terminal(n: str) -> Place[NodeOutput]:
@@ -182,6 +232,61 @@ def _edge(a: str, b: str) -> Place[WfToken]:
 
 def _budget(a: str, b: str) -> Place[None]:
     return Place(f"wf/budget/{a}->{b}")
+
+
+def _spent(a: str, b: str) -> Place[None]:
+    return Place(f"wf/spent/{a}->{b}")
+
+
+def _cancelled(n: str) -> Place[None]:
+    """A node run that was cancelled, or never started because its turn is
+    failing: ``Wf_N_HandBack_Failed`` hands the node back once the failure is
+    down, ``Wf_N_HandBack_Aborted`` once no turn is active."""
+    return Place(f"wf/{n}/cancelled")
+
+
+def _missing(j: str) -> Place[None]:
+    """One token per empty arrival slot once the join's bookkeeping is done."""
+    return Place(f"wf/{j}/missing")
+
+
+def _rearm(j: str, q: str) -> Place[None]:
+    """A token for :func:`_missing`, put down by ``Wf_Start`` for each
+    predecessor and by a run of the join for each arrival it took (one
+    transition puts one token on a place); ``Wf_J_Rearm_Q`` moves it."""
+    return Place(f"wf/{j}/rearm/{q}")
+
+
+def _consumed(p: _NodePlan) -> list[str]:
+    """The predecessors whose arrival a run of the join ``p`` takes."""
+    return [q for q in p.preds if q not in p.kept]
+
+
+def _armed(plans: Mapping[str, _NodePlan]) -> list[Place[None]]:
+    """The rearm places ``Wf_Start`` puts a token on: one for each join
+    predecessor but START, whose arrival is there from the start."""
+    return [_rearm(j, q) for j, p in plans.items() if p.is_join for q in p.preds if q != START.name]
+
+
+def _rearms(plans: Mapping[str, _NodePlan]) -> list[tuple[str, str]]:
+    """Every ``(join, predecessor)`` with a rearm place, joins in order."""
+    out: list[tuple[str, str]] = []
+    for j, p in plans.items():
+        if not p.is_join:
+            continue
+        for q in [*(q for q in p.preds if q != START.name), *_consumed(p)]:
+            if (j, q) not in out:
+                out.append((j, q))
+    return out
+
+
+def _holds(n: str, conc: bool) -> list[Place[None]]:
+    return [_idle(n), *([CONCURRENCY] if conc else [])]
+
+
+def _rearm_taken(p: _NodePlan) -> tuple[Place[None], ...]:
+    """Only the first attempt takes join arrivals. A resume or retry takes none."""
+    return tuple(_rearm(p.name, q) for q in _consumed(p)) if p.is_join else ()
 
 
 @dataclass(frozen=True)
@@ -218,7 +323,7 @@ class TurnScope:
     """The turn the net is running (``Wf_Start``/``Wf_Resume`` set it, an abort
     clears it). A node run started under another turn ends without output."""
     _turn_count: int = field(default=0, repr=False)
-    _runs: set[cf.Future[Any]] = field(default_factory=set, repr=False)
+    _runs: set[asyncio.Task[Any]] = field(default_factory=set, repr=False)
     _runs_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _aborted: bool = field(default=False, repr=False)
 
@@ -230,34 +335,36 @@ class TurnScope:
 
     def start_turn(self) -> int:
         """The net starts (or resumes) a turn: number it, so its node runs know it."""
-        self._turn_count += 1
-        self.live = self._turn_count
         with self._runs_lock:
+            self._turn_count += 1
+            self.live = self._turn_count
             self._aborted = False
-        return self.live
+            return self.live
 
     def run(self, coro: Any) -> cf.Future[Any]:
         """Run a node's coroutine on the invocation's loop, cancellable by an abort."""
         if self.loop is None:
             coro.close()
             raise RuntimeError("compiled workflow node ran outside a turn")
-        fut = asyncio.run_coroutine_threadsafe(coro, self.loop)
-        with self._runs_lock:
-            aborted = self._aborted
-            if not aborted:
-                self._runs.add(fut)
-        if aborted:
-            # Started by the aborted turn's tokens after the abort (a cancelled
-            # run's error branch, the next step of a chain): cancelled at once,
-            # as abort() cancelled the runs it found.
-            fut.cancel()
-            return fut
-        fut.add_done_callback(self._forget)
-        return fut
+        return asyncio.run_coroutine_threadsafe(self._invoke(coro), self.loop)
 
-    def _forget(self, fut: cf.Future[Any]) -> None:
+    async def _invoke(self, coro: Any) -> Any:
+        # Register on the invocation loop. Either the stop sees this task,
+        # or we see the stop and never enter the child.
+        task = asyncio.current_task()
+        assert task is not None
         with self._runs_lock:
-            self._runs.discard(fut)
+            stopped = self._aborted
+            if not stopped:
+                self._runs.add(task)
+        if stopped:
+            coro.close()
+            raise asyncio.CancelledError
+        try:
+            return await coro
+        finally:
+            with self._runs_lock:
+                self._runs.discard(task)
 
     @property
     def aborted(self) -> bool:
@@ -269,12 +376,22 @@ class TurnScope:
         """The turn is aborted: no node run of it may output, and each is cancelled
         (ADK cancels the aborted invocation's tasks, so a run waiting on it would
         wait forever)."""
-        self.live = 0
+        self._stop_runs()
+
+    def _stop_runs(self, turn: int | None = None) -> bool:
+        """Claim a live child's cancellation once; its siblings just hand back."""
         with self._runs_lock:
+            if self._aborted or (turn is not None and turn != self.live):
+                return False
+            self.live = 0
             self._aborted = True
-            runs = list(self._runs)
-        for fut in runs:
-            fut.cancel()
+            runs = tuple(self._runs)
+        # Cancelling the concurrent future would hand back the idle token
+        # before the task's asynchronous cleanup finished. Cancel the task
+        # on its own loop, and let its actual exit resolve the future.
+        for task in runs:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        return True
 
 
 @dataclass(frozen=True)
@@ -304,9 +421,6 @@ class _NodePlan:
     unmatched: bool = False
     terminal: bool = False
     wait_for_output: bool = False
-    folded_retries: bool = False
-    """Verification net only: the retry loop folded into the run (see
-    :attr:`CompiledWorkflow.verification_spec`)."""
 
 
 @dataclass
@@ -317,16 +431,15 @@ class CompiledWorkflow:
     spec: NetSpec
     report: TranslationReport
     verification_spec: NetSpec
-    """The net the proofs run on: :attr:`spec` with every retry loop folded
-    into its node's run, which gains a branch that only hands the node back
-    (a retry dropped after an abort, or cancelled by another node's failure).
+    """For independent arrivals and route coverage: :attr:`spec` with every
+    retry loop folded into its node's run. The cancelled branch already
+    covers a retry dropped after abort or cancelled by another node's failure.
 
     Sound for the proofs: a retry token maps to the run still in flight, and
     the retry loop never strands a token (a pending retry's backoff or retry
     is always enabled, or else its cancel or drop is), so every marking of
     :attr:`spec` maps to one of this net with the same transitions enabled
-    outside the loop. Safety and deadlock freedom proved here hold on the
-    executed net. It keeps the proofs as cheap as for a node without retries."""
+    outside the loop. Turn and deadlock proofs use :attr:`spec` itself."""
     max_concurrency: int | None
     budgets: dict[tuple[str, str], int]
     _plans: dict[str, _NodePlan] = field(init=False, repr=False)
@@ -374,17 +487,17 @@ class CompiledWorkflow:
         return [_unmatched(n) for n, p in self._plans.items() if p.unmatched]
 
     def initial_marking(self) -> dict[str, list[Any]]:
-        """What a runner must seed besides ``TURN_PERMIT``: idles and concurrency permits."""
-        m: dict[str, list[Any]] = {_idle(n).name: [None] for n in self._plans}
-        m[QUIET.name] = [None]
-        if self.max_concurrency:
-            m[CONCURRENCY.name] = [None] * self.max_concurrency
-        return m
+        """Seeds besides ``TURN_PERMIT``: idles, quiet, edge and concurrency permits."""
+        return {p: [None] * k for p, k in self.initial_counts().items() if p != C.TURN_PERMIT.name}
 
     def initial_counts(self) -> dict[str, int]:
         """:meth:`initial_marking` as counts, plus the permit, for the verifier."""
-        counts = {p: len(ts) for p, ts in self.initial_marking().items()}
-        counts[C.TURN_PERMIT.name] = 1
+        counts = {_idle(n).name: 1 for n in self._plans}
+        counts.update({QUIET.name: 1, C.TURN_PERMIT.name: 1})
+        for (a, b), k in self.budgets.items():
+            counts[_budget(a, b).name] = k
+        if self.max_concurrency:
+            counts[CONCURRENCY.name] = self.max_concurrency
         return counts
 
     def actions(self, scope: TurnScope, author: str | None = None) -> dict[str, Action]:
@@ -425,11 +538,14 @@ def compile_workflow(
     preds: dict[str, list[str]] = {n: [] for n in names}
     for e in graph.edges:
         out_edges[e.from_node.name].append(e)
-        preds[e.to_node.name].append(e.from_node.name)
+        if e.from_node.name not in preds[e.to_node.name]:
+            preds[e.to_node.name].append(e.from_node.name)
     succ = {n: [e.to_node.name for e in es] for n, es in out_edges.items()}
     for a, b in budgets:
         if not any(e.from_node.name == a and e.to_node.name == b for e in graph.edges):
             report.add("rejected", f"{a}->{b}", "back_edge_budget names no edge of the graph")
+        if budgets[a, b] < 1:
+            report.add("rejected", f"{a}->{b}", "back_edge_budget must be at least one")
     for n in hitl - names:
         report.add("rejected", n, "interruptible names no node of the graph")
     for node in nodes:
@@ -455,8 +571,8 @@ def compile_workflow(
         report.add(
             "exact",
             "terminal output",
-            f"{len(terminals)} terminal nodes {terminals}: two with output in one run end the "
-            "turn with ADK's WorkflowConfigurationError (wf/terminalConflict)",
+            f"{len(terminals)} terminal nodes {terminals}: two retained outputs at ordinary "
+            "finalization raise ADK's WorkflowConfigurationError (wf/terminalConflict)",
         )
     if (
         any(len(b.dests) > 1 for p in plans.values() for b in p.branches)
@@ -467,7 +583,7 @@ def compile_workflow(
             "fan-out order",
             "sibling branches run concurrently and complete in scheduling order; ADK starts "
             "them in edge order on one loop. Run ids of a shared successor follow completion "
-            "order (max_concurrency=1 makes it deterministic)",
+            "order (max_concurrency=1 serializes runs but not independent bookkeeping)",
         )
     report.add(
         "approximated",
@@ -487,13 +603,12 @@ def compile_workflow(
     spec = _build_spec(
         workflow.name, plans, out_edges[START.name], budgets, workflow.max_concurrency
     )
-    folded = {
-        n: replace(p, attempts=1, backoff_ms=[], folded_retries=p.attempts > 1)
-        for n, p in plans.items()
-    }
-    verification_spec = _build_spec(
-        workflow.name, folded, out_edges[START.name], budgets, workflow.max_concurrency
-    )
+    verification_spec = spec
+    if any(p.attempts > 1 for p in plans.values()):
+        folded = {n: replace(p, attempts=1, backoff_ms=[]) for n, p in plans.items()}
+        verification_spec = _build_spec(
+            workflow.name, folded, out_edges[START.name], budgets, workflow.max_concurrency
+        )
     for (a, b), k in budgets.items():
         report.add("exact", f"{a}->{b}", f"back edge bounded by a budget of {k} per workflow run")
     compiled = CompiledWorkflow(
@@ -1011,14 +1126,322 @@ def _check_cycles(
 # ----------------------------------------------------------------------------
 
 
+def _ordered(p: _NodePlan) -> bool:
+    """More than one producer can compete to fill this barrier."""
+    return p.is_join and len(p.preds) - (START.name in p.preds) > 1
+
+
 def _dest_place(
     target: str, source: str, plans: dict[str, _NodePlan], budgets: Mapping[Any, int]
-) -> Place[WfToken]:
+) -> Place[Any]:
     if (source, target) in budgets:
         return _edge(source, target)
-    if plans[target].is_join:
+    if not plans[target].is_join:
+        return _trigger(target)
+    if source == START.name:
         return _from(target, source)
-    return _trigger(target)
+    return _queue(target) if _ordered(plans[target]) else _incoming(target, source)
+
+
+def _deliver(ctx: Ctx, dest: Place[Any], source: str, token: WfToken) -> None:
+    if dest.token_type is _Arrival:
+        ctx.output(dest, _Arrival(source, token))
+    else:
+        ctx.output(dest, token)
+
+
+def _conflicts(terminals: list[Place[NodeOutput]]) -> Iterable[tuple[Place[NodeOutput], ...]]:
+    # Every pair reports the same error. The drops drain any other outputs.
+    return itertools.combinations(terminals, 2)
+
+
+def _conflict_name(subset: tuple[Place[NodeOutput], ...]) -> str:
+    return "Wf_EndTurnConflict_" + "_".join(t.name.split("/")[1] for t in subset)
+
+
+def turn_roles(cw: CompiledWorkflow, *, folded: bool = False) -> Roles:
+    """The roles of ``cw``'s run net (:attr:`CompiledWorkflow.spec`) to a turn,
+    as Java's ``WorkflowCompiler.turnRoles`` gives them; a transition with no
+    role fails, so a new mechanism cannot slip past the turn claims."""
+    plans, budgets = cw._plans, cw.budgets
+    work: list[str] = []
+    exits: list[str] = []
+    joins: dict[str, tuple[str, ...]] = {}
+    replacements: dict[str, tuple[str, ...]] = {}
+    heads: dict[str, tuple[str, ...]] = {}
+    arrivals: list[ArrivalQueue] = []
+    for n, p in plans.items():
+        work.append(f"Wf_{n}_Run")
+        if p.attempts > 1:
+            work.append(f"Wf_{n}_Retry")
+            work += [f"Wf_{n}_Backoff{i}" for i in range(1, p.attempts)]
+        for q in _retry_chain(n, p):
+            stage = q.name.rsplit("/", 1)[1]
+            exits += [f"Wf_{n}_DropRetry_{stage}", f"Wf_{n}_CancelRetry_{stage}"]
+        exits += [f"Wf_{n}_HandBack_Failed", f"Wf_{n}_HandBack_Aborted"]
+        if p.interruptible:
+            work.append(f"Wf_{n}_ResumeRun")
+        if p.is_join:
+            joins[f"Wf_{n}_Run"] = tuple(_from(n, q).name for q in p.preds)
+            producers = [q for q in p.preds if q != START.name]
+            work += [f"Wf_{n}_Arrive_{q}" for q in producers]
+            if _ordered(p):
+                dispatch = f"Wf_{n}_Next"
+                work.append(dispatch)
+                heads[dispatch] = tuple(_incoming(n, q).name for q in producers)
+                writers: dict[str, str] = {}
+                for q in producers:
+                    head = _incoming(n, q).name
+                    if (q, n) in budgets:
+                        writers[f"Wf_Edge_{q}_{n}"] = head
+                    else:
+                        for action in ("Run", "Retry", "ResumeRun"):
+                            writers[f"Wf_{q}_{action}"] = head
+                arrivals.append(ArrivalQueue(_queue(n).name, dispatch, writers))
+                replacements[dispatch] = joins[f"Wf_{n}_Run"]
+                for q in producers:
+                    work.append(f"Wf_{n}_Latest_{q}")
+                    replacements[f"Wf_{n}_Latest_{q}"] = joins[f"Wf_{n}_Run"]
+    for a, b in budgets:
+        work += [f"Wf_Edge_{a}_{b}", f"Wf_Edge_{a}_{b}_Exhausted"]
+    work += [f"Wf_{j}_Rearm_{q}" for j, q in _rearms(plans)]
+    interruptible = cw.interruptible_nodes
+    if len(interruptible) > 1:
+        # All attempts park through the same staging place. A match can
+        # answer the run that parked, never a different interruptible node.
+        owners = {
+            f"Wf_{n}_{action}": _resume(n).name
+            for n in interruptible
+            for action in ("Run", "Retry", "ResumeRun")
+        }
+        arrivals.append(
+            ArrivalQueue(PARKED.name, "Wf_ResumeMatch", owners, (PARKING.name, "Wf_Park"))
+        )
+    terminals = [_terminal(n) for n, p in plans.items() if p.terminal]
+    ends = ["Wf_EndTurnEmpty", "Wf_EndTurnFailed"]
+    ends += [f"Wf_EndTurnOutput_{n}" for n, p in plans.items() if p.terminal]
+    conflicts = frozenset(_conflict_name(pair) for pair in _conflicts(terminals))
+    ends.extend(conflicts)
+    others = {"Wf_Start", "Wf_AbortTurn", "Wf_DropAbort"}
+    refunds = {f"Wf_Refund_{a}_{b}": _spent(a, b).name for a, b in budgets}
+    others.update(refunds)
+    if interruptible:
+        work += ["Wf_ResumeMatch", "Wf_DropResume", "Wf_Park"]
+        ends.append("Wf_EndTurnWaiting")
+        others.update(("Wf_Resume", "Wf_ResumeEmpty"))
+    for t in cw.spec.transitions:
+        n = t.name
+        if n in work or n in ends or n in exits or n in others:
+            continue
+        if n.startswith("Wf_DropStale_"):
+            exits.append(n)
+        else:
+            raise ValueError(f"transition {n} has no role in a turn")
+    spanning = [C.TURN_PERMIT.name, C.EVENT_OUT.name, QUIET.name, CONCURRENCY.name]
+    spanning += [_idle(n).name for n in plans]
+    spanning += [_budget(a, b).name for a, b in budgets]
+    spanning.extend(refunds.values())
+    return Roles(
+        work=frozenset(work),
+        ends=frozenset(ends),
+        exits=frozenset(exits),
+        spanning=frozenset(spanning),
+        outputs=frozenset(_terminal(n).name for n, p in plans.items() if p.terminal),
+        resume="Wf_Resume" if interruptible else None,
+        waiting="Wf_EndTurnWaiting" if interruptible else None,
+        joins=joins,
+        missing=frozenset(_missing(n).name for n, p in plans.items() if p.is_join),
+        arrivals=tuple(arrivals),
+        replacements=replacements,
+        heads=heads,
+        refunds=refunds,
+        conflicts=conflicts,
+        exhaustion={f"Wf_Edge_{a}_{b}_Exhausted": _budget(a, b).name for a, b in budgets},
+        flows=_transfers(cw, folded),
+        queues=_queues(cw),
+    )
+
+
+def _queues(cw: CompiledWorkflow) -> frozenset[str]:
+    """A cycle can grow a queue by forking and looping in the same outcome.
+
+    Erase budgeted edges, then peel the sources. Only a cycle and its
+    descendants remain. Do not abstract a permit, join slot or retry stage.
+    """
+    plans = cw._plans
+    if not any(len(b.dests) > 1 for p in plans.values() for b in p.branches):
+        return frozenset()
+    incoming = dict.fromkeys(plans, 0)
+    children: dict[str, list[str]] = {n: [] for n in plans}
+    for n, plan in plans.items():
+        for q in plan.preds:
+            if q != START.name and (q, n) not in cw.budgets:
+                incoming[n] += 1
+                children[q].append(n)
+    ready = [n for n, degree in incoming.items() if not degree]
+    while ready:
+        for n in children[ready.pop()]:
+            incoming[n] -= 1
+            if not incoming[n]:
+                ready.append(n)
+    queues: set[str] = set()
+    for n, degree in incoming.items():
+        if not degree:
+            continue
+        p = plans[n]
+        if not p.is_join:
+            queues.add(_trigger(n).name)
+        elif _ordered(p):
+            queues.add(_queue(n).name)
+        else:
+            queues.update(_incoming(n, q).name for q in p.preds if q != START.name)
+        if p.interruptible:
+            queues.update((PARKING.name, PARKED.name, _resume(n).name))
+        if p.unmatched:
+            queues.add(_unmatched(n).name)
+        queues.update(_edge(a, b).name for a, b in cw.budgets if a == n)
+    return frozenset(queues)
+
+
+def _transfers(cw: CompiledWorkflow, folded: bool) -> dict[str, Flow]:
+    """What one activation owes the graph. Independent of the arc builders:
+    every route and error disposition must be available, and only complete
+    outcomes may be delivered. ``*`` means a nonempty drain.
+    """
+    plans, budgets = cw._plans, cw.budgets
+    flows: dict[str, Flow] = {}
+    permit, event = C.TURN_PERMIT.name, C.EVENT_OUT.name
+    quiet, active, failed = QUIET.name, TURN_ACTIVE.name, FAILED.name
+
+    def transfer(name: str, takes: set[str], *gives: str) -> None:
+        flows[name] = Flow(frozenset(takes), frozenset({frozenset(gives)}))
+
+    starts = {
+        _dest_place(n, START.name, plans, budgets).name
+        for n, p in plans.items()
+        if START.name in p.preds
+    }
+    starts.update(
+        _rearm(n, q).name for n, p in plans.items() if p.is_join for q in p.preds if q != START.name
+    )
+    transfer("Wf_Start", {INPUT.name, permit}, active, *starts)
+    transfer("Wf_EndTurnEmpty", {active}, event, permit)
+    transfer("Wf_EndTurnFailed", {active, "*" + failed}, event, permit)
+    transfer("Wf_AbortTurn", {C.TURN_ABORT.name, active}, permit)
+    transfer("Wf_DropAbort", {C.TURN_ABORT.name})
+    terminals = [_terminal(n) for n in cw.terminal_nodes]
+    for n in cw.terminal_nodes:
+        transfer(f"Wf_EndTurnOutput_{n}", {active, _terminal(n).name}, event, permit)
+    for subset in _conflicts(terminals):
+        transfer(
+            _conflict_name(subset),
+            {active, *(p.name for p in subset)},
+            event,
+            permit,
+            CONFLICT.name,
+        )
+    if asks := cw.interruptible_nodes:
+        resume = {"*" + RESUME_IN.name, permit}
+        transfer("Wf_Resume", resume, active, RESUMED.name)
+        transfer(
+            "Wf_ResumeEmpty",
+            resume,
+            active,
+            *(_missing(j).name for j, p in plans.items() if p.is_join),
+        )
+        flows["Wf_ResumeMatch"] = Flow(
+            frozenset({PARKED.name, quiet}),
+            frozenset(
+                frozenset({quiet, q}) for q in [PARKING.name, *(_resume(n).name for n in asks)]
+            ),
+        )
+        transfer("Wf_Park", {PARKING.name, quiet}, PARKED.name, quiet)
+        transfer("Wf_DropResume", {RESUMED.name})
+        transfer("Wf_EndTurnWaiting", {active}, event, permit)
+    for a, b in budgets:
+        request, credit, debit = _edge(a, b).name, _budget(a, b).name, _spent(a, b).name
+        transfer(
+            f"Wf_Edge_{a}_{b}",
+            {request, credit, quiet},
+            _dest_place(b, a, plans, {}).name,
+            debit,
+            quiet,
+        )
+        transfer(f"Wf_Edge_{a}_{b}_Exhausted", {request, quiet}, failed, quiet)
+        transfer(f"Wf_Refund_{a}_{b}", {debit, permit}, credit, permit)
+    for j, q in _rearms(plans):
+        transfer(f"Wf_{j}_Rearm_{q}", {_rearm(j, q).name, quiet}, _missing(j).name, quiet)
+    for n, p in plans.items():
+        _node_transfers(cw, p, folded, flows)
+        if not p.is_join:
+            continue
+        heads = {q: _incoming(n, q).name for q in p.preds if q != START.name}
+        if _ordered(p):
+            flows[f"Wf_{n}_Next"] = Flow(
+                frozenset({_queue(n).name, quiet}),
+                frozenset(frozenset({h, quiet}) for h in heads.values()),
+            )
+        for q, h in heads.items():
+            slot = _from(n, q).name
+            transfer(f"Wf_{n}_Arrive_{q}", {h, _missing(n).name, quiet}, slot, quiet)
+            if _ordered(p):
+                transfer(f"Wf_{n}_Latest_{q}", {h, slot, quiet}, slot, quiet)
+    # A stale drop has one nonempty drain, even when two places have
+    # clashing names. Its identity is the drain named by the action.
+    for t in cw.spec.transitions:
+        if t.name not in flows and t.name.startswith("Wf_DropStale_"):
+            transfer(t.name, {"*" + t.inputs[0].place.name})
+    return flows
+
+
+def _node_transfers(
+    cw: CompiledWorkflow, p: _NodePlan, folded: bool, flows: dict[str, Flow]
+) -> None:
+    n = p.name
+    held = {_idle(n).name}
+    if cw.max_concurrency:
+        held.add(CONCURRENCY.name)
+    inputs = {_from(n, q).name for q in _consumed(p)} if p.is_join else {_trigger(n).name}
+    back = frozenset(held)
+    cancelled = frozenset({_cancelled(n).name})
+    outcomes = {back | {FAILED.name}, cancelled}
+    if p.terminal:
+        outcomes.update((back, back | {_terminal(n).name}))
+    else:
+        for route in p.branches:
+            outcomes.add(
+                back | {_dest_place(d, n, cw._plans, cw.budgets).name for d in route.dests}
+            )
+        if p.unmatched:
+            outcomes.add(back | {_unmatched(n).name})
+        if p.wait_for_output:
+            outcomes.add(back)
+    if p.interruptible:
+        outcomes.add(back | {PARKING.name})
+    released = frozenset({frozenset(held)})
+    release = Flow(frozenset({_cancelled(n).name}), released)
+    for reason in ("Failed", "Aborted"):
+        flows[f"Wf_{n}_HandBack_{reason}"] = release
+    if not folded and p.attempts > 1:
+        again = _again(n).name
+        later = set(outcomes)
+        for i in range(1, p.attempts):
+            stage = _retry(n, i).name
+            (outcomes if i == 1 else later).add(frozenset({stage}))
+            flows[f"Wf_{n}_Backoff{i}"] = Flow(frozenset({stage}), frozenset({frozenset({again})}))
+        flows[f"Wf_{n}_Retry"] = Flow(frozenset({again}), frozenset(later))
+        for place in _retry_chain(n, p):
+            stopped = Flow(frozenset({place.name}), released)
+            for reason in ("CancelRetry", "DropRetry"):
+                flows[f"Wf_{n}_{reason}_{place.name.rsplit('/', 1)[1]}"] = stopped
+    if p.interruptible:
+        flows[f"Wf_{n}_ResumeRun"] = Flow(frozenset({_resume(n).name, *held}), frozenset(outcomes))
+    if p.is_join:
+        # A first attempt owes one rearm per arrival it took, including
+        # when it parks or schedules a retry. A cancelled turn drops them.
+        slots = {_rearm(n, q).name for q in _consumed(p)}
+        outcomes = {leg if leg == cancelled else leg | slots for leg in outcomes}
+    flows[f"Wf_{n}_Run"] = Flow(frozenset(inputs | held), frozenset(outcomes))
 
 
 def _retry_chain(n: str, p: _NodePlan) -> list[Place[Retry]]:
@@ -1032,12 +1455,16 @@ def _work_places(plans: dict[str, _NodePlan], budgets: Mapping[Any, int]) -> lis
     for n, p in plans.items():
         if p.is_join:
             ps += [_from(n, q) for q in p.preds]
+            ps += [_incoming(n, q) for q in p.preds if q != START.name]
+            if _ordered(p):
+                ps.append(_queue(n))
         else:
             ps.append(_trigger(n))
         ps += _retry_chain(n, p)
         if p.interruptible:
             ps.append(_resume(n))
     ps += [_edge(a, b) for a, b in budgets]
+    ps += [_rearm(j, q) for j, q in _rearms(plans)]
     return list({q.name: q for q in ps}.values())
 
 
@@ -1051,7 +1478,8 @@ def _build_spec(
     conc = bool(max_conc and max_conc > 0)
     start_dests = [e.to_node.name for e in start_edges]
     ts: list[TransitionSpec] = []
-    budget_places = [_budget(a, b) for a, b in budgets]
+    spent = tuple(_spent(a, b) for a, b in budgets)
+    missings = tuple(_missing(j) for j, p in plans.items() if p.is_join)
     interruptible = [n for n, p in plans.items() if p.interruptible]
     terminals = [_terminal(n) for n, p in plans.items() if p.terminal]
     conflict = len(terminals) > 1
@@ -1062,34 +1490,36 @@ def _build_spec(
     idles = tuple(_idle(n) for n in plans)
     start_outs: list[Any] = [TURN_ACTIVE]
     start_outs += [_dest_place(d, START.name, plans, budgets) for d in start_dests]
-    start_outs += budget_places
+    start_outs += _armed(plans)
     ts.append(
         TransitionSpec(
             "Wf_Start",
             (one(INPUT), one(C.TURN_PERMIT)),
             and_(*start_outs),
             reads=idles,
-            resets=(PARKED, *budget_places, *((CONFLICT,) if conflict else ())),
         )
     )
     if interruptible:
+        # Only an ended waiting turn can hold both the permit and parked
+        # runs. An unsolicited answer starts an empty turn instead. In
+        # particular it cannot revive a join of an aborted turn.
+        resume_in = (at_least(1, RESUME_IN), one(C.TURN_PERMIT))
         ts.append(
-            TransitionSpec(
-                "Wf_Resume",
-                (at_least(1, RESUME_IN), one(C.TURN_PERMIT)),
-                and_(TURN_ACTIVE, RESUMED),
-                reads=idles,
-            )
+            TransitionSpec("Wf_Resume", resume_in, and_(TURN_ACTIVE, RESUMED), reads=(PARKED,))
         )
-        resume_outs = [_resume(n) for n in interruptible]
+        # No start triggers: signal that each join is incomplete, so the
+        # empty end can fire without running any node.
+        ts.append(
+            TransitionSpec("Wf_ResumeEmpty", resume_in, and_(TURN_ACTIVE, *missings), reads=idles)
+        )
         ts.append(
             TransitionSpec(
                 "Wf_ResumeMatch",
-                (one(PARKED), one(RESUMED), one(QUIET)),
-                xor(*(and_(r, QUIET) for r in resume_outs)),
-                match=Match(
-                    ((PARKED, lambda t: t.interrupt_id), (RESUMED, lambda t: t.interrupt_id))
-                ),
+                (one(PARKED), one(QUIET)),
+                xor(and_(PARKING, QUIET), *(and_(_resume(n), QUIET) for n in interruptible)),
+                # Only the resume supplies a batch, and abort and failure clear PARKED.
+                reads=(RESUMED,),
+                inhibitors=(FAILED, C.TURN_ABORT),
             )
         )
         ts.append(
@@ -1097,15 +1527,21 @@ def _build_spec(
                 "Wf_DropResume",
                 (one(RESUMED),),
                 None,
-                inhibitors=(PARKED,),
-                priority=-50,
+                reads=(TURN_ACTIVE,),
+                inhibitors=(PARKED, FAILED, C.TURN_ABORT),
             )
         )
 
     # -- nodes -----------------------------------------------------------------
+    # Every transition that does a turn's work runs only in a live turn, not
+    # once it failed or its abort is down: the turn does nothing more then.
+    live = {"reads": (TURN_ACTIVE,), "inhibitors": (FAILED, C.TURN_ABORT)}
     for n, p in plans.items():
-        common_in = [one(_idle(n))] + ([one(CONCURRENCY)] if conc else [])
-        give_back: list[Place[Any]] = [_idle(n)] + ([CONCURRENCY] if conc else [])
+        held = _holds(n, conc)
+        common_in = [one(h) for h in held]
+        # A stopped turn cannot use another arrival. Cleanup releases only
+        # the resources that span turns, never a join's rearm tokens.
+        release = and_(*held)
         # A terminal run replaces the node's earlier output (ADK: node_outputs[n]).
         own = (_terminal(n),) if p.terminal else ()
         if p.is_join:
@@ -1117,9 +1553,9 @@ def _build_spec(
             TransitionSpec(
                 f"Wf_{n}_Run",
                 (*ins, *common_in),
-                _node_output(n, p, plans, budgets, give_back, first_retry),
-                reads=tuple(_from(n, q) for q in p.kept),
-                inhibitors=(FAILED,),
+                _node_output(n, p, plans, budgets, held, first_retry, _rearm_taken(p)),
+                reads=(*(_from(n, q) for q in p.kept), TURN_ACTIVE),
+                inhibitors=(FAILED, C.TURN_ABORT),
                 resets=own,
             )
         )
@@ -1132,19 +1568,18 @@ def _build_spec(
                 TransitionSpec(
                     f"Wf_{n}_Retry",
                     (one(_again(n)),),
-                    _node_output(n, p, plans, budgets, give_back, later),
-                    inhibitors=(FAILED,),
-                    resets=own,
+                    _node_output(n, p, plans, budgets, held, later),
+                    **live,
                 )
             )
             for i in range(1, p.attempts):
                 ts.append(
                     TransitionSpec(
                         f"Wf_{n}_Backoff{i}",
-                        (one(_retry(n, i)), one(QUIET)),
-                        and_(_again(n), QUIET),
-                        inhibitors=(FAILED,),
+                        (one(_retry(n, i)),),
+                        out(_again(n)),
                         timing=delayed(p.backoff_ms[i - 1]),
+                        **live,
                     )
                 )
         for q in _retry_chain(n, p):
@@ -1157,31 +1592,56 @@ def _build_spec(
                     TransitionSpec(
                         f"Wf_{n}_{why}_{stage}",
                         (one(q),),
-                        and_(*give_back),
+                        release,
                         reads=(read,),
                         priority=30,
                     )
                 )
+        # A cancelled run hands its node back once the failure is down, or once
+        # its turn's abort has ended it (no turn active): never to a turn that
+        # could still run it.
+        for why, read in (("Failed", FAILED), ("Aborted", C.TURN_PERMIT)):
+            ts.append(
+                TransitionSpec(
+                    f"Wf_{n}_HandBack_{why}",
+                    (one(_cancelled(n)),),
+                    release,
+                    reads=(read,),
+                    priority=30,
+                )
+            )
         if p.interruptible:
             ts.append(
                 TransitionSpec(
                     f"Wf_{n}_ResumeRun",
                     (one(_resume(n)), *common_in),
-                    _node_output(n, p, plans, budgets, give_back, first_retry),
-                    inhibitors=(FAILED,),
+                    _node_output(n, p, plans, budgets, held, first_retry),
                     resets=own,
+                    **live,
                 )
             )
 
     # -- budgeted back edges -------------------------------------------------
     for a, b in budgets:
-        target = _from(b, a) if plans[b].is_join else _trigger(b)
+        target = _dest_place(b, a, plans, {})
+        # A credit is always one token, both here and in the verifier.
+        # A refund holds the permit until its deposit is complete. No
+        # fresh input, no refund: resumes retain the remaining allowance.
+        ts.append(
+            TransitionSpec(
+                f"Wf_Refund_{a}_{b}",
+                (one(_spent(a, b)), one(C.TURN_PERMIT)),
+                and_(_budget(a, b), C.TURN_PERMIT),
+                reads=(INPUT,),
+            )
+        )
         ts.append(
             TransitionSpec(
                 f"Wf_Edge_{a}_{b}",
                 (one(_edge(a, b)), one(_budget(a, b)), one(QUIET)),
-                and_(target, QUIET),
+                and_(target, _spent(a, b), QUIET),
                 priority=10,
+                **live,
             )
         )
         ts.append(
@@ -1189,24 +1649,69 @@ def _build_spec(
                 f"Wf_Edge_{a}_{b}_Exhausted",
                 (one(_edge(a, b)), one(QUIET)),
                 and_(FAILED, QUIET),
-                inhibitors=(_budget(a, b),),
+                reads=(TURN_ACTIVE,),
+                inhibitors=(_budget(a, b), FAILED, C.TURN_ABORT),
                 priority=-10,
             )
         )
 
     # -- join arrivals -------------------------------------------------------------
-    # ADK keeps a join's arrivals as a set with each predecessor's latest
-    # output, consumed when the join fires (except a kept one, which the join
-    # reads): a second arrival from the same predecessor replaces the first.
     arrivals = tuple(_from(n, q) for n, p in plans.items() if p.is_join for q in p.preds)
-    for q in arrivals:
-        join, pred = q.name.split("/")[1], q.name.rsplit("/", 1)[1]
+    for j, p in plans.items():
+        if not p.is_join:
+            continue
+        producers = [q for q in p.preds if q != START.name]
+        if _ordered(p):
+            # Separate per-source queues can install a2 before b1 even
+            # though b1 arrived first. Keep only one head outside the
+            # FIFO, and stop dispatching once a complete input is buffered.
+            heads = tuple(_incoming(j, q) for q in producers)
+            ts.append(
+                TransitionSpec(
+                    f"Wf_{j}_Next",
+                    (one(_queue(j)), one(QUIET)),
+                    xor(*(and_(h, QUIET) for h in heads)),
+                    reads=(TURN_ACTIVE, _missing(j)),
+                    inhibitors=(*heads, FAILED, C.TURN_ABORT),
+                    priority=40,
+                )
+            )
+        for q in producers:
+            # A repeat replaces the slot, never taking a second missing
+            # token. QUIET serializes slot updates, not predecessor runs.
+            slot, incoming = _from(j, q), _incoming(j, q)
+            ts.append(
+                TransitionSpec(
+                    f"Wf_{j}_Arrive_{q}",
+                    (one(incoming), one(_missing(j)), one(QUIET)),
+                    and_(slot, QUIET),
+                    reads=(TURN_ACTIVE,),
+                    inhibitors=(slot, FAILED, C.TURN_ABORT)
+                    if _ordered(p)
+                    else (FAILED, C.TURN_ABORT),
+                    priority=40,
+                )
+            )
+            if not _ordered(p):
+                continue
+            ts.append(
+                TransitionSpec(
+                    f"Wf_{j}_Latest_{q}",
+                    (one(incoming), one(slot), one(QUIET)),
+                    and_(slot, QUIET),
+                    reads=(TURN_ACTIVE,),
+                    inhibitors=(FAILED, C.TURN_ABORT),
+                    priority=40,
+                )
+            )
+    for j, q in _rearms(plans):
         ts.append(
             TransitionSpec(
-                f"Wf_{join}_Latest_{pred}",
-                (exactly(2, q), one(QUIET)),
-                and_(q, QUIET),
-                priority=40,
+                f"Wf_{j}_Rearm_{q}",
+                (one(_rearm(j, q)), one(QUIET)),
+                and_(_missing(j), QUIET),
+                priority=10,
+                **live,
             )
         )
 
@@ -1224,17 +1729,25 @@ def _build_spec(
     # state. A parked turn keeps them for its resume.
     pending = tuple(q for q in clearable if q in arrivals)
     clearable = tuple(q for q in clearable if q not in arrivals)
+    # A join's missing arrivals belong to its arrivals: they go with them.
+    pending = (*pending, *missings)
+    # Every end but the failed one reads them: no turn ends while a join is
+    # ready (its missing place is empty then).
+    done = (QUIET, *idles, *missings)
     unmatched = tuple(_unmatched(n) for n, p in plans.items() if p.unmatched)
     ends = (C.EVENT_OUT, C.TURN_PERMIT)
-    no_park = (PARKED, PARKING) if interruptible else ()
+    no_park = (PARKED, PARKING, RESUMED) if interruptible else ()
     parking = (PARKING,) if interruptible else ()
     if interruptible:
         ts.append(
+            # It holds wf/quiet while it fires, as every bookkeeping step does:
+            # in flight, its interrupt is on no place an end or the abort tests.
             TransitionSpec(
                 "Wf_Park",
-                (one(PARKING),),
-                out(PARKED),
+                (one(PARKING), one(QUIET)),
+                and_(PARKED, QUIET),
                 reads=(TURN_ACTIVE,),
+                inhibitors=(FAILED, C.TURN_ABORT, RESUMED),
             )
         )
         ts.append(
@@ -1242,8 +1755,8 @@ def _build_spec(
                 "Wf_EndTurnWaiting",
                 (one(TURN_ACTIVE),),
                 and_(*ends),
-                reads=(PARKED, QUIET, *idles),
-                inhibitors=(*clearable, FAILED, PARKING),
+                reads=(PARKED, *done),
+                inhibitors=(*clearable, FAILED, PARKING, RESUMED, C.TURN_ABORT),
                 resets=(*terminals, *unmatched),
                 priority=-100,
             )
@@ -1255,22 +1768,21 @@ def _build_spec(
                 f"Wf_EndTurnOutput_{t.name.split('/')[1]}",
                 (one(TURN_ACTIVE), one(t)),
                 and_(*ends),
-                reads=(QUIET, *idles),
-                inhibitors=(*clearable, FAILED, *no_park),
-                resets=(*others, *unmatched, *budget_places, *pending),
+                reads=done,
+                # Another terminal's output calls for the conflict end.
+                inhibitors=(*clearable, FAILED, *others, *no_park, C.TURN_ABORT),
                 priority=-100,
             )
         )
     if conflict:
-        for t1, t2 in itertools.combinations(terminals, 2):
+        for subset in _conflicts(terminals):
             ts.append(
                 TransitionSpec(
-                    f"Wf_EndTurnConflict_{t1.name.split('/')[1]}_{t2.name.split('/')[1]}",
-                    (one(TURN_ACTIVE), one(t1), one(t2)),
+                    _conflict_name(subset),
+                    (one(TURN_ACTIVE), *(one(t) for t in subset)),
                     and_(*ends, CONFLICT),
-                    reads=(QUIET, *idles),
-                    inhibitors=(*clearable, FAILED, *no_park),
-                    resets=(*terminals, *unmatched, *budget_places, *pending),
+                    reads=done,
+                    inhibitors=(*clearable, FAILED, *no_park, C.TURN_ABORT),
                     priority=-95,
                 )
             )
@@ -1279,9 +1791,8 @@ def _build_spec(
             "Wf_EndTurnEmpty",
             (one(TURN_ACTIVE),),
             and_(*ends),
-            reads=(QUIET, *idles),
-            inhibitors=(*clearable, FAILED, *terminals, *no_park),
-            resets=(*unmatched, *budget_places, *pending),
+            reads=done,
+            inhibitors=(*clearable, FAILED, *terminals, *no_park, C.TURN_ABORT),
             priority=-100,
         )
     )
@@ -1291,25 +1802,28 @@ def _build_spec(
             (one(TURN_ACTIVE), at_least(1, FAILED)),
             and_(*ends),
             reads=(QUIET, *idles),
-            resets=(*clearable, *pending, *terminals, *unmatched, *budget_places, PARKED, *parking),
+            inhibitors=(C.TURN_ABORT,),
+            # A failed turn's interrupts are no longer waited for; what else it
+            # leaves drains while no turn is active.
+            resets=(PARKED,) if interruptible else (),
             priority=-90,
         )
     )
+    # The abort reads wf/quiet, as every turn end does: a bookkeeping firing
+    # still in flight (Wf_Edge_*, Wf_Park, ...) deposits into the turn before
+    # the abort, where the stale drops find it. Without the read its token
+    # could land after the next Wf_Start, in the next turn, and run a node
+    # there a second time.
     ts.append(
         TransitionSpec(
             "Wf_AbortTurn",
             (one(C.TURN_ABORT), one(TURN_ACTIVE)),
             out(C.TURN_PERMIT),
-            resets=(
-                *clearable,
-                *pending,
-                *terminals,
-                *unmatched,
-                *budget_places,
-                PARKED,
-                *parking,
-                FAILED,
-            ),
+            reads=(QUIET,),
+            # An aborted turn's interrupts are no longer waited for. What else
+            # the turn leaves drains while no turn is active (Wf_DropStale_*),
+            # or waits for a fresh input (spent credits).
+            resets=(PARKED,) if interruptible else (),
             priority=30,
         )
     )
@@ -1317,7 +1831,16 @@ def _build_spec(
     # output after the abort's resets. Its tokens drain while no turn is active
     # (the permit is home), and no turn starts or resumes until they have: they
     # never reach the next turn.
-    stale = (*clearable, *terminals, *unmatched, FAILED, *parking)
+    # A resume an abort ended before it matched goes with them.
+    stale = (
+        *clearable,
+        *terminals,
+        *unmatched,
+        FAILED,
+        *parking,
+        *((RESUMED,) if interruptible else ()),
+        *((CONFLICT,) if conflict else ()),
+    )
     taken = {t.name for t in ts}
     for q in (*stale, *pending):
         # '/' reads as an instance prefix, so it becomes '_'; two places that
@@ -1333,48 +1856,32 @@ def _build_spec(
                 name,
                 (at_least(1, q),),
                 None,
-                reads=(C.TURN_PERMIT,),
+                # Only a conflict end emits this marker, together with the
+                # permit. Unlike a terminal output it can never be live work.
+                reads=() if q == CONFLICT else (C.TURN_PERMIT,),
                 # A parked turn keeps its join arrivals for its resume.
-                inhibitors=(PARKED,) if q in pending else (),
+                inhibitors=(PARKED,) if interruptible and q in pending else (),
                 priority=30,
             )
         )
     for i, t in enumerate(ts):
         if t.name == "Wf_Start":
             # A new run drops a parked run's arrivals, as it drops the parked run.
-            ts[i] = replace(t, inhibitors=stale, resets=(*t.resets, *pending))
-        elif t.name == "Wf_Resume":
-            ts[i] = replace(t, inhibitors=stale)
-    # An invocation aborted before its turn could start (no turn in flight:
-    # an aborted turn's run still holds a node's idle, or its input landed in
-    # the abort's pass): its input goes, so no turn starts that nobody waits
-    # for. The adapters signal a turn's abort only once every earlier abort
-    # was taken, so the abort is that input's own.
-    ts.append(
-        TransitionSpec(
-            "Wf_AbortQueued",
-            (one(C.TURN_ABORT), one(INPUT)),
-            None,
-            inhibitors=(TURN_ACTIVE,),
-            priority=31,
-        )
-    )
-    if interruptible:
-        ts.append(
-            TransitionSpec(
-                "Wf_AbortQueuedResume",
-                (one(C.TURN_ABORT), at_least(1, RESUME_IN)),
-                None,
-                inhibitors=(TURN_ACTIVE,),
-                priority=31,
-            )
-        )
+            if interruptible:
+                ts[i] = replace(t, inhibitors=(*spent, *stale), resets=(PARKED, *pending))
+            else:
+                ts[i] = replace(t, inhibitors=(*spent, *stale, *pending))
+        elif t.name == "Wf_ResumeEmpty":
+            ts[i] = replace(t, inhibitors=(PARKED, *stale, *pending))
     ts.append(
         TransitionSpec(
             "Wf_DropAbort",
             (one(C.TURN_ABORT),),
             None,
             reads=(C.TURN_PERMIT,),
+            # An abort with no turn active waits for its turn's input: a turn
+            # that starts with its abort down ends right after its start.
+            inhibitors=(INPUT, *((RESUME_IN,) if interruptible else ())),
             priority=30,
         )
     )
@@ -1398,9 +1905,11 @@ def _node_output(
     p: _NodePlan,
     plans: dict[str, _NodePlan],
     budgets: Mapping[Any, int],
-    give_back: list[Place[Any]],
-    retries: list[Place[Retry]] = (),  # type: ignore[assignment]
+    held: list[Place[None]],
+    retries: list[Place[Retry]],
+    rearm: tuple[Place[None], ...] = (),
 ) -> Out:
+    give_back = (*held, *rearm)
     branches: list[Out] = []
     for b in p.branches:
         if b.dests == ("",):
@@ -1417,10 +1926,10 @@ def _node_output(
     if p.interruptible:
         branches.append(and_(*give_back, PARKING))
     for retry in retries:
-        branches.append(out(retry))  # the node stays busy: idle is not given back
-    # A dropped or cancelled retry, or a run whose turn was aborted: the node is
-    # handed back with no output.
-    branches.append(and_(*give_back))
+        # The node stays busy but has already consumed its join input.
+        branches.append(and_(*rearm, retry) if rearm else out(retry))
+    # A run cancelled, or that never started: the net hands the node back.
+    branches.append(out(_cancelled(n)))
     branches.append(and_(*give_back, FAILED))
     unique: dict[str, Out] = {}
     for br in branches:
@@ -1547,9 +2056,10 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         sub = len(start_dests) > 1
         for d in start_dests:
             ctx.output(_dest_place(d, START.name, plans, budgets), WfToken(content, None, sub))
-        for (a, b), k in budgets.items():
-            ctx.output_many(_budget(a, b), [None] * k)
+        for r in armed:
+            ctx.signal(r)
 
+    armed = _armed(plans)
     acts["Wf_Start"] = start
 
     if any(p.interruptible for p in plans.values()):
@@ -1558,19 +2068,49 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
             ctx.input(C.TURN_PERMIT)
             ctx.signal(TURN_ACTIVE)
             scope.start_turn()
-            ctx.output_many(RESUMED, ctx.inputs(RESUME_IN))
+            ctx.output(RESUMED, _Answers({a.interrupt_id: a for a in ctx.inputs(RESUME_IN)}))
+
+        incomplete = tuple(_missing(j) for j, p in plans.items() if p.is_join)
+
+        def resume_empty(ctx: Ctx) -> None:
+            ctx.input(C.TURN_PERMIT)
+            ctx.inputs(RESUME_IN)
+            scope.start_turn()
+            ctx.signal(TURN_ACTIVE)
+            for missing in incomplete:
+                ctx.signal(missing)
 
         def resume_match(ctx: Ctx) -> None:
             ctx.input(QUIET)
             ctx.signal(QUIET)
-            parked = ctx.input(PARKED)
-            answer = ctx.input(RESUMED)
-            ctx.output(_resume(parked.node), ResumeTrigger(parked, answer.response))
+            waiting = ctx.input(PARKED)
+            batch = ctx.read(RESUMED).by_id
+            missing = tuple(pk for pk in waiting.pending if pk.interrupt_id not in batch)
+            if len(missing) == len(waiting.pending) and waiting.answered.keys().isdisjoint(batch):
+                ctx.output(PARKING, waiting)
+                return
+            # ADK keeps the latest answer for each id in first-response
+            # order. A later batch may correct an already answered id.
+            answers = dict(waiting.answered)
+            requested = {pk.interrupt_id for pk in waiting.pending}
+            for iid, answer in batch.items():
+                if iid in requested or iid in answers:
+                    answers[iid] = answer.response
+            parked = waiting.pending[0]
+            # A correction alone can change which answers a rerun needs.
+            # Only a pass-through node must wait for every pending id.
+            if missing and not plans[parked.node].node.rerun_on_resume:
+                ctx.output(PARKING, _Waiting(missing, answers))
+            else:
+                ctx.output(_resume(parked.node), ResumeTrigger(parked, answers))
 
         def park(ctx: Ctx) -> None:
+            ctx.input(QUIET)
+            ctx.signal(QUIET)
             ctx.output(PARKED, ctx.input(PARKING))
 
         acts["Wf_Resume"] = resume
+        acts["Wf_ResumeEmpty"] = resume_empty
         acts["Wf_ResumeMatch"] = resume_match
         acts["Wf_Park"] = park
 
@@ -1586,6 +2126,9 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         ) -> Action:
             # One node copy per attempt number, each reporting its ctx.attempt_count.
             execs = {a: _with_attempt(p.node, a) for a in range(1, p.attempts + 1)}
+            held = _holds(n, conc)
+            rearm = () if again or resume else _rearm_taken(p)
+            back = (*held, *rearm)
 
             async def run(ctx: Ctx) -> None:
                 resume_inputs = None
@@ -1600,7 +2143,7 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                     rt = ctx.input(_resume(n))
                     token = rt.parked.trigger
                     run_id = rt.parked.run_id  # ADK resumes the interrupted run
-                    resume_inputs = {rt.parked.interrupt_id: rt.response}
+                    resume_inputs = rt.responses
                 elif p.is_join:
                     token = WfToken(
                         {
@@ -1611,23 +2154,26 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                 else:
                     token = ctx.input(_trigger(n))
                 if not again:
-                    ctx.input(_idle(n))
-                    if conc:
-                        ctx.input(CONCURRENCY)
+                    for h in held:
+                        ctx.input(h)
 
-                def give_back() -> None:
-                    ctx.signal(_idle(n))
-                    if conc:
-                        ctx.signal(CONCURRENCY)
+                def cancelled() -> None:
+                    ctx.signal(_cancelled(n))  # the net hands the node back
 
                 if run_id is None:
                     run_id = scope.next_run_id(n)
                 turn = scope.live
                 if not turn:
-                    give_back()  # fired as its turn was aborted: nothing to run for
+                    cancelled()  # fired as its turn was aborted: nothing to run for
                     return
                 if resume and not p.node.rerun_on_resume:
-                    outcome = _Outcome(output=next(iter(resume_inputs.values())))  # type: ignore[union-attr]
+                    assert resume_inputs is not None
+                    value = (
+                        next(iter(resume_inputs.values()))
+                        if len(resume_inputs) == 1
+                        else resume_inputs
+                    )
+                    outcome = _Outcome(output=value)
                 else:
                     retry_if = (
                         (lambda err, a=attempt: _should_retry(p.node, err, a))
@@ -1648,37 +2194,62 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                     try:
                         outcome = await on_future(run)
                     except (asyncio.CancelledError, cf.CancelledError):
-                        give_back()  # its turn was aborted: the node is idle again
+                        # A child can cancel its own await. Fail the turn once
+                        # and cancel siblings before waiting for their idles:
+                        # FAILED blocks successors a sibling may be waiting on.
+                        if scope._stop_runs(turn):
+                            ctx.output(
+                                FAILED,
+                                WorkflowFailure(
+                                    n, "CancelledError", "child cancelled", asyncio.CancelledError()
+                                ),
+                            )
+                            for g in back:
+                                ctx.signal(g)
+                        else:
+                            cancelled()
                         return
                 if turn != scope.live:
-                    give_back()  # its turn was aborted meanwhile: no output
+                    cancelled()  # its turn was aborted meanwhile: no output
                     return
                 if outcome.retry:
                     ctx.output(_retry(n, attempt), Retry(token, run_id, attempt, resume_inputs))
+                    for slot in rearm:
+                        ctx.signal(slot)
                     return
-                give_back()
-                _route_outcome(ctx, n, p, plans, budgets, token, run_id, outcome, cw._multi_route)
+                _route_outcome(
+                    ctx,
+                    n,
+                    p,
+                    plans,
+                    budgets,
+                    token,
+                    run_id,
+                    outcome,
+                    cw._multi_route,
+                    resume_inputs,
+                )
+                for g in back:
+                    ctx.signal(g)
 
             return run
 
+        release = _holds(n, conc)
         acts[f"Wf_{n}_Run"] = make_run()
         if p.attempts > 1:
             acts[f"Wf_{n}_Retry"] = make_run(again=True)
         for i in range(1, p.attempts):
 
             def backoff(ctx: Ctx, n: str = n, i: int = i) -> None:
-                ctx.input(QUIET)
-                ctx.signal(QUIET)
                 ctx.output(_again(n), ctx.input(_retry(n, i)))
 
             acts[f"Wf_{n}_Backoff{i}"] = backoff
         for q in _retry_chain(n, p):
 
-            def drop(ctx: Ctx, q: Place[Retry] = q, n: str = n) -> None:
+            def drop(ctx: Ctx, q: Place[Retry] = q, back: list[Place[None]] = release) -> None:
                 ctx.input(q)
-                ctx.signal(_idle(n))
-                if conc:
-                    ctx.signal(CONCURRENCY)
+                for g in back:
+                    ctx.signal(g)
 
             stage = q.name.rsplit("/", 1)[1]
             acts[f"Wf_{n}_DropRetry_{stage}"] = drop
@@ -1686,14 +2257,29 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         if p.interruptible:
             acts[f"Wf_{n}_ResumeRun"] = make_run(resume=True)
 
-    for a, b in budgets:
-        target = _from(b, a) if plans[b].is_join else _trigger(b)
+        def hand_back(ctx: Ctx, n: str = n, back: list[Place[None]] = release) -> None:
+            ctx.input(_cancelled(n))
+            for g in back:
+                ctx.signal(g)
 
-        def edge(ctx: Ctx, a: str = a, b: str = b, target: Place[WfToken] = target) -> None:
+        acts[f"Wf_{n}_HandBack_Failed"] = hand_back
+        acts[f"Wf_{n}_HandBack_Aborted"] = hand_back
+
+    for a, b in budgets:
+        target = _dest_place(b, a, plans, {})
+
+        def refund(ctx: Ctx, a: str = a, b: str = b) -> None:
+            ctx.input(_spent(a, b))
+            ctx.input(C.TURN_PERMIT)
+            ctx.signal(_budget(a, b))
+            ctx.signal(C.TURN_PERMIT)
+
+        def edge(ctx: Ctx, a: str = a, b: str = b, target: Place[Any] = target) -> None:
             ctx.input(QUIET)
             ctx.signal(QUIET)
             ctx.input(_budget(a, b))
-            ctx.output(target, ctx.input(_edge(a, b)))
+            ctx.signal(_spent(a, b))
+            _deliver(ctx, target, a, ctx.input(_edge(a, b)))
 
         def exhausted(ctx: Ctx, a: str = a, b: str = b) -> None:
             ctx.input(QUIET)
@@ -1705,21 +2291,47 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
                 WorkflowFailure(a, "LoopBudgetExhausted", msg, error=LoopBudgetExhausted(msg)),
             )
 
+        acts[f"Wf_Refund_{a}_{b}"] = refund
         acts[f"Wf_Edge_{a}_{b}"] = edge
         acts[f"Wf_Edge_{a}_{b}_Exhausted"] = exhausted
 
     for n, p in plans.items():
         if not p.is_join:
             continue
-        for q in p.preds:
-            arrival = _from(n, q)
+        if _ordered(p):
 
-            def latest(ctx: Ctx, place: Place[WfToken] = arrival) -> None:
+            def dispatch(ctx: Ctx, n: str = n) -> None:
                 ctx.input(QUIET)
+                head = ctx.input(_queue(n))
+                ctx.output(_incoming(n, head.predecessor), head.token)
                 ctx.signal(QUIET)
-                ctx.output(place, ctx.inputs(place)[-1])  # tokens arrive in FIFO order
 
-            acts[f"Wf_{n}_Latest_{q}"] = latest
+            acts[f"Wf_{n}_Next"] = dispatch
+        for q in p.preds:
+            if q == START.name:
+                continue
+            incoming, arrival = _incoming(n, q), _from(n, q)
+
+            def install(
+                ctx: Ctx, source: Place[WfToken] = incoming, slot: Place[WfToken] = arrival
+            ) -> None:
+                ctx.input(QUIET)
+                ctx.output(slot, ctx.input(source))
+                ctx.signal(QUIET)
+
+            acts[f"Wf_{n}_Arrive_{q}"] = install
+            if _ordered(p):
+                acts[f"Wf_{n}_Latest_{q}"] = install
+
+    for j, q in _rearms(plans):
+
+        def rearm(ctx: Ctx, j: str = j, q: str = q) -> None:
+            ctx.input(QUIET)
+            ctx.signal(QUIET)
+            ctx.input(_rearm(j, q))
+            ctx.signal(_missing(j))
+
+        acts[f"Wf_{j}_Rearm_{q}"] = rearm
 
     def finish(ctx: Ctx, result: TurnResult, **event: Any) -> None:
         """Record the turn's result, then emit the marker event that ends it."""
@@ -1729,7 +2341,7 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         ctx.signal(C.TURN_PERMIT)
 
     def end_waiting(ctx: Ctx) -> None:
-        ids = frozenset(pk.interrupt_id for pk in ctx.reads(PARKED))
+        ids = frozenset(pk.interrupt_id for waiting in ctx.reads(PARKED) for pk in waiting.pending)
         finish(ctx, TurnResult("waiting", interrupt_ids=ids), long_running_tool_ids=set(ids))
 
     def end_output(t: Place[NodeOutput]) -> Action:
@@ -1739,10 +2351,10 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
 
         return act
 
-    def end_conflict(t1: Place[NodeOutput], t2: Place[NodeOutput]) -> Action:
+    def end_conflict(subset: tuple[Place[NodeOutput], ...]) -> Action:
         def act(ctx: Ctx) -> None:
-            ctx.input(t1)
-            ctx.input(t2)
+            for t in subset:
+                ctx.input(t)
             ctx.signal(CONFLICT)
             from google.adk.workflow._errors import WorkflowConfigurationError
 
@@ -1780,30 +2392,17 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
         scope.abort()
         ctx.signal(C.TURN_PERMIT)
 
-    def abort_queued(ctx: Ctx) -> None:
-        ctx.input(C.TURN_ABORT)
-        ctx.input(INPUT)
-
-    def abort_queued_resume(ctx: Ctx) -> None:
-        ctx.input(C.TURN_ABORT)
-        ctx.inputs(RESUME_IN)  # one invocation's answers: the gate admits one at a time
-
     if any(p.interruptible for p in plans.values()):
         acts["Wf_EndTurnWaiting"] = end_waiting
     terminals = [_terminal(n) for n, p in plans.items() if p.terminal]
     for t in terminals:
         acts[f"Wf_EndTurnOutput_{t.name.split('/')[1]}"] = end_output(t)
     if len(terminals) > 1:
-        for t1, t2 in itertools.combinations(terminals, 2):
-            acts[f"Wf_EndTurnConflict_{t1.name.split('/')[1]}_{t2.name.split('/')[1]}"] = (
-                end_conflict(t1, t2)
-            )
+        for subset in _conflicts(terminals):
+            acts[_conflict_name(subset)] = end_conflict(subset)
     acts["Wf_EndTurnEmpty"] = end_empty
     acts["Wf_EndTurnFailed"] = end_failed
     acts["Wf_AbortTurn"] = abort
-    acts["Wf_AbortQueued"] = abort_queued
-    if any(p.interruptible for p in plans.values()):
-        acts["Wf_AbortQueuedResume"] = abort_queued_resume
 
     def drop_abort(ctx: Ctx) -> None:
         ctx.input(C.TURN_ABORT)
@@ -1817,7 +2416,7 @@ def _actions(cw: CompiledWorkflow, scope: TurnScope, author: str) -> dict[str, A
             t.name.startswith("Wf_DropStale_")
             and t.output is None
             and len(t.inputs) == 1
-            and tuple(p.name for p in t.reads) == (C.TURN_PERMIT.name,)
+            and t.inputs[0].kind == "at_least"
         ):
 
             def drop_stale(ctx: Ctx, place: Place[Any] = t.inputs[0].place) -> None:
@@ -1838,7 +2437,9 @@ def _route_outcome(
     run_id: str,
     outcome: _Outcome,
     multi_route: MultiRoute,
+    resume_inputs: dict[str, Any] | None,
 ) -> None:
+    """Put down exactly one branch of the node's output spec."""
     if outcome.error is not None:
         # ADK's node runner has recorded its error event; retries are spent.
         err = outcome.error
@@ -1857,8 +2458,15 @@ def _route_outcome(
                 WorkflowFailure(n, "NotInterruptibleError", msg, NotInterruptibleError(msg)),
             )
             return
-        for iid in outcome.interrupts:
-            ctx.output(PARKING, Parked(n, iid, token, run_id))
+        pending = tuple(Parked(n, iid, token, run_id) for iid in outcome.interrupts)
+        # As in ADK's rehydration scan, asking again invalidates the old
+        # answer. A correction to another id must not revive it.
+        answered = resume_inputs or {}
+        if answered and not answered.keys().isdisjoint(outcome.interrupts):
+            answered = answered.copy()
+            for iid in outcome.interrupts:
+                answered.pop(iid, None)
+        ctx.output(PARKING, _Waiting(pending, answered))
         return
     if p.terminal:
         if outcome.output is not None:
@@ -1890,7 +2498,9 @@ def _route_outcome(
     dests = p.branches[index].dests
     sub = len(dests) > 1
     for d in dests:
-        ctx.output(_dest_place(d, n, plans, budgets), WfToken(outcome.output, outcome.branch, sub))
+        _deliver(
+            ctx, _dest_place(d, n, plans, budgets), n, WfToken(outcome.output, outcome.branch, sub)
+        )
 
 
 __all__ = [

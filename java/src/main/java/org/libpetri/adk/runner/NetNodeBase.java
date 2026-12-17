@@ -12,6 +12,7 @@ import io.reactivex.rxjava3.core.Flowable;
 import io.reactivex.rxjava3.core.Single;
 import io.reactivex.rxjava3.disposables.CompositeDisposable;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -22,6 +23,7 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import javax.annotation.Nullable;
 import org.libpetri.adk.Experimental;
+import org.libpetri.core.Place;
 
 /**
  * A libpetri net that runs as an ADK 2 workflow node: one long-lived net per
@@ -51,7 +53,9 @@ import org.libpetri.adk.Experimental;
  *
  * <p>A transition that fails discards the session's runner, whose marking can
  * no longer be trusted, whenever it fails: during a turn or after its end
- * marker. The turn open when it comes fails with it, once the session's
+ * marker. An indeterminate injection or abort acknowledgement also discards
+ * the runner rather than rebinding its scope. The turn open when a failure
+ * comes fails with it, once the session's
  * slot is free; the runner's shutdown goes on in the background, and
  * {@link #close()} waits for it. A turn that opens after the failure runs
  * on the session's next runner, behind any turn that reached that runner
@@ -66,9 +70,24 @@ import org.libpetri.adk.Experimental;
  * that emitted the marker, so its completion is handed on to the
  * invocation's scheduler before ADK's own completion work runs, and the
  * session's next turn is admitted on a thread of its own. A turn disposed
- * before its end (a client gone, a timeout) admits the next turn only once
- * the net has ended the disposed one, so the next turn never takes its
- * marker; its {@link #outcome} is read all the same.
+ * before its end (a client gone, a timeout) signals each abort place the
+ * runner declares that the net takes ({@code AdkColours.TURN_ABORT}), and
+ * admits the next turn once the turn has settled and the net has taken
+ * every signal. Unlike a custom {@link PetriAgent}, a node cannot time
+ * out that wait and rebind the scope: an abort in the marking
+ * outranks anything the old turn can still emit, and an end marker that
+ * comes after the dispose does not admit the next turn early. Taking the
+ * signal alone settles the turn only on a net that guarantees no marker
+ * can follow it ({@link #abortEndsTurn()}). Otherwise the gate waits for
+ * the marker or for the runner to stop, including when a close's drain
+ * refused the abort. The next turn never takes the old one's marker, and the old one's
+ * {@link #outcome} is read once.
+ *
+ * <p>{@link #close(SessionKey)} and {@link #close()} wait until the net is
+ * quiescent: a turn still live is served to its end. A disposed turn
+ * leaves only what its abort leaves in the net: a compiled workflow's
+ * accepted abort cancels runs in flight and drops pending retries. Close
+ * still drains the cleanup, but does not wait out the cancelled backoff.
  *
  * <p>A net keeps its own state in its marking and does not take part in
  * ADK's resume protocol yet, so an app with a {@code ResumabilityConfig} is
@@ -234,6 +253,15 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      */
     protected abstract CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object nodeInput);
 
+    /**
+     * Whether taking an accepted abort ends the turn without an end marker.
+     * The default waits for the marker: consuming a signal may just start
+     * cleanup. Override only if the net cannot emit a later marker for this turn.
+     */
+    protected boolean abortEndsTurn() {
+        return false;
+    }
+
     /** Hands the turn's context to the session's scope, before the input goes in. */
     protected abstract void bind(S scope, Context context);
 
@@ -369,7 +397,7 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
             PetriRunner started = newRunner(k, watch.scope);
             watches.put(started, watch);
             latest.put(k, watch);
-            watchFailures(k, started, watch);
+            started.failures().subscribe(failure -> discard(k, started, watch, failure));
             return started;
         });
     }
@@ -381,22 +409,20 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      * for, so the discard runs on a thread of its own; the turn ends once the
      * session's slot is free, so the session's next run meets a new net.
      */
-    private void watchFailures(SessionKey key, PetriRunner runner, Watch<S> watch) {
-        runner.failures().subscribe(failure -> {
-            var discard = new CompletableFuture<Boolean>();
-            if (!watch.discarding(discard)) return;
-            Optional<Turn> turn = Optional.ofNullable(watch.openTurn());
-            // The turn ends with this failure, not with the egress the discard completes.
-            turn.ifPresent(t -> t.listening().dispose());
-            Thread.ofVirtual().name("petri-discard-" + name()).start(() -> {
-                boolean gone = false;
-                try {
-                    gone = registry.discard(key, runner);
-                } finally {
-                    discard.complete(gone);
-                    turn.ifPresent(t -> t.ended().completeExceptionally(failure));
-                }
-            });
+    private void discard(SessionKey key, PetriRunner runner, Watch<S> watch, Throwable failure) {
+        var discard = new CompletableFuture<Boolean>();
+        if (!watch.discarding(discard)) return;
+        Optional<Turn> turn = Optional.ofNullable(watch.openTurn());
+        // The turn ends with this failure, not with the egress the discard completes.
+        turn.ifPresent(t -> t.listening().dispose());
+        Thread.ofVirtual().name("petri-discard-" + name()).start(() -> {
+            boolean gone = false;
+            try {
+                gone = registry.discard(key, runner);
+            } finally {
+                discard.complete(gone);
+                turn.ifPresent(t -> t.ended().completeExceptionally(failure));
+            }
         });
     }
 
@@ -412,7 +438,7 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
         context.eventAuthor(name());
         bind(scope, context);
         // The turn's end: the net's end marker, or a transition failure
-        // (watchFailures). Subscribed before the input goes in, since the
+        // (discard). Subscribed before the input goes in, since the
         // egress is hot; a failure that came first has disposed `listening`,
         // which then disposes this subscription as it is added.
         CompletableFuture<Void> ended = turn.ended();
@@ -431,28 +457,43 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
         });
         // The next turn waits for this one's end, however this one finishes,
         // and is admitted off the orchestrator thread, which may have ended
-        // this one.
-        Runnable releaseOnEnd = () -> settled.whenCompleteAsync((outcome, error) -> {
-            listening.dispose();
-            watch.leave(turn);
-            release.run();
-        }, OFF_ORCHESTRATOR);
+        // this one. Disposed before its end, the turn signals each abort
+        // place the net takes, and the next turn is admitted only once the
+        // turn has settled and the net has taken every signal: an abort in
+        // the marking outranks anything the old turn can
+        // still emit, and once it is taken the next turn's input cannot land
+        // beside it. The end marker may still come after the signals (the
+        // dispose raced the turn's own end), so it settles the turn but does
+        // not admit the next one. A refused signal cannot settle a turn:
+        // the marker or the runner's shutdown settles it instead.
+        Runnable releaseOnEnd = () -> {
+            CompletableFuture<?> admitted = settled;
+            List<Place<Void>> aborts = ended.isDone() ? List.of()
+                    : TurnSignals.consumed(runner, TurnEnds.abortPlaces(runner));
+            if (!aborts.isEmpty()) {
+                var taken = signalAndAwaitAbort(runner, aborts, turn).whenComplete((done, error) -> {
+                    if (error != null) discard(sessionKey(context), runner, watch, error);
+                });
+                admitted = CompletableFuture.allOf(settled, taken);
+            }
+            admitted.whenCompleteAsync((done, error) -> {
+                listening.dispose();
+                watch.leave(turn);
+                release.run();
+            }, OFF_ORCHESTRATOR);
+        };
         CompletableFuture<Boolean> accepted;
         try {
             accepted = inject(runner, nodeInput);
         } catch (RuntimeException e) {
-            listening.dispose();
-            watch.leave(turn);
-            outcome(scope);
-            release.run();
-            return Flowable.error(e);
+            accepted = CompletableFuture.failedFuture(e);
         }
         accepted.whenComplete((ok, error) -> {
             if (error != null) {
-                ended.completeExceptionally(error);
+                discard(sessionKey(context), runner, watch, error);
             } else if (!Boolean.TRUE.equals(ok) && !watch.isDiscarding()) {
                 // A discard's drain refuses the input too: that turn ends
-                // with the failure, which watchFailures hands it.
+                // with the failure that caused the discard.
                 ended.completeExceptionally(closed());
             }
         });
@@ -463,5 +504,14 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
                 .observeOn(context.invocationContext().scheduler())
                 .<Object>toFlowable()
                 .doFinally(releaseOnEnd::run);
+    }
+
+    private CompletableFuture<Void> signalAndAwaitAbort(PetriRunner runner, List<Place<Void>> aborts, Turn turn) {
+        return TurnSignals.signal(runner, aborts).thenAcceptAsync(deposited -> {
+            if (!deposited) return;  // a drain must settle the turn by marker or shutdown
+            // The next invocation reuses the scope. A timeout is not evidence of consumption.
+            TurnSignals.awaitTaken(runner, aborts, false);
+            if (abortEndsTurn()) turn.ended().complete(null);
+        }, OFF_ORCHESTRATOR);
     }
 }
