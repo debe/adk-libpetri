@@ -109,9 +109,9 @@ import org.libpetri.core.TransitionContext;
  * rearms each arrival it took; cancellation never rearms a stopped turn.
  * Every transition that does a
  * turn's work (runs, retries, backoffs, edges, agains, new outputs, arrivals, rearms)
- * reads wf/turnActive and is inhibited by wf/failed and turnAbort; every
- * end is inhibited by turnAbort and every end but Wf_EndTurnFailed reads
- * each wf/J/missing, so a ready join holds a successful turn open.
+ * reads wf/turnActive and is inhibited by wf/failed and turnAbort. All ends
+ * that emit a marker are inhibited by turnAbort; only the normal ends read
+ * each wf/J/missing, so a ready join blocks normal finalization.
  * With a concurrency cap, new runs wait for the batch of edge and join
  * deliveries, including a delivery in flight, before competing for a permit.
  *
@@ -1344,14 +1344,13 @@ public final class WorkflowCompiler {
     /**
      * The abort family, as the Python port compiles it: an abort
      * ({@link AdkColours#TURN_ABORT}, from the node's dispose path) ends the
-     * turn in flight with no end marker. Every transition that does the
-     * turn's work, and every turn end, is inhibited by the abort, so the
-     * turn does nothing more once it is signalled; what the turn leaves, and
-     * what a run still in flight puts down after it, drains while no turn is
-     * active ({@link #staleDrops}). An abort with no turn active waits for
-     * an input of its turn ({@code Wf_DropAbort} is inhibited by it), so an
-     * abort that comes before its turn starts ends it right after
-     * {@code Wf_Start}. A cancelled run hands its node back through
+     * turn in flight with no end marker. A pending abort inhibits new turn
+     * work and all marker-producing ends. The abort waits for bookkeeping
+     * in flight, not node idles. Leftover work, including anything a run
+     * still in flight deposits after the abort, drains while no turn is
+     * active ({@link #staleDrops}). With no active turn, {@code Wf_DropAbort}
+     * drops a stray signal only if no input is queued. A queued input starts
+     * and is then aborted before any node runs. A cancelled run hands its node back through
      * {@code Wf_N_HandBack_Aborted} ({@link #handBackStructure}), a pending
      * retry through {@code Wf_N_DropRetry_*} ({@link #retryStructure}).
      */

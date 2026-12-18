@@ -120,8 +120,8 @@ task when the client presses stop or goes away; Java's `PetriAgent`: a
 disposed `Flowable`; Java's `PetriWorkflow`: a disposed turn, which
 signals `TURN_ABORT`), and the session keeps serving. A compiled workflow
 starts no new work once its abort is in the marking. The abort waits for
-bookkeeping already in flight, cancels node runs, and drops pending retries
-without waiting out their backoffs. The adapter waits for an accepted
+bookkeeping already in flight, not for nodes to become idle: it cancels node
+runs and drops pending retries without waiting out their backoffs. The adapter waits for an accepted
 abort to be taken before admitting the next turn. In Java, a close drains
 the net: it serves a live turn through its remaining work and backoffs,
 and after an accepted abort it still waits for cleanup. If the caller

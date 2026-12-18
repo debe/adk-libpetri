@@ -272,8 +272,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    Java adds the again places (`wf/S/trigger/2`, moved on by
    `Wf_Again_wf_S_trigger_2`, decision 5), and `wf/T/newOutput` with
    `Wf_NewOutput_T` (40) for a terminal that may run again (decision 5).
-   Both ports leave the retry places outside every end and the abort. A
-   pending retry holds the idle token every end reads. It needs no shared
+   Neither port's ends test the retry places directly. A pending retry
+   holds its node's idle token, which the marker-producing ends read.
+   `Wf_AbortTurn` does not wait for node idles. A backoff needs no shared
    `wf/quiet` token: sharing it could restart the backoff clock (TIME-012).
    `Wf_N_DropRetry_<stage>` drains the retry once an abort ends its turn.
 
@@ -319,8 +320,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    the runs in flight are cancelled and none starts, as on a failure);
    every transition that does the turn's work (`Wf_N_Run`, `Wf_N_Retry`,
    `Wf_N_BackoffI`, `Wf_Edge_*`, `Wf_Again_*`, `Wf_NewOutput_T`,
-   `Wf_J_Rearm_P`) reads `wf/turnActive` and is inhibited by `wf/failed`
-   and `turnAbort`. A pending abort also inhibits every ordinary end.
+   `Wf_J_Arrive_P`, `Wf_J_Rearm_P`) reads `wf/turnActive` and is inhibited
+   by `wf/failed` and `turnAbort`. A pending abort also inhibits every
+   marker-producing end, including `Wf_EndTurnFailed`.
    No new work starts after failure or a pending abort, but a firing
    already in flight can still deposit;
    `Wf_DropStale_<place>` (30, the place's name with '/' as '_', numbered
@@ -332,10 +334,10 @@ delegates its output once per run; `Runner.close()` walks only agents and
    the node back (`Wf_N_HandBack_Failed` once `wf/failed` is down,
    `Wf_N_HandBack_Aborted` once the permit is home), so no cancelled run
    gives a node back to a turn that could still run it; `Wf_DropAbort`
-   (30) drops an abort while no turn is active and no input waits, so an
-   abort that comes before its turn starts waits for that input and ends
-   the turn right after `Wf_Start`, before any node runs (the adapters
-   signal an abort only after its turn's input); and
+   (30) drops a stray abort while no turn is active and no input waits.
+   If an input is queued, `Wf_DropAbort` leaves the signal for
+   `Wf_AbortTurn` to take after `Wf_Start`, before any node runs (the
+   adapters send the input before signalling an abort); and
    `Wf_N_DropRetry_<stage>` (30) hands a pending retry's idle token back
    once the permit is home, so an accepted abort cuts short a pending
    backoff even if a close then waits for cleanup. Slice 5's first cut had
@@ -507,7 +509,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    back. No arc of the loop reads `wf/quiet`: libpetri restarts a timed
    transition's clock when another firing disables it (TIME-012). The
    retry places are no turn's work: no end inhibits or resets them, and a
-   pending retry holds the idle token, which every end reads.
+   pending retry holds the idle token that marker-producing ends read.
+   The abort does not wait for it (decision 4).
    Each attempt is one child run of a copy of the node without its retry
    policy, its timeout kept, under the run id the first attempt reserved
    (ADK runs a failed run id again: `sharedChildRun` drops a failed entry).
@@ -554,11 +557,12 @@ delegates its output once per run; `Runner.close()` walks only agents and
    bound the decoding of its input, which ADK does in the caller as it
    starts the child (`startChild`, decision 3), where natively
    `FunctionNode.runFunction` decodes inside `withTimeout`
-   (`NodeRunner.java:1097-1115`), so a decoding slower than the timeout
-   fails the node natively and not compiled
-   (`a_slow_input_decoding_times_out_natively_but_not_compiled`). A
-   disposed turn's pending retry is dropped, as natively ADK cancels it:
-   the dispose's abort ends the turn and `Wf_N_DropRetry_<stage>` hands the
+   (`NodeRunner.java:1097-1115`). Slow decoding can time out the native
+   attempt but cannot by itself time out a compiled attempt, which still
+   has a timeout once the child run starts
+   (`a_slow_input_decoding_times_out_natively_but_not_compiled`). When
+   the net takes a disposed turn's abort, it ends the turn and
+   `Wf_N_DropRetry_<stage>` hands the
    idle token back without waiting out that delay or starting the next
    attempt (`PetriWorkflowRetryClockTest`). Until slice 5 the net waited
    out the backoff, since Java had no abort family. A session-end close
@@ -676,7 +680,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    with a client that sends each of `k` inputs once the turn before it
    answered or its abort was taken, as the adapters send them (`C_In`,
    `C_Answered`, `C_Taken`, and an abort `C_Abort` at any moment or
-   `C_AbortOnCancel` only once a run of its turn is cancelled), splits each
+   `C_AbortOnCancel` only after a run is cancelled and while its turn is
+   not failing), splits each
    firing in flight (libpetri's VER-004 split), and adds single-use
    monitors, each inhibited by every `obs/*` place, that mark a broken
    claim: "a turn starts with nothing of an earlier one" (`obs/stale`),
@@ -962,8 +967,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
 
 ## Consequences
 
-- A disposed turn ends in the net when its abort is accepted (slice 5,
-  `PetriWorkflowAbortTest`). When a running node is cancelled, the next
+- `Wf_AbortTurn` ends an active disposed turn without an end marker
+  (slice 5, `PetriWorkflowAbortTest`). When a running node is cancelled, the next
   turn can answer with the session's events equal to native's for the same
   dispose. A dispose that races the turn's own end admits the next turn only once
   `Wf_DropAbort` has taken the abort; an abort with an input queued and no

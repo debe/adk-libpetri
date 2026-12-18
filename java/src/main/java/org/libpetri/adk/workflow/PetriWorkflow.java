@@ -39,10 +39,10 @@ import org.libpetri.smt.opennet.OpenNetContract;
  * }</pre>
  *
  * <p>A turn disposed before its end (a client gone) signals
- * {@code turnAbort}, and the net's abort family, the Python port's, ends
- * it: {@code Wf_AbortTurn} hands the permit back without an end marker, the
- * turn's runs in flight are cancelled and none starts, and
- * {@code Wf_N_DropRetry_*} hands a pending retry's idle token back, so the
+ * {@code turnAbort}. While the abort is pending, no new turn work starts.
+ * If the turn is still active, {@code Wf_AbortTurn} waits for bookkeeping
+ * in flight, cancels running nodes and hands back the permit without an
+ * end marker. {@code Wf_N_DropRetry_*} hands a pending retry's idle token back, so the
  * next turn need not wait out the aborted backoff. A close waits until
  * the session's net is quiescent, including abort cleanup. Made
  * while a node of a running turn waits to retry, it serves the turn to its
@@ -70,11 +70,11 @@ import org.libpetri.smt.opennet.OpenNetContract;
  * makes ADK write the workflow's output once more, which it does not for a
  * native {@code Workflow}; and on an enclosing workflow's retry a node that
  * finished with no output after sending an event runs again, where natively
- * it is replayed. One timing differs: ADK decodes a node's input in the
- * caller as it starts the child, before the child's timeout starts, so the
- * node's timeout does not bound the decoding, where natively it does (a
- * decoding slower than the timeout fails the node natively; compiled, the
- * node answers). A resume by invocation id of an invocation in which the node
+ * it is replayed. Backoffs use the net's clock with ADK's jitter draw fixed
+ * at 0.5. ADK decodes a compiled node's input in the caller, before the
+ * child's timeout starts. Unlike in native ADK, slow decoding cannot by
+ * itself time out the attempt; the child run is still timed. A resume by
+ * invocation id of an invocation in which the node
  * already ran (its session holds the node's events from it: a failed turn, or
  * a finished one with no output) is refused, on every attempt in that call
  * ({@link NetNodeBase}); reruns within one Runner call, such as an enclosing
@@ -172,8 +172,8 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
     }
 
     /**
-     * Proves the compiled net with Z3, as the Python port's
-     * {@code verify_workflow} does, for up to {@code k} turns:
+     * Checks structural claims with Z3, as the Python port's
+     * {@code verify_workflow} does, for up to {@code k} inputs:
      * <ul>
      *   <li>one turn at a time ({@code wf/turnActive} and the turn permit
      *       bounded by 1);</li>
@@ -193,26 +193,24 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      *       {@code NetNodeBase} does): a turn starts with nothing of an
      *       earlier one, no firing takes tokens of two turns, an abort ends
      *       only its own turn, nothing of a running turn is dropped, no new work
-     *       starts once the turn failed, was aborted or ended, and a turn ends
+     *       starts after failure or end or while an abort is pending, and a turn ends
      *       once its work is done, by the end its outputs call for. Joins
      *       require every arrival, exhaustion requires an empty budget, and
      *       permit, output and budget bounds hold with retries present. Each
      *       enabled firing must take its prerequisites and offer every complete
      *       outcome required by the graph;</li>
      *   <li>on the same model, "deadlock free, aborted only for a cancelled
-     *       run" (a run ends cancelled only once its turn failed or was
-     *       aborted, so a client that aborts no other turn is the strictest
-     *       one), "recovers from an abort" (any abort, at any moment) and
+     *       run" (the client may abort a non-failing turn only after a node
+     *       run is cancelled), "recovers from an abort" (the client may
+     *       abort any request it sent) and
      *       a total of {@code k} end markers and turn-ending aborts at quiescence.</li>
      * </ul>
      * The safety claims (the first two items) hold with up to {@code k}
      * inputs and up to {@code k} aborts arriving at any moment, on the net
      * with its retry loops folded away ({@code WorkflowCompiler.fold}), as
-     * the Python port proves them: a pending retry stands for its run still
-     * in flight, holding the node's idle token as the run does, so every
-     * marking of the run net maps to one of the folded net with the same
-     * transitions enabled outside the loops. {@code WorkflowCompilerTest}
-     * pins the fold. The turn model is of the run net itself, retry loops
+     * in the Python port. {@code WorkflowCompilerTest} pins the folded
+     * structure and checks verdict agreement on sample nets. The turn
+     * model is of the run net itself, retry loops
      * included. Two terminals with an output are a run-time failure
      * natively, so no claim says it never happens. On a cycle no budget
      * bounds ({@link CompiledWorkflow#unbudgetedCycles()}) a turn may go
@@ -366,11 +364,12 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
          * Lets a turn take the edge {@code from -> to} at most {@code k}
          * times (ADR 0007, the Python port's {@code back_edge_budget}): one
          * more traversal fails the turn with
-         * {@link LoopBudgetExhaustedException}. Any edge may be budgeted; on
-         * a cycle it bounds that cycle, and once every cycle is bounded
-         * ({@link CompiledWorkflow#unbudgetedCycles()} empty) {@code verify}
-         * covers every turn. The range 1..2147483646 leaves room for the
-         * verifier's overflow check. Checked on {@link #build()}.
+         * {@link LoopBudgetExhaustedException}. If every cycle crosses a
+         * budgeted edge ({@link CompiledWorkflow#unbudgetedCycles()} is
+         * empty), no cycle can repeat indefinitely within one turn.
+         * {@link PetriWorkflow#verify(int)} still checks a bounded number
+         * of inputs. The range {@code 1..2147483646} leaves room to check
+         * the first excess token. Checked on {@link #build()}.
          *
          * @throws IllegalStateException if the builder was given a compiled
          *                               workflow, whose budgets are compiled in

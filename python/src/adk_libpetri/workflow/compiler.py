@@ -69,21 +69,24 @@ Translation (``N`` a node, places named ``wf/N/...``):
   edge through K credits. Each traversal moves one credit to the spent
   place. Only a fresh input refunds them, never a resume (ADR 0007).
 * **turn** -- ``Wf_Start`` takes the input + ``TURN_PERMIT`` (a new workflow
-  run: run ids restart at ``@1``, as ADK allocates them per run); the turn
-  ends (``Wf_EndTurn*``, priority -100) once every node is idle and no work is
-  queued, returning the permit. The end transition records the turn's result
+  run: run ids restart at ``@1``, as ADK allocates them per run). The ends
+  that emit a marker (``Wf_EndTurn*``) wait for node idles and bookkeeping
+  in flight. Normal ends also wait for ready joins and queued work; a waiting
+  end can leave parked requests and partial joins. The end returns the
+  permit and records the turn's result
   on the :class:`TurnScope` (output, pending interrupts or failure) and emits
   a marker event; :class:`~adk_libpetri.workflow.PetriWorkflow` hands the
   result to ADK the way ``Workflow`` does, and adds no event of its own.
 * **abort** -- ``turnAbort`` (the node's dispose path) ends the turn in flight
-  with no marker (``Wf_AbortTurn``). Every transition that does the turn's
+  with no marker (``Wf_AbortTurn``), waiting for bookkeeping but not node
+  idles. Every transition that does the turn's
   work needs a live turn and is inhibited by ``wf/failed`` and the
   abort, so no new work starts once the turn failed or its abort is down; a
   cancelled run hands its node back through ``Wf_N_HandBack_Failed`` or
   ``Wf_N_HandBack_Aborted``, and what the turn leaves drains while no turn is
-  active (``Wf_DropStale_*``). An abort with no turn active waits for its
-  turn's input (``Wf_DropAbort`` is inhibited by it), so a turn that starts
-  with its abort down ends right after ``Wf_Start``, before any node runs.
+  active (``Wf_DropStale_*``). With no turn active, ``Wf_DropAbort`` drops a
+  stray abort only if no input or resume is queued. A queued request starts
+  and is then aborted before any node runs.
   :mod:`~adk_libpetri.workflow.turn_model` proves what a turn must and must
   not do.
 """

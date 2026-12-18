@@ -96,9 +96,9 @@ event runs again, where natively it is replayed (ADR 0014 decision 5).
   the node's path (ADR 0014 decision 5). Each attempt keeps the node's
   timeout, but it does not bound the decoding of the node's input, which
   ADK does in the caller as it starts the child, where natively the
-  timeout bounds it (a known difference). A disposed turn's pending retry
-  is dropped when its abort is accepted: the abort family hands the idle
-  token back without waiting out the pending delay or starting the next
+  timeout bounds it (a known difference). When the net takes a disposed
+  turn's abort, the abort family hands a pending retry's idle token back
+  without waiting out the pending delay or starting the next
   attempt. A session-end close drains the net. It waits for the rest of a
   live turn, including remaining attempts, backoffs and successors, or
   for cleanup if the turn was aborted. A close already draining can refuse
@@ -180,8 +180,9 @@ event runs again, where natively it is replayed (ADR 0014 decision 5).
   a marker; the closed runner is never reused. A cancelled run
   hands its node back only once its turn failed or no turn is active
   (`Wf_N_HandBack_Failed`,
-  `Wf_N_HandBack_Aborted`). `Wf_AbortTurn` reads `wf/quiet`, as every
-  turn end does, so a bookkeeping firing in flight (`Wf_Edge_*`,
+  `Wf_N_HandBack_Aborted`). `Wf_AbortTurn` waits for `wf/quiet`, not for
+  node idles. Ends that emit a marker wait for both. The read of `wf/quiet`
+  ensures a bookkeeping firing in flight (`Wf_Edge_*`,
   `Wf_Park`) deposits into the aborted turn, whose drops clear it, and
   never into the next one. Both ports
   read it; Python's net lacked the read until this was found in the Java
