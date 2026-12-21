@@ -488,9 +488,28 @@ and join deliveries finish, so a direct trigger cannot skip a ready join
 while its arrival is being installed. Ties use static order, not ADK's live
 queue: when routes or repeated triggers change the order, a different sibling
 can run first. A ready join blocks an ordinary end, not failure or abort.
-Unlike Python, Java does not support request-input resume or
-replacing an already-filled join slot with a repeated arrival. Unsupported
-constructs are refused with a `WorkflowTranslationException`.
+Replacing an already-filled join slot with a repeated arrival is not
+supported. Unsupported constructs are refused with a `WorkflowTranslationException`.
+
+Opt in to ADK `requestInput` by naming the function node that can ask:
+
+```java
+var node = PetriWorkflow.builder(workflow)
+        .interruptible("ask")
+        .orchestratorExecutor(executor)
+        .build();
+```
+
+Run it as a node under stock ADK with app resumability disabled. Reply
+with an ADK function response carrying the request's id. The reply resumes
+that node without rerunning its body. The live session net keeps partial
+joins, terminal candidates and unspent edge budgets across the wait. In
+an opt-in graph ADK emits the workflow's own output only when it finishes,
+not when a terminal first produces a candidate. A stale reply is refused
+without disturbing another invocation's wait. Disposing a resume that
+claimed its wait discards that continuation. A fresh input supersedes an
+unanswered invocation; a closed runner cannot resume it. Agent nodes and
+nodes that rerun on resume are not supported.
 
 When a compiled turn is disposed and its abort is accepted, no new work
 starts, pending retries are dropped without waiting out their backoffs, and
@@ -501,9 +520,10 @@ can refuse an abort if already draining. Stock `PetriAgent` behavior is
 unchanged.
 
 `verify(k)` checks safety bounds on the retry-folded net with independent
-inputs and aborts. The turn checks instead keep retries and model a client
-that sends its next input only after an answer or a taken abort. The counts
-apply at rest and do not prove termination. See
+arrivals of inputs, aborts and (if enabled) resumes. The turn checks keep
+retries and model a client that sends its next request only after an
+answer or a taken abort. They cover scan, match and no-match paths, not
+ADK's reply validation. Counts apply at rest, not as a termination proof. See
 [ADR 0014](../docs/adr/0014-java-node-architecture.md).
 
 ## Source layout
@@ -541,10 +561,11 @@ src/main/java/org/libpetri/adk/
 │   └── SessionKey.java                    # (appName, userId, sessionId)
 ├── workflow/                              # compiled Workflows (experimental, ADR 0014)
 │   ├── WorkflowCompiler.java              # Workflow graph to net; refuses every other construct
-│   ├── CompiledWorkflow.java              # source, nodes in topological order, budgets, net structure
+│   ├── CompiledWorkflow.java              # source, nodes, budgets, interruptible names, net structure
 │   ├── LoopBudgetExhaustedException.java  # a back edge past its budget
 │   ├── ChildRuns.java                     # package-private: a child run's id, branch, routes, output claim, the turn's output (reflection)
 │   ├── NodeAttempts.java                  # package-private: a node's attempts, ADK's retry decision and delay (reflection)
+│   ├── WorkflowResumes.java               # package-private: waiting, reply matching and resume admission
 │   ├── AdkMembers.java                    # package-private: resolves the reflected ADK members, checking their types
 │   ├── PetriWorkflow.java                 # the net as an ADK node, plus verify(k)
 │   ├── TurnScope.java                     # package-private link from a session's net to the turn

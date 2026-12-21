@@ -31,6 +31,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.adk.runner.PetriRunner;
 import org.libpetri.adk.runner.SessionKey;
@@ -432,20 +434,24 @@ class PetriWorkflowParityTest {
                 "turnPermit", "wf/quiet", "wf/greet/idle", "wf/shout/idle");
     }
 
-    /** A node that asks for input fails the turn: a compiled workflow cannot wait yet. */
-    @Test
-    void a_node_asking_for_input_fails_the_turn() {
+    /** An undeclared request fails even when a different node can park. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_node_asking_for_input_fails_the_turn(boolean optInOtherNode) {
         var asking = FunctionNodes.of("greet", Content.class, String.class,
                 (ctx, in) -> FunctionNodes.requestInput("q1", "name?"));
-        petri = PetriWorkflow.builder(linear(asking, shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
+        var builder = PetriWorkflow.builder(linear(asking, shout()))
+                .orchestratorExecutor(executor).executorFactory(health.factory());
+        if (optInOtherNode) builder.interruptible("shout");
+        petri = builder.build();
         var error = assertThrows(RuntimeException.class, () -> run(petri, "ada"));
         assertThat(error).isInstanceOf(WorkflowCompiler.NotInterruptibleException.class);
     }
 
     /**
-     * ADK resumes a node root on any app: answering the request of a failed
-     * turn reruns the root with resume inputs. The net does not take part in
-     * that protocol, so the rerun is refused before the net gets an input.
+     * ADK can resume a node root without app resumability. Without the node's
+     * opt-in, answering the failed turn's request is refused before the net
+     * gets an input.
      */
     @Test
     void answering_an_input_request_is_refused() {
@@ -973,10 +979,14 @@ class PetriWorkflowParityTest {
         return linear(side, after);
     }
 
-    /** A resumable app is refused at the turn, before the net sees anything. */
-    @Test
-    void a_resumable_app_is_refused() {
-        petri = PetriWorkflow.builder(linear(greet(), shout())).orchestratorExecutor(executor).executorFactory(health.factory()).build();
+    /** App-level resumability is refused before a runner starts, even with opt-in. */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void a_resumable_app_is_refused(boolean optIn) {
+        var builder = PetriWorkflow.builder(linear(greet(), shout()))
+                .orchestratorExecutor(executor).executorFactory(health.factory());
+        if (optIn) builder.interruptible("greet");
+        petri = builder.build();
         var r = Runner.builder()
                 .app(App.builder().name("app").rootNode(petri)
                         .resumabilityConfig(ResumabilityConfig.builder().resumable(true).build()).build())

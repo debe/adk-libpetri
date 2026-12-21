@@ -1,5 +1,14 @@
 package org.libpetri.adk.workflow;
 
+import static org.libpetri.adk.workflow.WorkflowResumes.ABORT_SCAN;
+import static org.libpetri.adk.workflow.WorkflowResumes.ABORT_UNCLAIMED;
+import static org.libpetri.adk.workflow.WorkflowResumes.DISCARD;
+import static org.libpetri.adk.workflow.WorkflowResumes.END_UNCLAIMED;
+import static org.libpetri.adk.workflow.WorkflowResumes.RESUME;
+import static org.libpetri.adk.workflow.WorkflowResumes.RESUME_EMPTY;
+import static org.libpetri.adk.workflow.WorkflowResumes.RESUME_FINISHED;
+import static org.libpetri.adk.workflow.WorkflowResumes.RESUME_READY;
+
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -9,6 +18,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.analysis.InFlight;
 import org.libpetri.core.Arc;
@@ -31,9 +41,12 @@ import org.libpetri.smt.StateSpaceCache;
  * places that span turns ({@link Roles#spanning}) single; it copies every
  * transition once per epoch, each copy taking, reading and putting down
  * only tokens of its own epoch, while an inhibitor or reset on a
- * turn-scoped place tests both epochs. Two epochs are enough: a turn can
- * leave tokens only to the one after it, which a third input would find
- * gone.
+ * turn-scoped place tests both epochs. Discarding a continuation is the
+ * exception: its own saved token is taken on the next epoch's fresh input.
+ * Two epochs are enough: a turn can leave tokens only to the one after
+ * it, which a third fresh input would find gone. Resumes of a saved
+ * continuation reuse its epoch; an unclaimed
+ * resume does not transfer its graph work into a new one.
  *
  * <p>A client sends the inputs, as {@code NetNodeBase} does: an input of
  * epoch {@code e} only once the turn before it has answered or its abort
@@ -70,7 +83,7 @@ final class TurnModel {
     record Roles(Set<String> work, Set<String> ends, Set<String> exits, Set<String> spanning,
                  Set<String> outputs, String start, String abortTurn,
                  Map<String, List<String>> joins, Map<String, String> exhaustion, Map<String, String> refunds,
-                 Map<String, Flow> flows, Set<String> queues, List<String> dispatch) {
+                 Map<String, Flow> flows, Set<String> queues, List<String> dispatch, @Nullable Resume resume) {
         Roles {
             work = Set.copyOf(work);
             ends = Set.copyOf(ends);
@@ -83,6 +96,15 @@ final class TurnModel {
             flows = Map.copyOf(flows);
             queues = Set.copyOf(queues);
             dispatch = List.copyOf(dispatch);
+        }
+    }
+
+    /** Waiting ends, work of the resume scan, and the places allowed to rest when parked. */
+    record Resume(Set<String> waiting, Set<String> scanning, Set<String> suspended) {
+        Resume {
+            waiting = Set.copyOf(waiting);
+            scanning = Set.copyOf(scanning);
+            suspended = Set.copyOf(suspended);
         }
     }
 
@@ -121,7 +143,7 @@ final class TurnModel {
      * transition's origin.
      */
     record Model(PetriNet net, Map<String, Integer> marking, List<String> sinks, PetriNet copy,
-                 Map<String, Origin> origins, Set<String> faults, Set<String> queues) {}
+                 Map<String, Origin> origins, Set<String> faults, Set<String> queues, Set<String> suspended) {}
 
     static final String ACCOUNT = "acct/aborted";
     private static final String FLOW = "obs/flow";
@@ -139,6 +161,15 @@ final class TurnModel {
     private static final String ABORT = AdkColours.TURN_ABORT.name();
     private static final String ACTIVE = WorkflowCompiler.TURN_ACTIVE.name();
     private static final String FAILED = WorkflowCompiler.FAILED.name();
+    private static final String PARKED = WorkflowResumes.PARKED.name();
+    private static final String FINISHED = WorkflowResumes.FINISHED.name();
+    private static final String RESUME_IN = WorkflowResumes.INPUT.name();
+    private static final String SCAN = WorkflowResumes.SCAN.name();
+    private static final String UNCLAIMED = WorkflowResumes.UNCLAIMED.name();
+    private static final String DEFER = "Wf_Defer_";
+    private static final String PARK = "Wf_Park_";
+    private static final String WAITING = "Wf_EndTurnWaiting_";
+    private static final String RESUMES = "c/resumes";
 
     private TurnModel() {}
 
@@ -177,8 +208,15 @@ final class TurnModel {
         var recovery = free.property(SmtProperty.deadlockFree()).verify();
         results.put("recovers from an abort", recovery);
         if (!untilBroken || recovery.isProven()) {
+            var outcomes = new ArrayList<Place<?>>(List.of(place(AdkColours.EVENT_OUT.name()), place(ACCOUNT)));
+            int expected = k;
+            if (roles.resume() != null) {
+                // Unused resume opportunities count at rest, not as sent requests.
+                outcomes.add(place(RESUMES));
+                expected += k;
+            }
             results.put("one end or abort per input", free.property(SmtProperty.quiescentCount(
-                    List.of(place(AdkColours.EVENT_OUT.name()), place(ACCOUNT)), k, OptionalInt.of(k))).verify());
+                    outcomes, expected, OptionalInt.of(expected))).verify());
         }
         return results;
     }
@@ -208,7 +246,7 @@ final class TurnModel {
      * there. This avoids exploring unbounded consequences of a missing
      * debit. Only the transfer claim uses this prefix.
      */
-    private static Model beforeFault(Model m) {
+    static Model beforeFault(Model m) {
         var b = PetriNet.builder(m.net().name());
         m.net().places().forEach(b::place);
         for (var t : m.net().transitions()) {
@@ -222,12 +260,12 @@ final class TurnModel {
                 b.transition(t);
             }
         }
-        return new Model(b.build(), m.marking(), m.sinks(), m.copy(), m.origins(), m.faults(), m.queues());
+        return new Model(b.build(), m.marking(), m.sinks(), m.copy(), m.origins(), m.faults(), m.queues(), m.suspended());
     }
 
     private static SmtVerifier verifier(Model m, int classLimit) {
         Place<?>[] sinks = m.sinks().stream().map(TurnModel::place).toArray(Place<?>[]::new);
-        return SmtVerifier.forNet(WorkflowQueues.project(m.net(), m.queues()))
+        var verifier = SmtVerifier.forNet(WorkflowQueues.project(m.net(), m.queues()))
                 .initialMarking(b -> m.marking().forEach((p, n) -> b.tokens(place(p), n)))
                 .sinkPlaces(sinks)
                 .assumeAtomicFiring(true)
@@ -236,23 +274,36 @@ final class TurnModel {
                 .linearBound(false)
                 .stateSpaceCache(new StateSpaceCache())
                 .enumerationMaxClasses(classLimit);
+        if (!m.suspended().isEmpty()) {
+            for (int e = 0; e < 2; e++) {
+                String tag = "@" + e;
+                verifier.sinkPlacesWhen(place(PARKED + tag), m.suspended().stream().filter(p -> !p.equals(PARKED))
+                        .map(p -> place(p + tag)).toArray(Place<?>[]::new));
+            }
+        }
+        return verifier;
     }
 
     /** The turn model of {@code run}, whose initial marking and sinks are {@code marking} and {@code sinks}. */
     static Model of(PetriNet run, Roles roles, Map<String, Integer> marking, List<String> sinks, int k,
                     Client client, boolean watched) {
         var c = new Copy(roles);
+        var resume = roles.resume();
         for (Place<?> p : run.places()) {
             c.both(p.name());
         }
         for (Transition t : run.transitions()) {
             for (int e = 0; e < 2; e++) {
                 var extra = new ArrayList<String>();
-                if (t.name().equals(roles.abortTurn())) {
+                if (t.name().equals(roles.abortTurn()) || (resume != null
+                        && (t.name().equals(ABORT_SCAN) || t.name().equals(ABORT_UNCLAIMED)))) {
                     extra.add(ACCOUNT);
                 }
                 if (roles.ends().contains(t.name())) {
                     extra.add("c/ended@" + e);
+                    if (resume != null && resume.waiting().contains(t.name())) {
+                        extra.add(paused(e));
+                    }
                 }
                 Transition copy = epochCopy(c, t, e, extra);
                 c.transitions.add(copy);
@@ -286,12 +337,16 @@ final class TurnModel {
         allSinks.addAll(CLIENT_SINKS);
         allSinks.add(ACCOUNT);
         allSinks.addAll(OBSERVED);
+        if (resume != null) {
+            initial.put(RESUMES, k);
+            allSinks.addAll(List.of(RESUMES, paused(0), paused(1), FINISHED));
+        }
         var queues = new LinkedHashSet<String>();
         for (String q : roles.queues()) {
             c.both(q).forEach(p -> queues.add(p.name()));
         }
         return new Model(c.net(run.name() + "-turns", all), initial, List.copyOf(allSinks), copy,
-                Map.copyOf(c.origins), Set.copyOf(c.faults), queues);
+                Map.copyOf(c.origins), Set.copyOf(c.faults), queues, resume == null ? Set.of() : resume.suspended());
     }
 
     /** The places and transitions of a copy as it is built. */
@@ -342,7 +397,12 @@ final class TurnModel {
     private static List<String> tagged(Copy c, Transition t) {
         var tagged = new ArrayList<String>();
         t.inputSpecs().forEach(in -> addTagged(c, tagged, in.place().name()));
-        t.reads().forEach(r -> addTagged(c, tagged, r.place().name()));
+        t.reads().forEach(r -> {
+            String p = r.place().name();
+            if (!nextEpochRead(c, t, p)) {
+                addTagged(c, tagged, p);
+            }
+        });
         // Deleting the last scoped input leaves an untagged firing. Both
         // copies then see the same prerequisites; the flow monitor can
         // still witness its first activation.
@@ -355,6 +415,14 @@ final class TurnModel {
         }
     }
 
+    private static boolean nextEpochRead(Copy c, Transition t, String place) {
+        return c.roles.resume() != null && t.name().equals(DISCARD) && place.equals(INPUT);
+    }
+
+    private static Place<?> readAt(Copy c, Transition t, String place, int e) {
+        return c.at(place, nextEpochRead(c, t, place) ? 1 - e : e);
+    }
+
     /** {@code t} in epoch {@code e}, untimed and priority-free, putting a token on each of {@code extra} too. */
     private static Transition epochCopy(Copy c, Transition t, int e, List<String> extra) {
         var b = Transition.builder(t.name() + "@" + e).action(NOOP);
@@ -362,10 +430,11 @@ final class TurnModel {
         if (ins.length > 0) {
             b.inputs(ins);
         }
-        t.reads().forEach(r -> b.read(c.at(r.place().name(), e)));
+        t.reads().forEach(r -> b.read(readAt(c, t, r.place().name(), e)));
         t.inhibitors().forEach(i -> c.both(i.place().name()).forEach(b::inhibitor));
         t.resets().forEach(r -> c.both(r.place().name()).forEach(b::reset));
-        Arc.Out out = t.outputSpec() == null ? null : out(c, t.outputSpec(), e);
+        Arc.Out out = t.outputSpec() == null ? null : out(c, t.outputSpec(), e,
+                c.roles.resume() != null && t.name().equals(RESUME));
         if (!extra.isEmpty()) {
             var kids = new ArrayList<Arc.Out>();
             extra.forEach(o -> kids.add(Arc.Out.place(c.place(o))));
@@ -380,12 +449,17 @@ final class TurnModel {
         return b.build();
     }
 
-    private static Arc.Out out(Copy c, Arc.Out o, int e) {
+    private static Arc.Out out(Copy c, Arc.Out o, int e, boolean resume) {
         return switch (o) {
-            case Arc.Out.Place p -> Arc.Out.place(c.at(p.place().name(), e));
-            case Arc.Out.And a -> new Arc.Out.And(a.children().stream().map(k -> out(c, k, e)).toList());
-            case Arc.Out.Xor x -> new Arc.Out.Xor(x.children().stream().map(k -> out(c, k, e)).toList());
-            case Arc.Out.Timeout t -> new Arc.Out.Timeout(t.after(), out(c, t.child(), e));
+            case Arc.Out.Place p -> {
+                var target = c.at(p.place().name(), e);
+                // Only a miss returns the candidate continuation to its origin.
+                yield resume && p.place().name().equals(PARKED) ? Arc.Out.and(target, c.place(paused(e)))
+                        : Arc.Out.place(target);
+            }
+            case Arc.Out.And a -> new Arc.Out.And(a.children().stream().map(k -> out(c, k, e, resume)).toList());
+            case Arc.Out.Xor x -> new Arc.Out.Xor(x.children().stream().map(k -> out(c, k, e, resume)).toList());
+            case Arc.Out.Timeout t -> new Arc.Out.Timeout(t.after(), out(c, t.child(), e, resume));
             case Arc.Out.ForwardInput f -> new Arc.Out.ForwardInput(c.at(f.from().name(), e),
                     c.at(f.to().name(), e));
         };
@@ -414,10 +488,15 @@ final class TurnModel {
             var sent = c.place("c/sent@" + e);
             Arc.Out aborts = Arc.Out.and(c.place(ABORT + "@" + e), c.place("c/aborted@" + e),
                     c.place("c/waiting@" + e));
-            client(c, Transition.builder("C_In@" + e)
+            var fresh = Transition.builder("C_In@" + e)
                     .inputs(Arc.In.one(c.place("c/left")), Arc.In.one(c.place("c/ready@" + e)))
                     .reset(c.place("c/aborted@" + e)).reset(c.place("c/ended@" + e))
-                    .outputs(Arc.Out.and(c.place(INPUT + "@" + e), sent)));
+                    .outputs(Arc.Out.and(c.place(INPUT + "@" + e), sent));
+            if (c.roles.resume() != null) {
+                fresh.reset(c.place(paused(0))).reset(c.place(paused(1)));
+                resumeClient(c, e, f, sent);
+            }
+            client(c, fresh);
             if (mode == Client.FREE) {
                 client(c, Transition.builder("C_Abort@" + e)
                         .inputs(Arc.In.one(sent))
@@ -443,6 +522,29 @@ final class TurnModel {
         }
     }
 
+    private static String paused(int e) {
+        return "c/paused@" + e;
+    }
+
+    private static void resumeClient(Copy c, int e, int f, Place<?> sent) {
+        var batch = Arc.Out.and(c.at(RESUME_IN, e), sent);
+        // Tag a candidate with the parked origin, even when the answer is
+        // for another origin. Wf_Resume declares both admission outcomes.
+        client(c, Transition.builder("C_ResumeParked@" + e)
+                .inputs(Arc.In.one(c.place(RESUMES)), Arc.In.one(c.place("c/ready@" + f)),
+                        Arc.In.one(c.place(paused(e))))
+                .reset(c.place("c/aborted@" + e)).reset(c.place("c/ended@" + e))
+                .outputs(batch));
+        client(c, Transition.builder("C_ResumeEmpty@" + e)
+                .inputs(Arc.In.one(c.place(RESUMES)), Arc.In.one(c.place("c/ready@" + e)))
+                .inhibitor(c.place(paused(0))).inhibitor(c.place(paused(1)))
+                .reset(c.place("c/aborted@" + e)).reset(c.place("c/ended@" + e))
+                .outputs(batch));
+        client(c, Transition.builder("C_Done@" + e)
+                .inputs(Arc.In.one(c.place("c/ready@" + e)))
+                .inhibitor(c.place("c/left")));
+    }
+
     private static void client(Copy c, Transition.Builder b) {
         Transition t = b.action(NOOP).build();
         c.transitions.add(t);
@@ -460,8 +562,21 @@ final class TurnModel {
         var limits = new LinkedHashMap<>(marking);
         limits.put(AdkColours.TURN_PERMIT.name(), 1);
         c.roles.refunds().values().forEach(p -> limits.put(p, marking.get(p.replace("wf/spent/", "wf/budget/"))));
+        if (c.roles.resume() != null) {
+            limits.put(FINISHED, 1);
+        }
         for (int e = 0; e < 2; e++) {
             limits.put(ACTIVE + "@" + e, 1);
+            if (c.roles.resume() != null) {
+                for (String phase : List.of(PARKED, SCAN, UNCLAIMED)) {
+                    limits.put(phase + "@" + e, 1);
+                }
+                for (String p : c.roles.resume().suspended()) {
+                    if (nodeParked(p)) {
+                        limits.put(p + "@" + e, 1);
+                    }
+                }
+            }
             for (String p : c.roles.outputs()) {
                 limits.put(p + "@" + e, 1);
             }
@@ -527,14 +642,79 @@ final class TurnModel {
         }
     }
 
+    private static boolean nodeParked(String p) {
+        return !p.equals(PARKED) && p.endsWith("/parked");
+    }
+
+    private static void resumePrerequisites(Copy c, Transition t, int e, List<Transition> monitors) {
+        String n = t.name();
+        String at = n + "@" + e;
+        if (n.equals(RESUME_READY)) {
+            for (String p : c.roles.resume().suspended()) {
+                if (nodeParked(p) || p.endsWith("/deferred")) {
+                    for (int x = 0; x < 2; x++) {
+                        monitors.add(monitor(c, "Mon_unscanned_" + at + "_" + p + "@" + x, t, e,
+                                List.of(read(c, c.at(p, x).name())), UNREADY));
+                    }
+                }
+            }
+            monitors.add(monitor(c, "Mon_scanWithoutQuiet_" + at, t, e,
+                    List.of(new Arc.Inhibitor<>(c.place(WorkflowCompiler.QUIET.name()))), UNREADY));
+        }
+        if (n.equals(RESUME_EMPTY) || n.equals(RESUME_FINISHED)) {
+            for (int x = 0; x < 2; x++) {
+                monitors.add(monitor(c, "Mon_skipParked_" + at + "@" + x, t, e,
+                        List.of(read(c, c.at(PARKED, x).name())), UNREADY));
+            }
+            Arc wrongReceipt = n.equals(RESUME_EMPTY) ? read(c, FINISHED)
+                    : new Arc.Inhibitor<>(c.place(FINISHED));
+            monitors.add(monitor(c, "Mon_wrongReceipt_" + at, t, e, List.of(wrongReceipt), UNREADY));
+        }
+        if (n.startsWith(DEFER)) {
+            String parked = WorkflowResumes.parked(n.substring(DEFER.length())).name();
+            monitors.add(monitor(c, "Mon_deferUnparked_" + at, t, e,
+                    List.of(new Arc.Inhibitor<>(c.at(parked, e))), UNREADY));
+        }
+        if (n.startsWith("Wf_") && n.endsWith("_Run")) {
+            String node = n.substring(3, n.length() - "_Run".length());
+            if (c.roles.flows().containsKey(DEFER + node)) {
+                // Parking takes the quiet token before its parked token
+                // lands. A queued trigger must not slip through that gap.
+                monitors.add(monitor(c, "Mon_parkingInFlight_" + at, t, e,
+                        List.of(new Arc.Inhibitor<>(c.place(WorkflowCompiler.QUIET.name()))), UNREADY));
+                // A fresh body may not overtake its parked request, the
+                // request on its way to park, or its ready continuation.
+                for (String phase : List.of("/parked", "/parking", "/resume")) {
+                    String p = "wf/" + node + phase;
+                    monitors.add(monitor(c, "Mon_overtakes_" + at + "_" + p, t, e,
+                            List.of(read(c, c.at(p, e).name())), UNREADY));
+                }
+            }
+        }
+        if (n.equals(DISCARD)) {
+            monitors.add(monitor(c, "Mon_discardUnasked_" + at, t, e,
+                    List.of(new Arc.Inhibitor<>(c.at(INPUT, 1 - e))), "obs/lost"));
+        }
+        if (n.equals(WorkflowCompiler.DROP_ABORT)) {
+            for (String request : List.of(INPUT, RESUME_IN)) {
+                for (int x = 0; x < 2; x++) {
+                    monitors.add(monitor(c, "Mon_dropQueuedAbort_" + at + "_" + request + "@" + x, t, e,
+                            List.of(read(c, c.at(request, x).name())), WRONG_ABORT));
+                }
+            }
+        }
+    }
+
     /** The monitors of {@code run}'s copy; {@code flying} names the split transitions. */
     private static List<Transition> monitors(Copy c, PetriNet run, List<String> flying) {
         Roles roles = c.roles;
+        var resume = roles.resume();
         // What the start resets it clears itself.
         Set<String> started = run.transitions().stream().filter(t -> t.name().equals(roles.start()))
                 .flatMap(t -> t.resets().stream()).map(r -> r.place().name()).collect(Collectors.toSet());
         List<String> turnScoped = run.places().stream().map(Place::name)
-                .filter(p -> !c.spanning(p) && !p.equals(INPUT) && !p.equals(ABORT) && !started.contains(p))
+                .filter(p -> !c.spanning(p) && !p.equals(INPUT) && !p.equals(ABORT) && !started.contains(p)
+                        && (resume == null || !p.equals(RESUME_IN)))
                 .toList();
         var monitors = new ArrayList<Transition>();
         for (Transition t : run.transitions()) {
@@ -548,6 +728,9 @@ final class TurnModel {
                     monitors.add(monitor(c, "Mon_flow_" + at, t, e, List.of(), FLOW));
                 }
                 prerequisites(c, t, e, monitors);
+                if (resume != null) {
+                    resumePrerequisites(c, t, e, monitors);
+                }
                 activity(c, t, e, monitors);
                 if (roles.ends().contains(n)) {
                     monitors.add(monitor(c, "Mon_afterAbort_" + at, t, e, List.of(read(c, "c/aborted@" + e)),
@@ -555,7 +738,12 @@ final class TurnModel {
                     early(c, run, t, e, flying, monitors);
                 }
                 if (n.equals(roles.start())) {
-                    stale(c, t, e, turnScoped, flying, monitors);
+                    stale(c, t, e, turnScoped, flying, Set.of(), monitors);
+                    if (resume != null && !started.contains(FINISHED)) {
+                        monitors.add(monitor(c, "Mon_staleReceipt_" + at, t, e, List.of(read(c, FINISHED)), STALE));
+                    }
+                } else if (resume != null && n.equals(RESUME)) {
+                    stale(c, t, e, turnScoped, flying, resume.suspended(), monitors);
                 }
             }
         }
@@ -564,11 +752,20 @@ final class TurnModel {
 
     private static void activity(Copy c, Transition t, int e, List<Transition> monitors) {
         String at = t.name() + "@" + e;
+        var resume = c.roles.resume();
         if (c.roles.exits().contains(t.name()) && t.reads().stream().noneMatch(r -> r.place().name().equals(FAILED))) {
             // An exit that is no failure's cleanup fires while its turn is live.
             monitors.add(monitor(c, "Mon_lost_" + at, t, e, List.of(read(c, ACTIVE + "@" + e)), "obs/lost"));
+            if (resume != null) {
+                monitors.add(monitor(c, "Mon_lostScan_" + at, t, e, List.of(read(c, c.at(SCAN, e).name())), "obs/lost"));
+                if (t.inputSpecs().stream().anyMatch(i -> resume.suspended().contains(i.place().name()))) {
+                    monitors.add(monitor(c, "Mon_lostParked_" + at, t, e,
+                            List.of(read(c, c.at(PARKED, e).name())), "obs/lost"));
+                }
+            }
         }
-        if (!c.roles.work().contains(t.name())) {
+        boolean scanning = resume != null && resume.scanning().contains(t.name());
+        if (!scanning && !c.roles.work().contains(t.name())) {
             return;
         }
         monitors.add(monitor(c, "Mon_failing_" + at, t, e, List.of(read(c, FAILED + "@" + e)), BUSY));
@@ -576,16 +773,21 @@ final class TurnModel {
             monitors.add(monitor(c, "Mon_aborting" + x + "_" + at, t, e, List.of(read(c, ABORT + "@" + x)), BUSY));
         }
         monitors.add(monitor(c, "Mon_outside_" + at, t, e,
-                List.of(new Arc.Inhibitor<>(c.place(ACTIVE + "@" + e))), BUSY));
+                List.of(new Arc.Inhibitor<>(c.at(scanning ? SCAN : ACTIVE, e))), BUSY));
     }
 
-    /** A fresh start may not inherit a token or an unfinished firing. */
+    /** A fresh start inherits nothing; a resume inherits only its own suspension and inert route misses. */
     private static void stale(Copy c, Transition t, int e, List<String> turnScoped, List<String> flying,
-                              List<Transition> monitors) {
+                              Set<String> inherited, List<Transition> monitors) {
         String prefix = "Mon_stale_" + t.name() + "@" + e + "_";
         for (String p : turnScoped) {
+            // An unmatched route has no successor; its stale drop may race
+            // admission without depriving this continuation of graph work.
+            boolean own = inherited.contains(p) || (t.name().equals(RESUME) && p.endsWith("/unmatched"));
             for (int x = 0; x < 2; x++) {
-                monitors.add(monitor(c, prefix + p + "@" + x, t, e, List.of(read(c, p + "@" + x)), STALE));
+                if (x != e || !own) {
+                    monitors.add(monitor(c, prefix + p + "@" + x, t, e, List.of(read(c, p + "@" + x)), STALE));
+                }
             }
         }
         for (String fly : flying) {
@@ -596,6 +798,10 @@ final class TurnModel {
     /** The monitors of end {@code t} in epoch {@code e} firing while work of its turn is enabled or in flight. */
     private static void early(Copy c, PetriNet run, Transition t, int e,
                               List<String> flying, List<Transition> monitors) {
+        if (c.roles.resume() != null && t.name().equals(END_UNCLAIMED)) {
+            // Not a graph end: the request never owned graph work or an output.
+            return;
+        }
         String at = t.name() + "@" + e;
         for (Transition w : run.transitions()) {
             if (!c.roles.work().contains(w.name())) {
@@ -625,9 +831,22 @@ final class TurnModel {
             return;
         }
         String prefix = "Mon_wrongEnd_" + t.name() + "@" + e + "_";
-        for (String output : c.roles.outputs()) {
-            if (!takes.contains(output)) {
-                monitors.add(monitor(c, prefix + output, t, e, List.of(read(c, output + "@" + e)), EARLY));
+        var resume = c.roles.resume();
+        if (resume != null && resume.waiting().contains(t.name())) {
+            String parked = WorkflowResumes.parked(t.name().substring(WAITING.length())).name();
+            monitors.add(monitor(c, prefix + parked, t, e, List.of(new Arc.Inhibitor<>(c.at(parked, e))), EARLY));
+        } else {
+            for (String output : c.roles.outputs()) {
+                if (!takes.contains(output)) {
+                    monitors.add(monitor(c, prefix + output, t, e, List.of(read(c, output + "@" + e)), EARLY));
+                }
+            }
+            if (resume != null) {
+                for (String p : resume.suspended()) {
+                    if (nodeParked(p)) {
+                        monitors.add(monitor(c, prefix + p, t, e, List.of(read(c, c.at(p, e).name())), EARLY));
+                    }
+                }
             }
         }
         monitors.add(monitor(c, prefix + FAILED, t, e, List.of(read(c, FAILED + "@" + e)), EARLY));
@@ -657,7 +876,7 @@ final class TurnModel {
                 default -> present.add(p);
             }
         }
-        t.reads().forEach(r -> present.add(c.at(r.place().name(), e).name()));
+        t.reads().forEach(r -> present.add(readAt(c, t, r.place().name(), e).name()));
         t.inhibitors().forEach(i -> c.both(i.place().name()).forEach(p -> absent.add(p.name())));
         for (Arc a : extra) {
             switch (a) {

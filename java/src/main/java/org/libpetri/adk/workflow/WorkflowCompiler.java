@@ -117,7 +117,7 @@ import org.libpetri.core.TransitionContext;
  *
  * A destination is {@code wf/S/trigger}, {@code wf/S/incoming/N} for a join
  * (START arrives as {@code __START__}) or {@code wf/edge/N->S} for a budgeted
- * edge. Every terminal run uses {@code useAsOutput}, so its event carries
+ * edge. On the default path every terminal run uses {@code useAsOutput}, so its event carries
  * its output for the workflow node too, as in a native run, and terminal
  * runs run at the same time, as natively; the turn's end gives the
  * workflow node the output of the terminal that has one, as ADK's
@@ -136,7 +136,11 @@ import org.libpetri.core.TransitionContext;
  * ({@code _2}, {@code _3}), as in the Python port. The bookkeeping places and
  * transitions (budgets, unmatched selections, the again places,
  * {@code Wf_NewOutput_T}, the conflict ends, the retry loops) appear only in
- * a graph that needs them.
+ * a graph that needs them. In an opt-in graph a named function node can
+ * park instead of delivering an outcome. A waiting end keeps its work on
+ * the net for a matching {@code wf/resumeIn}. Terminal events do not claim
+ * the workflow's output in this mode; ADK emits it separately at successful
+ * completion (ADR 0014 decision 8).
  */
 @Experimental
 public final class WorkflowCompiler {
@@ -202,13 +206,12 @@ public final class WorkflowCompiler {
         }
     }
 
-    /** A node that asked for input; a compiled workflow cannot wait yet. */
+    /** An input request from a node that is not configured to wait. */
     public static final class NotInterruptibleException extends IllegalStateException {
         private static final long serialVersionUID = 1L;
 
         NotInterruptibleException(String node) {
-            super("Node '" + node + "' asked for input, which a compiled workflow does not "
-                    + "support yet: run it as a native Workflow.");
+            super("Node '" + node + "' asked for input: declare it interruptible or run it as a native Workflow.");
         }
     }
 
@@ -414,11 +417,28 @@ public final class WorkflowCompiler {
      *                                      the compiled net reads (ADR 0014)
      */
     public static CompiledWorkflow compile(Workflow workflow, Map<BackEdge, Integer> budgets) {
+        return compile(workflow, budgets, Set.of());
+    }
+
+    /**
+     * Compiles the workflow with the given budgets and named function nodes allowed to
+     * wait on {@code requestInput}. A resumed node passes its ADK-validated answer
+     * or recorded route on without rerunning its body. Other compile-time
+     * refusals still apply.
+     *
+     * @throws WorkflowTranslationException if a named node is unknown or not a function node,
+     *                                      or the workflow cannot be compiled
+     * @throws IllegalStateException        if this ADK release moved a member
+     *                                      the compiled net reads (ADR 0014)
+     */
+    public static CompiledWorkflow compile(Workflow workflow, Map<BackEdge, Integer> budgets,
+                                           Set<String> interruptibleNodes) {
         ChildRuns.check();
-        Graph graph = plan(workflow, budgets);
+        Graph graph = plan(workflow, budgets, Set.copyOf(interruptibleNodes));
+        if (graph.canPark()) WorkflowResumes.check();
         PetriNet structure = structure(workflow, graph);
         refuseClashes(workflow, graph, structure);
-        return new CompiledWorkflow(workflow, graph.order(), budgets, structure);
+        return new CompiledWorkflow(workflow, graph.order(), budgets, graph.interruptible(), structure);
     }
 
     // -- the graph ------------------------------------------------------------
@@ -433,7 +453,15 @@ public final class WorkflowCompiler {
      */
     record Graph(Map<Node, List<Edge>> out, Map<Node, List<Node>> preds, List<Node> order,
                  List<Node> terminals, Set<Node> repeats, List<List<Node>> unbudgeted,
-                 Map<BackEdge, Integer> budgets) {
+                 Map<BackEdge, Integer> budgets, Set<String> interruptible) {
+
+        boolean canPark() {
+            return !interruptible.isEmpty();
+        }
+
+        boolean canPark(Node node) {
+            return interruptible.contains(node.name());
+        }
 
         List<Edge> edgesOut(Node node) {
             return out.getOrDefault(node, List.of());
@@ -491,7 +519,7 @@ public final class WorkflowCompiler {
     }
 
     /** The graph of {@code workflow}, as compiled: no checks beyond ordering. */
-    static Graph graph(Workflow workflow, Map<BackEdge, Integer> budgets) {
+    static Graph graph(Workflow workflow, Map<BackEdge, Integer> budgets, Set<String> interruptible) {
         List<Edge> edges = workflow.edges();
         var out = new LinkedHashMap<Node, List<Edge>>();
         var preds = new LinkedHashMap<Node, LinkedHashSet<Node>>();
@@ -540,10 +568,10 @@ public final class WorkflowCompiler {
                 .filter(e -> !budgets.containsKey(new BackEdge(e.from().name(), e.to().name()))).toList()));
         var unrepeated = new Graph(Collections.unmodifiableMap(outLists),
                 Collections.unmodifiableMap(predLists), List.copyOf(order), terminals, Set.of(),
-                cycles(unbudgeted), Map.copyOf(budgets));
+                cycles(unbudgeted), Map.copyOf(budgets), interruptible);
         return new Graph(unrepeated.out(), unrepeated.preds(), unrepeated.order(), terminals,
                 Collections.unmodifiableSet(repeats(Start.INSTANCE, unrepeated.out(), e -> true)),
-                unrepeated.unbudgeted(), unrepeated.budgets());
+                unrepeated.unbudgeted(), unrepeated.budgets(), interruptible);
     }
 
     private static void walk(Node node, List<Edge> edges, Map<Node, List<Integer>> outIndex,
@@ -740,7 +768,7 @@ public final class WorkflowCompiler {
 
     // -- refusals -------------------------------------------------------------
 
-    private static Graph plan(Workflow workflow, Map<BackEdge, Integer> budgets) {
+    private static Graph plan(Workflow workflow, Map<BackEdge, Integer> budgets, Set<String> interruptible) {
         var problems = new ArrayList<WorkflowTranslationException.Problem>();
         refuseWorkflowOptions(workflow, problems);
         refuseBudgets(workflow, budgets, problems);
@@ -748,7 +776,11 @@ public final class WorkflowCompiler {
         if (budgets.values().stream().anyMatch(Objects::isNull)) {
             throw new WorkflowTranslationException(workflow.name(), problems);
         }
-        Graph graph = graph(workflow, budgets);
+        Graph graph = graph(workflow, budgets, interruptible);
+        interruptible.stream().sorted().filter(n -> graph.order().stream().noneMatch(node ->
+                node.name().equals(n) && node instanceof FunctionNode<?, ?>))
+                .forEach(n -> problems.add(problem("interruptible", n,
+                        "only a reachable FunctionNode can be declared interruptible")));
         // ADK's validation refuses a routed edge from START, so START fires each of its edges.
         if (graph.edgesOut(Start.INSTANCE).isEmpty()) {
             problems.add(problem("empty", workflow.name(), "no edge leaves START"));
@@ -1024,6 +1056,7 @@ public final class WorkflowCompiler {
         repeatingTerminals(graph).forEach(t -> work.add(newOutput(t.name())));
         rearms(graph).forEach(r -> work.add(r.place()));
         deliveries(graph).forEach(d -> work.add(d.incoming()));
+        WorkflowResumes.addWork(graph, work);
         return List.copyOf(work);
     }
 
@@ -1037,6 +1070,7 @@ public final class WorkflowCompiler {
         var pending = new ArrayList<Place<?>>(joinArrivals(graph));
         pending.addAll(unmatchedPlaces(graph));
         pending.addAll(missingPlaces(graph));
+        WorkflowResumes.addWaiting(graph, pending);
         return List.copyOf(pending);
     }
 
@@ -1136,6 +1170,7 @@ public final class WorkflowCompiler {
         stale.add(FAILED);
         stale.addAll(joinArrivals(graph));
         stale.addAll(missingPlaces(graph));
+        WorkflowResumes.addWaiting(graph, stale);
         var names = new HashSet<String>(taken);
         var drops = new LinkedHashMap<Place<?>, String>();
         for (Place<?> place : stale) {
@@ -1248,6 +1283,7 @@ public final class WorkflowCompiler {
                 .reads(idles)
                 .inhibitors(concat(concat(work, pending), concat(terminals, new Place<?>[] {FAILED})));
         graph.budgets().keySet().forEach(e -> start.inhibitor(spent(e.from(), e.to())));
+        if (graph.canPark()) start.reset(WorkflowResumes.FINISHED);
         net.transition(start.build());
         var dispatch = dispatch(graph, capped);
         for (Node node : runOrder(graph, capped)) {
@@ -1329,6 +1365,7 @@ public final class WorkflowCompiler {
                     doneReads, work, -95));
         }
         net.transition(end(END_EMPTY, List.of(), graph, doneReads, work, -100));
+        if (graph.canPark()) WorkflowResumes.structure(net, graph, doneReads, work);
         // A failed turn runs nothing more, so it does not wait for its joins.
         net.transition(Transition.builder(END_FAILED)
                 .inputs(Arc.In.one(TURN_ACTIVE), Arc.In.atLeast(1, FAILED))
@@ -1370,17 +1407,17 @@ public final class WorkflowCompiler {
         // Python port numbers a drop's name against every earlier transition.
         var taken = new HashSet<String>();
         net.build().transitions().forEach(t -> taken.add(t.name()));
-        staleDrops(graph, taken).forEach((place, name) -> net.transition(Transition.builder(name)
-                .inputs(Arc.In.atLeast(1, place))
-                .read(AdkColours.TURN_PERMIT)
-                .priority(30)
-                .build()));
-        net.transition(Transition.builder(DROP_ABORT)
-                .inputs(Arc.In.one(AdkColours.TURN_ABORT))
-                .read(AdkColours.TURN_PERMIT)
-                .inhibitor(INPUT)
-                .priority(30)
-                .build());
+        Set<String> retained = WorkflowResumes.retained(graph);
+        staleDrops(graph, taken).forEach((place, name) -> {
+            var drop = Transition.builder(name).inputs(Arc.In.atLeast(1, place))
+                    .read(AdkColours.TURN_PERMIT).priority(30);
+            if (retained.contains(place.name())) drop.inhibitor(WorkflowResumes.PARKED);
+            net.transition(drop.build());
+        });
+        var dropAbort = Transition.builder(DROP_ABORT).inputs(Arc.In.one(AdkColours.TURN_ABORT))
+                .read(AdkColours.TURN_PERMIT).inhibitor(INPUT).priority(30);
+        if (graph.canPark()) dropAbort.inhibitor(WorkflowResumes.INPUT);
+        net.transition(dropAbort.build());
     }
 
     /** A turn end once no work is left, the terminals in {@code outputs} with an output and no other. */
@@ -1389,14 +1426,17 @@ public final class WorkflowCompiler {
         var inputs = new ArrayList<Arc.In>(List.of(Arc.In.one(TURN_ACTIVE)));
         outputs.forEach(t -> inputs.add(Arc.In.one(terminal(t.name()))));
         Place<?>[] others = terminalPlaces(graph.terminals().stream().filter(t -> !outputs.contains(t)).toList());
-        return Transition.builder(name)
+        var end = Transition.builder(name)
                 .inputs(inputs.toArray(Arc.In[]::new))
-                .outputs(Arc.Out.and(AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT))
+                .outputs(graph.canPark() && name.equals(END_EMPTY)
+                        ? Arc.Out.and(AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT, WorkflowResumes.FINISHED)
+                        : Arc.Out.and(AdkColours.EVENT_OUT, AdkColours.TURN_PERMIT))
                 .reads(endReads)
                 .inhibitors(concat(concat(work, others), new Place<?>[] {FAILED}))
                 .inhibitor(AdkColours.TURN_ABORT)
-                .priority(priority)
-                .build();
+                .priority(priority);
+        graph.order().stream().filter(graph::canPark).forEach(n -> end.inhibitor(WorkflowResumes.parked(n.name())));
+        return end.build();
     }
 
     /**
@@ -1470,9 +1510,11 @@ public final class WorkflowCompiler {
         if (!kept.isEmpty()) {
             run.reads(keptPlaces(node, kept).toArray(Place<?>[]::new));
         }
-        if (!dispatch.isEmpty()) {
-            run.read(QUIET);
-            dispatch.forEach(run::inhibitor);
+        boolean pausesWithQueuedInput = graph.canPark(node) && graph.repeats().contains(node);
+        if (!dispatch.isEmpty() || pausesWithQueuedInput) run.read(QUIET);
+        dispatch.forEach(run::inhibitor);
+        if (pausesWithQueuedInput) {
+            run.inhibitors(WorkflowResumes.parking(n), WorkflowResumes.parked(n), WorkflowResumes.ready(n));
         }
         return run.build();
     }
@@ -1554,7 +1596,7 @@ public final class WorkflowCompiler {
     }
 
     /** Where a terminal run's output goes: its own place, or {@link #newOutput} if it may run again. */
-    private static Place<NodeOutput> outputPlace(Node terminal, Graph graph) {
+    static Place<NodeOutput> outputPlace(Node terminal, Graph graph) {
         return graph.repeats().contains(terminal) ? newOutput(terminal.name()) : terminal(terminal.name());
     }
 
@@ -1581,6 +1623,9 @@ public final class WorkflowCompiler {
             }
         }
         retries.forEach(r -> branches.add(Arc.Out.and(r)));
+        if (graph.canPark(node)) {
+            branches.add(Arc.Out.and(concat(all, new Place<?>[] {WorkflowResumes.parking(node.name())})));
+        }
         branches.add(Arc.Out.and(cancelled(node.name())));
         branches.add(Arc.Out.and(concat(all, new Place<?>[] {FAILED})));
         return branches;
@@ -1697,6 +1742,7 @@ public final class WorkflowCompiler {
         ends.add(END_FAILED);
         var others = new HashSet<>(Set.of(START, ABORT_TURN, DROP_ABORT));
         graph.budgets().keySet().forEach(e -> others.add(refund(e)));
+        TurnModel.Resume resume = WorkflowResumes.roles(graph, work, ends, others);
         addDropExits(structure, work, ends, exits, others);
         var spanning = new LinkedHashSet<String>(List.of(AdkColours.TURN_PERMIT.name(),
                 AdkColours.EVENT_OUT.name(), QUIET.name(), CONCURRENCY.name()));
@@ -1705,6 +1751,7 @@ public final class WorkflowCompiler {
             spanning.add(budget(e.from(), e.to()).name());
             spanning.add(spent(e.from(), e.to()).name());
         });
+        if (graph.canPark()) spanning.add(WorkflowResumes.FINISHED.name());
         var outputs = new LinkedHashSet<String>();
         graph.terminals().forEach(t -> outputs.add(terminal(t.name()).name()));
         // The graph, not the arcs under test, specifies what a join and an
@@ -1719,7 +1766,7 @@ public final class WorkflowCompiler {
         graph.budgets().keySet().forEach(e -> refunds.put(refund(e), spent(e.from(), e.to()).name()));
         return new TurnModel.Roles(work, ends, exits, spanning, outputs, START, ABORT_TURN, joins, exhaustion,
                 refunds, transfers(graph, capped, folded), queues(graph),
-                dispatch(graph, capped).stream().map(Place::name).toList());
+                dispatch(graph, capped).stream().map(Place::name).toList(), resume);
     }
 
     /**
@@ -1759,7 +1806,8 @@ public final class WorkflowCompiler {
             flows.put(refund(e), flow(Set.of(debit, permit), credit, permit));
         }
         String event = AdkColours.EVENT_OUT.name();
-        flows.put(END_EMPTY, flow(Set.of(active), event, permit));
+        flows.put(END_EMPTY, graph.canPark() ? flow(Set.of(active), event, permit, WorkflowResumes.FINISHED.name())
+                : flow(Set.of(active), event, permit));
         flows.put(END_FAILED, flow(Set.of(active, "*" + FAILED.name()), event, permit));
         graph.terminals().forEach(t -> flows.put(endOutput(t.name()),
                 flow(Set.of(active, terminal(t.name()).name()), event, permit)));
@@ -1769,6 +1817,7 @@ public final class WorkflowCompiler {
             flows.put(endConflict(subset.stream().map(Node::name).toList()), flow(inputs, event, permit));
         }
         flows.put(ABORT_TURN, flow(Set.of(AdkColours.TURN_ABORT.name(), active), permit));
+        WorkflowResumes.transfers(graph, flows);
         staleDrops(graph, flows.keySet()).forEach((p, n) -> flows.put(n, flow(Set.of("*" + p.name()))));
         flows.put(DROP_ABORT, flow(Set.of(AdkColours.TURN_ABORT.name())));
         return flows;
@@ -1788,7 +1837,7 @@ public final class WorkflowCompiler {
         }
     }
 
-    private static TurnModel.Flow flow(Set<String> takes, String... gives) {
+    static TurnModel.Flow flow(Set<String> takes, String... gives) {
         return new TurnModel.Flow(takes, Set.of(Set.of(gives)));
     }
 
@@ -1844,6 +1893,7 @@ public final class WorkflowCompiler {
             }
         }
         outcomes.add(with(back, FAILED.name()));
+        if (graph.canPark(node)) outcomes.add(with(back, WorkflowResumes.parking(node.name()).name()));
         outcomes.add(Set.of(cancelled(node.name()).name()));
         return outcomes;
     }
@@ -1869,6 +1919,8 @@ public final class WorkflowCompiler {
         againPlaces(graph).keySet().forEach(p -> queues.add(p.name()));
         repeatingTerminals(graph).forEach(t -> queues.add(newOutput(t.name()).name()));
         unmatchedPlaces(graph).forEach(p -> queues.add(p.name()));
+        graph.order().stream().filter(graph::canPark).filter(graph.repeats()::contains)
+                .forEach(n -> queues.add(WorkflowResumes.deferred(n.name()).name()));
         return queues;
     }
 
@@ -1969,7 +2021,8 @@ public final class WorkflowCompiler {
             actions.put(endOutput(t.name()), ctx -> {
                 // The workflow node's output, as ADK's Scheduler.finalizeRun gives a workflow its own.
                 NodeOutput out = ctx.input(terminal(t.name()));
-                scope.output(out.output(), out.carried());
+                if (graph.canPark()) scope.complete(out.output());
+                else scope.output(out.output(), out.carried());
                 return end(name).execute(ctx);
             });
         }
@@ -1985,6 +2038,7 @@ public final class WorkflowCompiler {
         }
         actions.put(END_EMPTY, ctx -> {
             scope.output(null, false);
+            if (graph.canPark()) ctx.output(WorkflowResumes.FINISHED, WorkflowResumes.Origin.of(scope.context()));
             return end(name).execute(ctx);
         });
         actions.put(END_FAILED, ctx -> {
@@ -1994,6 +2048,7 @@ public final class WorkflowCompiler {
             scope.output(null, false);
             return end(name).execute(ctx);
         });
+        WorkflowResumes.actions(graph, scope, end(name), actions);
         abortActions(structure, scope, actions);
         return SubnetActions.bindComposed(structure, actions);
     }
@@ -2130,7 +2185,9 @@ public final class WorkflowCompiler {
     private static TransitionAction run(Node node, Graph graph, boolean capped, TurnScope scope,
                                         boolean again) {
         String name = node.name();
-        boolean isTerminal = graph.terminals().contains(node);
+        // A candidate terminal must not put an output on the workflow's path until it finishes.
+        // Otherwise ADK can replay that output instead of reentering a waiting workflow on its last answer.
+        boolean useAsOutput = !graph.canPark() && graph.terminals().contains(node);
         int attempts = NodeAttempts.attempts(node);
         List<Place<Void>> back = giveBack(node, graph, capped);
         return ctx -> {
@@ -2147,8 +2204,8 @@ public final class WorkflowCompiler {
                 turn = scope.context();
                 trigger = retried != null ? retried.trigger()
                         : node.requiresAllPredecessors() ? null : ctx.input(trigger(name));
-                call = trigger != null ? call(trigger, isTerminal)
-                        : joinCall(ctx, node, graph, isTerminal, turn, runs);
+                call = trigger != null ? call(trigger, useAsOutput)
+                        : joinCall(ctx, node, graph, useAsOutput, turn, runs);
                 attemptNode = attempts == 1 ? node
                         : NodeAttempts.attempt((FunctionNode<?, ?>) node, attempt, runs);
             } catch (RuntimeException refused) {
@@ -2160,12 +2217,12 @@ public final class WorkflowCompiler {
                 });
                 return run.done();
             }
-            Object outputLock = isTerminal ? runs.outputLock() : null;
+            Object outputLock = useAsOutput ? runs.outputLock() : null;
             boolean started = run.start(() -> {
                 String runId = retried != null ? retried.runId() : ChildRuns.reserve(turn, name);
                 return ChildRuns.run(turn, attemptNode, call.input(), call.config(), runId, outputLock)
                         .subscribe(
-                                result -> run.end(() -> sendOn(ctx, node, graph, back, runs, result)),
+                                result -> completeRun(ctx, node, graph, back, runs, run, result),
                                 error -> settle(run, name, error,
                                         () -> attempt < attempts && NodeAttempts.retries(node, error,
                                                 ChildRuns.path(turn, name, runId), attempt),
@@ -2180,6 +2237,23 @@ public final class WorkflowCompiler {
             }
             return run.done();
         };
+    }
+
+    private static void completeRun(TransitionContext ctx, Node node, Graph graph, List<Place<Void>> back,
+                                    TurnRuns runs, TurnRuns.Run run, ChildRuns.Result result) {
+        if (result.interrupts().isEmpty()) {
+            run.end(() -> sendOn(ctx, node, graph, back, runs, result));
+        } else if (graph.canPark(node)) {
+            run.end(() -> {
+                output(ctx, back);
+                ctx.output(WorkflowResumes.parking(node.name()), new WorkflowResumes.Wait(result));
+            });
+        } else {
+            run.fail(() -> {
+                output(ctx, back);
+                ctx.output(FAILED, new WorkflowFailure(node.name(), new NotInterruptibleException(node.name())));
+            });
+        }
     }
 
     /**
@@ -2217,8 +2291,8 @@ public final class WorkflowCompiler {
      * successor the selection fires, carrying the output (or no input) as
      * ADK's scheduler passes it, or {@code wf/N/unmatched} when it fires none.
      */
-    private static void sendOn(TransitionContext ctx, Node node, Graph graph, List<Place<Void>> back,
-                               TurnRuns runs, ChildRuns.Result result) {
+    static void sendOn(TransitionContext ctx, Node node, Graph graph, List<Place<Void>> back,
+                       TurnRuns runs, ChildRuns.Result result) {
         String name = node.name();
         if (result.output() != null && graph.feedsAJoin(node)) {
             runs.recordOutput(name, result.output());
@@ -2239,6 +2313,15 @@ public final class WorkflowCompiler {
         }
         var token = new WfToken(result.output(), result.branch(), fired.size() > 1);
         dests.forEach(place -> ctx.output(place, token));
+    }
+
+    /** A resumed node passes on its answer or replays its recorded route. */
+    static Set<Set<Place<?>>> resumeDestinations(Node node, Graph graph) {
+        var places = new LinkedHashSet<Set<Place<?>>>();
+        for (var destination : reachable(graph.edgesOut(node), graph)) {
+            places.add(destination.isEmpty() ? Set.of(unmatched(node.name())) : destination);
+        }
+        return places;
     }
 
     private static Throwable failure(String node, Throwable error) {

@@ -8,6 +8,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import org.libpetri.adk.Experimental;
 import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.core.PetriNet;
@@ -24,12 +25,13 @@ import org.libpetri.core.Token;
  *                  depth-first back edges (Kahn's, from START, successors in
  *                  edge order whether or not the edge is budgeted)
  * @param budgets   the traversals each budgeted edge allows per turn (ADR 0007)
+ * @param interruptibleNodes function nodes that may pause on {@code requestInput}
  * @param structure the net, every transition a passthrough, its retry loops
  *                  included (only the independent-arrival bounds fold them away)
  */
 @Experimental
 public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge, Integer> budgets,
-                               PetriNet structure) {
+                               Set<String> interruptibleNodes, PetriNet structure) {
 
     /** An edge by its nodes' names, as {@code backEdgeBudget} names it. */
     public record BackEdge(String from, String to) {
@@ -48,12 +50,19 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
         Objects.requireNonNull(workflow, "workflow");
         nodes = List.copyOf(nodes);
         budgets = Collections.unmodifiableMap(new LinkedHashMap<>(budgets));
+        interruptibleNodes = Set.copyOf(interruptibleNodes);
         Objects.requireNonNull(structure, "structure");
     }
 
-    /** A workflow compiled without back-edge budgets. */
+    /** A workflow compiled without interruption support. */
+    public CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge, Integer> budgets,
+                            PetriNet structure) {
+        this(workflow, nodes, budgets, Set.of(), structure);
+    }
+
+    /** A workflow compiled without back-edge budgets or interruption support. */
     public CompiledWorkflow(Workflow workflow, List<Node> nodes, PetriNet structure) {
-        this(workflow, nodes, Map.of(), structure);
+        this(workflow, nodes, Map.of(), Set.of(), structure);
     }
 
     /** The nodes with no edge out, whose output is the workflow's, in order. */
@@ -109,10 +118,11 @@ public record CompiledWorkflow(Workflow workflow, List<Node> nodes, Map<BackEdge
         if (workflow.maxConcurrency().isPresent()) {
             sinks.add(WorkflowCompiler.CONCURRENCY);
         }
+        if (!interruptibleNodes.isEmpty()) sinks.add(WorkflowResumes.FINISHED);
         return List.copyOf(sinks);
     }
 
     WorkflowCompiler.Graph graph() {
-        return WorkflowCompiler.graph(workflow, budgets);
+        return WorkflowCompiler.graph(workflow, budgets, interruptibleNodes);
     }
 }

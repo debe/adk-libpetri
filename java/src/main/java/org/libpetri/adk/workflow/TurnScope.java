@@ -65,6 +65,11 @@ final class TurnScope {
         }
     }
 
+    /** Gives a terminal candidate to ADK only at the successful end of an interruptible workflow. */
+    void complete(Object output) {
+        context().requireNodeState().produceOutput(output);
+    }
+
     /**
      * Ends the turn: its failure, once, and the turn's context and runs let
      * go, so a session's long-lived net does not hold the last invocation or

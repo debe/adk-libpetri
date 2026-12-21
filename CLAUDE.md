@@ -19,7 +19,8 @@ The repo follows libpetri's multi-language layout: `java/` and `python/`
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
 an ADK 2 graph `Workflow` into a net; Java compiles graphs of function nodes
 and `JoinNode`s with routes, several terminals, cycles, a node's retries
-and timeout, and the abort family so far (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
+and timeout, the abort family, and opt-in pass-through `requestInput`
+(`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
 fixtures both ports golden-check live in `spec/`.
 
 ## Build and test commands
@@ -74,8 +75,9 @@ golden-checks: change a stock subnet in both ports, regenerate, commit.
 turn models Java derives from it (`TurnModel`, the write also removes a gone
 shape's file); Python's `tests/workflow/test_turn_model_fixtures.py` derives
 them again from the same run net (`workflow/turn_model.py`, its own in-flight
-split) and must match arc for arc: change the turn model in both ports,
-regenerate, commit.
+split) and must match arc for arc: change shared behavior in both ports,
+regenerate, commit. Java's opt-in resume topology has its own probe,
+`WorkflowResumeTopologyTest`, outside these non-resumable fixtures.
 
 ### Diagrams (`docs/diagrams/`)
 
@@ -114,10 +116,10 @@ which no test pins: `ParallelAgent.runAsyncImpl` is
 is a non-volatile field read only in `BaseAgent` and `BaseLlmFlow`; and
 `Functions` uses `concatMapEager`/`concatMapMaybe` and never reads
 `endInvocation`. Update the README's "ADK 2.0.0" mentions with them. The
-reflective members `ChildRuns` and `NodeAttempts` read (ADR 0014 decision
-7; `NodeAttempts`' only for a workflow with a node that retries) are
-pinned by `AdkSeamsTest`; if a new ADK offers a public seam for a child
-run's routes, attempts or output, move to it and drop the reflection.
+reflective members `ChildRuns`, `NodeAttempts` and `WorkflowResumes`
+read (ADR 0014 decisions 7 and 8) are exercised by `AdkSeamsTest` and
+`PetriWorkflowResumeTest`; if a new ADK offers a public seam for child
+runs, attempts, output or resume, move to it and drop the reflection.
 
 ## Architecture
 
@@ -171,21 +173,24 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   checkpoints) and `SessionKey`.
 - **`workflow/`** (`@Experimental`, graphs of function nodes and
   `JoinNode`s with routes, several terminals, cycles, a node's retries
-  as a loop in the net, and Python's abort family; accepted aborts drop
-  pending retries without waiting out their backoffs, ADR 0014):
+  as a loop in the net, Python's abort family, and opt-in pass-through
+  `requestInput`; accepted aborts drop pending retries without waiting out
+  their backoffs, ADR 0014):
   `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
   compiler's names; every other construct refused with a
   `WorkflowTranslationException` naming it), `CompiledWorkflow` (with its
   back-edge budgets and `unbudgetedCycles()`), `PetriWorkflow` (a
-  `NetNodeBase` that runs the net as an ADK node, plus `verify(k)` and
-  `Builder.backEdgeBudget`), `LoopBudgetExhaustedException`, and the
+  `NetNodeBase` that runs the net as an ADK node, plus `verify(k)`,
+  `Builder.backEdgeBudget` and `Builder.interruptible`),
+  `LoopBudgetExhaustedException`, and the
   package-private `TurnModel` (the turn model the turn claims of
   `verify(k)` are proved on: the run net with each turn-scoped place and
-  transition copied per epoch, a client that sends inputs and aborts as
-  `NetNodeBase` does, libpetri's in-flight split and single-use monitors;
-  `WorkflowTopologyProbeTest` requires one violating witness per normalized
-  compiler rule at `k=2`, covering transitions, inputs, outputs including
-  XOR alternatives, reads, inhibitors and resets), `TurnScope`, `TurnRuns`
+  transition copied per epoch, a client that sends inputs, aborts and
+  opt-in resumes as `NetNodeBase` does, libpetri's in-flight split and
+  single-use monitors; `WorkflowTopologyProbeTest` and
+  `WorkflowResumeTopologyTest` together require one violating witness per
+  normalized compiler rule at `k=2`, covering transitions, inputs, outputs
+  including XOR alternatives, reads, inhibitors and resets), `TurnScope`, `TurnRuns`
   (one turn's runs in flight and whether it is failing or aborted),
   `ChildRuns` (a child run's id,
   branch and routes, each terminal's claim of the caller's output and the
@@ -193,8 +198,9 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   (a node's attempts: ADK's retry decision and delay, the attempt count and
   the child runs carried between attempts, a carry no compiled workflow
   reaches while rerun-on-resume nodes are refused), both reading ADK's classes
-  through reflection, through one resolver (`AdkMembers`, which checks each
-  member's types), until ADK has a public seam, ADR 0014 decision 7).
+  through reflection, and `WorkflowResumes` (the park, resume and unclaimed
+  phases and ADK's per-child recovered answers), all through `AdkMembers`,
+  which checks member types (ADR 0014 decisions 7 and 8).
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
   Which property is proved on which net is listed in

@@ -81,6 +81,14 @@ final class TurnRuns {
         return outputs.get(node);
     }
 
+    Map<String, Object> savedOutputs() {
+        return Map.copyOf(outputs);
+    }
+
+    void restoreOutputs(Map<String, Object> previous) {
+        outputs.putAll(previous);
+    }
+
     /**
      * Records {@code state} as the latest attempt of the run at
      * {@code path}, and returns the attempt before it, if any: a retried

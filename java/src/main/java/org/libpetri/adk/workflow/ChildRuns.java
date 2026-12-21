@@ -17,6 +17,7 @@ import java.lang.reflect.Modifier;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.annotation.Nullable;
@@ -63,7 +64,12 @@ final class ChildRuns {
      * replayed from an earlier attempt of the caller).
      */
     record Result(@Nullable Object output, String runId, @Nullable String branch,
-                  Optional<ImmutableList<Route>> routes, boolean carried) {}
+                  Optional<ImmutableList<Route>> routes, boolean carried, Set<String> interrupts) {
+        Result(@Nullable Object output, String runId, @Nullable String branch,
+               Optional<ImmutableList<Route>> routes, boolean carried) {
+            this(output, runId, branch, routes, carried, Set.of());
+        }
+    }
 
     private static final Seams SEAMS = Seams.resolve();
 
@@ -147,8 +153,20 @@ final class ChildRuns {
                         return new Result(output.orElse(null), runId,
                                 ran.invocationContext().branch().orElse(null), state.selectedRoutes(),
                                 output.isPresent() && SEAMS.outputEmitted(state));
-                    });
+                    })
+                    .onErrorResumeNext(error -> NodeRunner.isWaitSignal(error)
+                            ? waiting(parentState, node.name(), runId, error) : Single.error(error));
         });
+    }
+
+    /** A requestInput wait is a finished, retained ADK run with interrupt IDs and no outcome. */
+    private static Single<Result> waiting(NodeExecutionState parent, String name, String id, Throwable error) {
+        Context ran = SEAMS.finished(parent, name, id);
+        if (ran == null || ran.requireNodeState().interruptIds().isEmpty()) {
+            return Single.error(error);
+        }
+        return Single.just(new Result(null, id, ran.invocationContext().branch().orElse(null), Optional.empty(),
+                false, ran.requireNodeState().interruptIds()));
     }
 
     /**

@@ -41,8 +41,8 @@ tokens in `wf/budget/a->b` and none in `wf/spent/a->b`:
   cannot start until every refund has landed.
 
 Start, end and abort do not reset either credit place. Remaining and spent
-credits may rest between turns. A Python run that waits on `RequestInput`
-keeps its remaining allowance when resumed, since a resume is not a fresh
+credits may rest between turns. A run that waits on `RequestInput` keeps
+its remaining allowance when resumed, since a resume is not a fresh
 input. Budgets are opt-in per edge; an unbudgeted cycle can still compile
 and can run indefinitely.
 
@@ -60,8 +60,8 @@ loop it bounds.
   Spent credits also mean the runner no longer rests at its initial marking,
   which matters for [Python's idle sweep](../guarantees.md#session-lifetime).
 - The verifier found that an end could fire while bookkeeping still held a
-  token in flight. Live bookkeeping (including budgeted edges and Python's
-  resume match) holds `wf/quiet`, which ends and abort read. Neither port's
+  token in flight. Live bookkeeping (including budgeted edges and resume
+  matching) holds `wf/quiet`, which the graph's ends and abort read. Neither port's
   retry backoff takes `wf/quiet`: it already holds the node's idle token to
   block ordinary ends, and sharing `wf/quiet` could restart its backoff
   clock (libpetri TIME-012). An accepted abort can drop the pending retry

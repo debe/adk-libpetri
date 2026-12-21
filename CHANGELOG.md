@@ -53,6 +53,14 @@ existed.
   cap, new runs wait for edge and join deliveries to finish before competing
   for permits. Ties follow static order (DEFAULT last), which can differ
   from ADK's queue when routes or repeated triggers change the order.
+  A named function node can park on `requestInput` (`Builder.interruptible`).
+  Under stock ADK, answering its function call continues the same invocation
+  without rerunning the body. The live session net keeps partial joins,
+  terminal candidates and remaining edge credits through the wait. The
+  workflow's own output appears only at successful completion. A fresh
+  input supersedes a wait; an aborted claimed resume cannot be restarted
+  by replying again. An undeclared request fails the turn. App-level ADK
+  resumability remains unsupported.
   Every other construct is refused with a `WorkflowTranslationException`
   naming it: any node that is not a `FunctionNode` or `JoinNode` (agent
   nodes, nested workflows, a custom node that requires all predecessors),
@@ -79,8 +87,8 @@ existed.
   child node), one long-lived net per session, and gives the native run's
   events, branches and run ids included; the first failure cancels the node
   runs in flight and starts no other, as ADK's scheduler does. `verify(k)`
-  checks base safety bounds with independent inputs and aborts on the
-  retry-folded net. The turn model keeps retries and sequences the client:
+  checks base safety bounds with independent inputs, aborts and opt-in
+  resumes on the retry-folded net. The turn model keeps retries and sequences the client:
   it checks that turns stay separate, aborts reach only their own turns,
   live work is not lost or started too late, the right end fires when
   ready, resources stay bounded, and each firing consumes its prerequisites
@@ -89,7 +97,8 @@ existed.
   termination. `WorkflowTopologyProbeTest` requires one violating witness
   per normalized compiler rule at `k=2`, covering transitions, inputs,
   outputs (including XOR alternatives), reads, inhibitors and resets.
-  Python derives matching turn models from the Java fixture run nets.
+  Python derives matching turn models from the shared Java fixture run nets.
+  Java's resume topology has its own `WorkflowResumeTopologyTest`.
   ADK Java 2.0 has no public API for a
   child run's id, branch or routes, a second output delegation, a node's
   attempts or its retry decision, so the package-private `ChildRuns` and
@@ -98,8 +107,9 @@ existed.
   reflection, for now, through one resolver (`AdkMembers`) that checks
   each member's types (ADR 0014 decision 7, pinned by `AdkSeamsTest`);
   `compile` fails naming the member if an ADK release moves one or
-  changes its type (the retry members only for a workflow with a node
-  that retries). Three other event differences: an input a node's port
+  changes its type (retry members are checked only for a graph with a
+  retrying node; `WorkflowResumes`'s reply seams only for an interruptible
+  graph). Three other event differences: an input a node's port
   rejects records its error event
   at the workflow's path (under a retry the net retries it silently: an
   attempt it retries leaves no event, and a turn the rejection fails sends
@@ -119,7 +129,7 @@ existed.
   backoffs, and the nodes after it, run after the session ended), as
   `PetriAgent`'s close does. After an accepted abort, it still drains
   cleanup but does not wait out the cancelled backoff. A close already
-  draining can refuse the signal. A resume by
+  draining can refuse the signal. Without opt-in, a resume by
   invocation id of an invocation in which the node already ran
   (its session holds the node's events from it: a failed turn, or a finished
   one with no output) is refused on every attempt in that call; reruns
@@ -128,9 +138,10 @@ existed.
   `InMemorySessionService` does). ADK runs the net's nodes as dynamic
   children, which it replays by other rules than its scheduler's, so such a
   resume would differ from the native one (a node that sent an event and
-  left no output ran again, and a join's input could change). A run with
-  resume inputs (answering an earlier turn's input request) and an app with
-  a `ResumabilityConfig` are refused too. A transition failure, during a
+  left no output ran again, and a join's input could change). The opt-in
+  resumes only the matching live continuation or acknowledges its last
+  successful empty completion; it does not replay a failed graph from
+  session history. A transition failure, during a
   turn or between turns, discards the session's net and fails the turn open
   when it comes; the next turn runs on a new net. `runner/NetNodeBase` holds
   the turn logic (turn gate, end marker, the abort of a disposed turn,

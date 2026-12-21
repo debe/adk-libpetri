@@ -33,7 +33,7 @@ exemplars). Anything outside this list can change freely without affecting us:
   `scheduler()` and `session().immutableEvents()`),
   `LlmAgent` (demos only)
 - `com.google.adk.events`: `Event` (since 2.0 also `invocationId()` and
-  `nodeInfo()`, which the resume refusal reads), `EventActions`
+  `nodeInfo()`, which classify an invocation-id resume), `EventActions`
 - `com.google.adk.flows.llmflows`: `FileUris` (`filterCallerContent`, in
   `CallerContent`)
 - `com.google.adk.models`: `BaseLlm`, `BaseLlmConnection`, `LlmRequest`,
@@ -52,7 +52,7 @@ exemplars). Anything outside this list can change freely without affecting us:
   `Workflow`, `Edge`, `Start`, `FunctionNode`, `JoinNode`, `NodeConfig`,
   `RunNodeConfig`, `Route`, `NodeRunner`, `NodeExecutionState` (with
   `nodePath()`), `NodeInfo` (with `path()`, whose `parent/name@runId`
-  format the resume refusal's prefix match assumes), and since slice 4
+  format the invocation-id resume classifier assumes), and since slice 4
   `DynamicNodeFailedException` (`errorNodePath()`, `error()`),
   `RetryConfig`, `NodeBody`, `NodeInputValidationException` (the net
   retries it because it is not a `WorkflowConfigurationException`, which
@@ -60,8 +60,8 @@ exemplars). Anything outside this list can change freely without affecting us:
   tests only: `FunctionNodes`, `RequestInput`. `ResumeScan`, `Scheduler`, `Graph` and `GraphValidation`
   are not imported, but ADR 0014's finished-turn resume difference, its
   enclosing-retry difference and its refusal of a resume by invocation id
-  rest on them, and so does slice 3's compiler: its route firing mirrors
-  `Graph.nodesTriggeredBy` (unconditional edges, matched routes, DEFAULT
+  without opt-in rest on them. So does slice 3's compiler: its route firing
+  mirrors `Graph.nodesTriggeredBy` (unconditional edges, matched routes, DEFAULT
   only when none matched), its again places and refusals rely on
   `GraphValidation` (no routed edge from START, a second edge on a pair
   only with disjoint routes, DEFAULT alone), a join's input mirrors
@@ -85,7 +85,12 @@ exemplars). Anything outside this list can change freely without affecting us:
   `NodeRunner` being the only reader of `NodeConfig.retryConfig()`
   (children do not inherit a workflow's policy). Non-public members of
   `NodeRunner`, `NodeExecutionState`, `FunctionNode` and `RetryConfig` are
-  read through reflection (ADR 0014 decision 7, `AdkSeamsTest`).
+  read through reflection (ADR 0014 decision 7, `AdkSeamsTest`). Slice 6
+  also uses ADK's recovered child replies through `WorkflowResumes`:
+  `Runner` resolves and persists function responses in the original
+  invocation, `ResumeScan` validates and groups replies by owning child,
+  and `NodeRunner` reenters a waiting workflow if no event already claimed
+  its output (ADR 0014 decision 8, `PetriWorkflowResumeTest`).
 - `com.google.genai`: `Client`, `AsyncSession`, `ResponseStream`, plus
   `types.{Content, Part, FunctionCall, FunctionResponse, LiveServerMessage,
   LiveServerContent, VoiceActivity, Blob, ...}`
@@ -250,7 +255,13 @@ Cheap, ordered, and stops early when nothing on our surface moved.
    `isDelegatedToANode()`, the private `FunctionNode.body`, the private
    final `NodeExecutionState.attemptCount`, `childRunCounts` and
    `childRuns`, and the package-private `RetryConfig.shouldRetry(Exception,
-   int)` and `delayFor(int, Random)`. For the output state, re-read what
+   int)` and `delayFor(int, Random)`. For an interruptible graph, also
+   check `NodeExecutionState.addInterruptIds(Collection)`,
+   `recoveredChildren(InvocationContext)` (keys are `name@runId`), and
+   `ResumeScan.RecoveredNode.resolvedResponses` and `route`. Check that
+   `childRunCounts` still allocates the next new run after a resume and
+   that a null resolved answer has a key (decision 8).
+   For the output state, re-read what
    the claim relies on: `claimOutputDelegation` accepts only `NO_OUTPUT`,
    only a failure calls `releaseOutputDelegation`, and
    `adoptReplayedOutput` needs `DELEGATED_OUTPUT`; and that ADK writes

@@ -1,21 +1,23 @@
 # ADR 0014: Java node architecture, a compiled linear Workflow first
 
-- **Status:** Accepted (slice 5: the abort family; slice 4: node retries
-  in the net, and terminal runs at the same time; slice 3
+- **Status:** Accepted (slice 6: opt-in request input and resume; slice 5:
+  the abort family; slice 4: node retries in the net and concurrent
+  terminal runs; slice 3
   routes, several terminals and cycles; slice 2 compiled route-free DAGs,
   the tracer slice linear graphs)
 - **Date:** 2026-12-15, updated 2026-12-16 (fan-out, joins,
   `maxConcurrency`, and a reflective read of a child's run, decision 7;
   then routes, several terminals, cycles and back-edge budgets; then node
-  retries and timeouts), 2026-12-17 (the abort family)
+  retries and timeouts), 2026-12-17 (the abort family), 2026-12-18
+  (opt-in request input and resume)
 - **Scope:** Java, unreleased, on google-adk 2.0.0
   ([ADR 0013](0013-adk-java-2.0.md)) and libpetri 11.1.0. Adds
   `runner/NetNodeBase` and the package `workflow/` (`WorkflowCompiler`,
   `CompiledWorkflow`, `PetriWorkflow`, `WorkflowTranslationException`,
   `LoopBudgetExhaustedException`),
   all `@Experimental`, plus the package-private `TurnScope`, `TurnRuns`,
-  `ChildRuns`, `NodeAttempts` and `AdkMembers` (the one resolver of the
-  reflected members), and in `runner/` the package-private `TurnSignals`
+  `ChildRuns`, `NodeAttempts`, `WorkflowResumes` and `AdkMembers` (the one
+  resolver of the reflected members), and in `runner/` the package-private `TurnSignals`
   (the abort signalling `PetriAgent` and `NetNodeBase` share). Slice 5 also
   updates compiled-workflow topology and proofs in Python. `PetriAgent`'s
   public API and turn semantics are unchanged.
@@ -110,8 +112,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    session at a time, across `Runner`s too. It sets `eventAuthor(name())`,
    binds the scope to the turn's node `Context`, injects the node input on
    `userIn`, and completes or fails once the net's end marker arrives on
-   `eventOut`. The node's `Flowable` emits no item: a terminal node runs
-   with `useAsOutput`, so ADK carries the output on that node's own event.
+   `eventOut`. The node's `Flowable` emits no item: ADK carries the output
+   on the terminal's own event by default, or on the completed workflow's
+   event on an opt-in graph (decision 8).
    A node's `DynamicNodeFailedException` is rethrown unchanged, so ADK
    records one error event, as natively. The node input goes in wrapped
    (`WfToken`), so a null input, which ADK hands a node after a predecessor
@@ -179,14 +182,14 @@ delegates its output once per run; `Runner.close()` walks only agents and
    runner under one lock, so it either fails as on a closed session or
    installs a runner the hook then ends. A subclass's net must not fire
    before its first input: its failures are watched from when `newRunner`
-   returns. `PetriWorkflow`'s net fires nothing before `Wf_Start` takes an
-   input. A turn waiting at the gate when `close(key)` closes
-   the session fails, and starts no net.
-   Three cases are refused at the turn (`UnsupportedOperationException`),
-   since the net does not take part in ADK's resume protocol yet: an app
-   with a `ResumabilityConfig`; a rerun with resume inputs (answering an
-   earlier turn's input request, which ADK 2.0 allows for a node root on
-   any app); and a resume by invocation id
+   returns. `PetriWorkflow`'s net fires nothing before its first request.
+   A turn waiting at the gate when `close(key)` closes the session fails
+   and starts no net.
+   An app with ADK resumability enabled is refused
+   (`UnsupportedOperationException`). An interruptible workflow admits a
+   resume through `wf/resumeIn` instead of `userIn`, under the same gate
+   (decision 8). Without the opt-in, a turn with resume inputs is refused,
+   as is a resume by invocation id
    (`Runner.runAsync(userId, sessionId, invocationId, null, runConfig,
    null)`, a later `Runner` call), which ADK 2.0 also allows for a node
    root on any app, of an invocation that already ran the node (the
@@ -212,8 +215,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `InMemorySessionService` does (a copy); a service that hands back one
    shared object would let a later resume through, as before this check.
    ADK runs the net's nodes as dynamic children (decision 7), whose resume
-   replay differs from its scheduler's, so a resume would not match the
-   native one (see decision 5). The session's
+   replay differs from its scheduler's. The opt-in resumes from a live net's
+   continuation, not by replaying the graph (decision 8). The session's
    next turn runs as usual. ADK does not call a node root that recorded an
    output to resume a finished turn; see decision 5.
 3. **Thread boundary.** Transition actions run on the caller's orchestrator
@@ -281,10 +284,10 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `Wf_Start` waits for stale work to drain. Credits rest split between
    remaining and spent. With `userIn` waiting, each refund takes `turnPermit`
    while returning a spent credit. `Wf_Start` is inhibited by spent
-   credits; no start, end or abort resets them (ADR 0007). In interruptible
-   Python workflows a waiting end keeps parked requests and partial joins
-   for a resume without restoring credits. Failure and abort clear parked
-   requests; a fresh start clears parked requests and partial joins.
+   credits; no start, end or abort resets them (ADR 0007). In either port,
+   a waiting end keeps parked requests and partial joins for a resume,
+   without restoring credits. Failure, an abort of the resumed work, and
+   a fresh input discard that continuation (Java: decision 8).
    At ordinary finalization each single-output end excludes the other
    terminals. Java counts all conflicting outputs with one end per subset,
    inhibited by the others. Python needs no count, so any pair gives the
@@ -345,9 +348,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    an abort with its queued input, `Wf_Start` inhibited by `turnAbort`,
    and every end and the abort resetting what the turn left; the topology
    probe (decision 6) showed each of these covered by another mechanism,
-   so they are gone. Python's own `wf/parked` and
-   `wf/parking` are left out with `requestInput` (roadmap 5). Java's
-   `Wf_AbortTurn` also reads `wf/quiet`, as every Java turn end does: a
+   so they are gone. Slice 6 adds abort paths for the resume scan and for
+   an unclaimed resume (decision 8). Java's `Wf_AbortTurn` and the scan's
+   abort read `wf/quiet`, like their ordinary ends: a
    bookkeeping firing in flight (`Wf_Edge_*`, `Wf_Again_*`,
    `Wf_NewOutput_T`) deposits into the turn first, whose drops then take
    it; without the read its token could land in the next turn
@@ -399,7 +402,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    on. The proofs then see both runs, where a second token on the same
    place would be invisible to them.
 
-   *Terminals.* Every terminal run uses `useAsOutput`, as natively
+   *Terminals.* Without interrupts enabled, each terminal run uses
+   `useAsOutput`, as natively
    (`Scheduler.java:239`); a terminal's latest output is its output, as
    ADK's scheduler keeps a node's latest output (`Scheduler.java:362`: a
    run with no output leaves the earlier one). A terminal that runs once a
@@ -429,7 +433,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    output to a node, `ChildRuns.finishTurn`), and every other end writes
    none, so a terminal run with no output leaves the earlier one, as a
    native workflow keeps a terminal's latest output. A graph with no
-   terminal compiles, and its turns end with no output.
+   terminal compiles, and its turns end with no output. In an interruptible
+   graph terminals instead produce candidates without `useAsOutput` on the
+   workflow; ordinary finalization gives ADK the selected output (decision 8).
 
    *Cycles.* The public node list uses Kahn's order without the back edges
    of a depth-first walk from START. Budgets do not change that order.
@@ -603,9 +609,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    before the net is built, since libpetri merges places of one name and
    type (`generated_names_that_clash_are_refused_naming_the_nodes`,
    `budgeted_edges_whose_places_clash_are_refused_naming_the_edges`). At run
-   time a node that asks for input fails the turn
-   (`NotInterruptibleException`). The compiler cannot see into a
-   `FunctionNode`'s body, so, unlike Python (WF-009, which refuses a state
+   time a node that asks for input without being named in `interruptible`
+   fails the turn (`NotInterruptibleException`, decision 8). The compiler
+   cannot see into a `FunctionNode`'s body, so, unlike Python (WF-009, which refuses a state
    read unless `state="legacy_read"`), it does not refuse a node that reads
    session state (`ctx.state()`): design principle 2 (the marking is the
    state) rests on the workflow's author there. Besides scheduling order
@@ -637,8 +643,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    (`on_an_enclosing_retry_a_node_without_output_runs_again`). This is the
    dynamic-child replay described below. The other difference is span
    shape, since ADK traces a `Workflow` root as one `invoke_workflow` span.
-   A resume by invocation id of an invocation in which the node already
-   ran is refused (decision 2), because it would differ: ADK's scheduler
+   Without opt-in, a resume by invocation id of an invocation in which
+   the node already ran is refused (decision 2). ADK's scheduler
    replays a node as a graph child (`ResumeScan.intercept(...,
    dynamic=false)`, `Scheduler.java:242-249`), but a child run through
    `runChild` is a dynamic child (`dynamic=true`,
@@ -654,17 +660,16 @@ delegates its output once per run; `Runner.close()` walks only agents and
    finished invocation whose workflow left no output as well: natively the
    workflow replays its children and writes nothing, while the net
    refuses, and ADK records the refusal as an error event
-   (`resuming_a_finished_turn_without_output_by_id_is_refused`). Matching
-   ADK's replay would need more of its internals (`recoveredChildren`, `RecoveredNode`,
-   `ResumeScan.intercept`, `replayContext`) or a public non-dynamic child
-   seam upstream, so the resume waits for the net to take part in ADK's
-   resume protocol (roadmap 5). This predates slice 2 (the tracer's
-   `ctx.runNode` took the same path).
+   (`resuming_a_finished_turn_without_output_by_id_is_refused`). The
+   interruptible path preserves the still-live continuation and recognizes
+   its last successful empty completion instead (decision 8). It does not
+   recover a failed graph by rerunning it from session events.
 6. **Proofs.** `PetriWorkflow.verify(k)` proves the compiled net with Z3 for
    up to `k` inputs. The safety claims, on
    the net with its retry loops folded away, with up to `k` inputs and up
    to `k` aborts arriving at any moment (`turnAbort` an environment place
-   beside the input, as Python's): one turn at a time, the permit never
+   beside the input, and up to `k` independent resume arrivals if the graph
+   is interruptible): one turn at a time, the permit never
    doubles, one terminal output (with several terminals, "T keeps one
    output" for each), each node serial (its idle token bounded by 1), each
    join arrival single (`wf/J/from/P` bounded by 1: no arrival stacks),
@@ -712,15 +717,18 @@ delegates its output once per run; `Runner.close()` walks only agents and
    and "one end or abort per input" (`eventOut` plus `Wf_AbortTurn` firings
    totals `k` at modeled quiescence, not at each turn boundary). A late
    signal taken by `Wf_DropAbort` does not count a second time.
-   Interruptible Python workflows also get up to `k` resume batches, so
-   the corresponding total is `2k` with unused resume opportunities
-   included. A waiting end permits parked requests and partial joins to
-   rest. Each batch visits every parked run before waiting again. The
-   action looks up the interrupt ids in reply order; the net covers both a hit and a miss.
-   Pass-through runs accumulate answers until complete. A partial reply or
-   a correction alone gives a rerunning node the answers so far; it must
-   request missing answers again. Asking again invalidates the earlier
-   answer for that id. The proof tracks which node parked through staging
+   In both ports an interruptible workflow also gets up to `k` resume
+   batches, so the total is `2k` with unused resume opportunities included.
+   A waiting end permits parked requests and partial joins to rest. A
+   claimed batch visits every parked run before graph dispatch resumes.
+   Java's model keeps these tokens in the parked invocation's epoch across
+   requests, and covers both scan and unclaimed admissions and both hit
+   and miss outcomes; it does not prove the ADK identity or reply checks.
+   A fresh input may discard the old epoch's waiting latch, but cannot use
+   the work it leaves. See decision 8 for the Java action contract.
+   In Python a partial reply or a correction alone gives a rerunning node
+   the answers so far; it must request missing answers again. Asking again
+   invalidates the earlier answer for that id. The proof tracks which node parked through staging
    and matching: a miss keeps that owner; a hit can resume only that node.
    A join rearms the slots it consumed on its first attempt, even when it
    retries or parks. A later attempt or resume does not rearm them again.
@@ -746,7 +754,11 @@ delegates its output once per run; `Runner.close()` walks only agents and
    each normalized compiler rule on at least one shape at `k=2`. It stops
    at the first witness for a rule rather than claiming that every emitted
    instance is independently necessary. Unknown is not a witness. Python
-   also probes repeated join arrivals and resumes. The probes identified
+   also probes repeated join arrivals and resumes. Java checks its own
+   resume family in `WorkflowResumeTopologyTest`: the rules added by opt-in,
+   including new arcs on existing transitions, are probed separately from the
+   shared fixtures because the admission and answer-delivery topology differs.
+   The probes identified
    redundant mechanisms already covered by another
    arc: slice 5's first cut had `Wf_AbortQueued`,
    `Wf_Start` inhibited by `turnAbort`, every end resetting what the turn
@@ -872,9 +884,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    pins the attempts against ADK's own loop, and
    `a_childs_failure_passed_on_is_not_the_nodes_own` the own-failure check. The events are those `Context.runNode` gives, and the child is
    a dynamic child to ADK, as one `Context.runNode` starts is, which is
-   why a resume by invocation id is refused and why, on an enclosing
-   workflow's retry, a node that finished with no output after sending an
-   event runs again (decisions 2 and 5). `compile`
+   why a resume by invocation id without opt-in is refused and why, on an
+   enclosing workflow's retry, a node that finished with no output after
+   sending an event runs again (decisions 2 and 5). `compile`
    fails with an `IllegalStateException` naming the member when an ADK
    release moved one, and a missing registry entry fails the node's run.
    `AdkSeamsTest` pins that the members resolve and that a child run
@@ -928,7 +940,64 @@ delegates its output once per run; `Runner.close()` walks only agents and
    Concurrent terminals need candidate outputs and an explicit adoption
    step; serial delegation changes event order and which failure wins.
    Reporting a wait without unwinding the caller needs its own replay and
-   output contract before it can support the request-input slice.
+   output contract; decision 8 describes the one used by compiled nodes.
+
+8. **Pass-through `RequestInput` (slice 6).** Opt in by naming function
+   nodes with `PetriWorkflow.builder(workflow).interruptible("ask")`, or pass
+   the names with the budgets to `WorkflowCompiler.compile`. An ADK node
+   root or a compiled child of a native workflow can wait, with app-level
+   ADK resumability disabled. Nodes that rerun on resume and agent nodes
+   still do not compile. An undeclared node asking for input fails the turn.
+
+   - ADK sends the request as a long-running function call. The node
+     releases its idle token and any concurrency permit; `wf/N/parking`
+     stages the wait, `Wf_Park_N` puts it on `wf/N/parked`, and other
+     branches still run. A second trigger for the same node is deferred
+     rather than overtaking its wait. When all runnable work is done,
+     `Wf_EndTurnWaiting_N` releases the turn permit and parks the origin
+     (invocation and workflow node path) with the run-number counters and
+     latest values needed by joins. Partial joins, deferred triggers and
+     terminal candidates rest in the net. No live ADK context is retained.
+   - A matching `Wf_Resume` takes the waiting latch and the permit, without
+     spending or refunding a credit. It gets ADK's recovered child runs once;
+     ADK caches the history scan on the current node execution state. Each
+     wait looks up answers by child run id, not in a flattened map of
+     response ids. ADK validates and accumulates the replies, including a
+     null answer. A wait with its full group proceeds with the reply, or
+     its recorded route, on the original branch without running its body
+     again. Misses park again, and deferred triggers are restored before
+     the scan opens graph dispatch. The run numbers are carried forward
+     so a later visit to the same node has a new id. No already finished
+     node is replayed to reconstruct the join or terminal state.
+   - A waiting workflow must not advertise a terminal candidate as its
+     own output: ADK can otherwise replay it instead of reentering the
+     node on the answer. In opt-in graphs, terminal events retain their
+     own output and path; a successful nonempty finish lets ADK emit the
+     selected output on the workflow's path. A waiting end emits no
+     workflow output. A by-id resume of the live net's last successful
+     empty completion is a quiet no-op if ADK calls the node; ADK can
+     still replay a recorded nonempty root output itself (decision 5).
+   - A resume that matches neither the live wait nor the last successful
+     empty completion is refused, not replayed. `Wf_EndTurnUnclaimed`
+     returns the permit without starting graph work.
+     A wrong-origin resume must not remove the waiting continuation. A
+     disposed unclaimed resume also leaves it alone. A disposed claimed
+     resume aborts either at `Wf_AbortResume` before graph dispatch, or at
+     `Wf_AbortTurn` after dispatch; the stale drops drain what it leaves.
+     `Wf_DiscardWaiting` takes the latch only for a queued fresh input;
+     the new turn starts after the stale drops and budget refunds finish.
+     Failure, session close and runner discard do not make a continuation
+     recoverable from session history.
+   - `WorkflowResumes` uses `AdkMembers` for `NodeExecutionState`'s child
+     run counters, pending interrupt registration and `recoveredChildren`,
+     and the recovered child's answers and routes. The compiler checks
+     the seams only for an opt-in graph. See ADR 0002 for the upgrade
+     checklist. `PetriWorkflowResumeTest` exercises these seams through a
+     stock `Runner`, including stale replies, disposal before and after
+     dispatch and an empty completion. `WorkflowResumeTopologyTest` checks the same run
+     topology with the turn model at `k=2`, including scan, wait, resume
+     and abort paths; token values and ADK event ordering are integration
+     test obligations, not solver claims.
 
 ## Roadmap (later slices)
 
@@ -949,8 +1018,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `Wf_N_DropRetry_*`, so an accepted abort drops a pending retry without
    waiting out the backoff or starting another attempt. A close still drains
    cleanup or serves a live turn to its end (decision 2).
-5. `requestInput` park and resume (`wf/parked`, `wf/parking`, the resume
-   transitions), with the resume of a finished turn by id (decision 2).
+5. ~~`requestInput` park and resume~~ (slice 6, decision 8). Pass-through
+   function nodes and the last empty completion on a live runner.
 6. Agent nodes (`LlmAgent` single turn) and rerun-on-resume nodes.
 7. Registry parity with Python: shared registries with a key scope, an idle
    sweep, a hold while a turn runs, close on collection, and the rest of the
@@ -1008,7 +1077,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
   (`resuming_a_finished_turn_without_output_by_id_is_refused`), and of a
   turn whose events sit only at the workflow's own path
   (`resuming_a_turn_with_events_only_at_the_workflows_path_is_refused`).
-  A run with resume inputs and a resumable app are refused. `NetNodeBaseTest`
+  Those refusals describe the default graph. Opt-in graphs serve the live
+  resume paths of decision 8; a resumable app is still refused. `NetNodeBaseTest`
   pins the turn mechanics with a bare net: a disposed turn's successor
   waits for the net's end; a failing transition fails its turn and
   discards the runner, and the turn waiting behind it runs on a fresh one;

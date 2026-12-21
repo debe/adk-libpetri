@@ -27,7 +27,7 @@ import org.libpetri.core.Place;
 
 /**
  * A libpetri net that runs as an ADK 2 workflow node: one long-lived net per
- * session, one turn per invocation (ADR 0014). The Java counterpart of the
+ * session, one turn per request to run or resume (ADR 0014). The Java counterpart of the
  * Python port's {@code NetNodeBase}.
  *
  * <p>A node, not a {@code BaseAgent}: ADK runs a {@code BaseAgent} root that is
@@ -44,7 +44,7 @@ import org.libpetri.core.Place;
  *       hands the turn's {@link Context} to the session's scope
  *       ({@link #bind});</li>
  *   <li>listens on the net's egress, then hands the node input, which may be
- *       null, to {@link #inject};</li>
+ *       null, to {@link #inject}, or a supported resume to {@link #injectResume};</li>
  *   <li>ends on the net's end marker, the first {@link Event} on
  *       {@code EVENT_OUT}: it completes, or fails with {@link #outcome}'s
  *       error. An input the runner no longer accepts (a session-end hook
@@ -62,9 +62,9 @@ import org.libpetri.core.Place;
  * first, unless a session-end hook was closing the session: then it fails
  * as on a closed session.
  *
- * <p>The node's {@code Flowable} emits nothing: whatever the turn produces, ADK
- * records through the children the net ran (their events, and a child run
- * with {@code useAsOutput} gives this node its output).
+ * <p>The node's {@code Flowable} emits nothing. ADK records the events its
+ * children sent and any output given to the node's context, either by its
+ * net at completion or by a child run with {@code useAsOutput}.
  *
  * <p>A turn's end is observed on the orchestrator thread, inside the firing
  * that emitted the marker, so its completion is handed on to the
@@ -89,23 +89,20 @@ import org.libpetri.core.Place;
  * accepted abort cancels runs in flight and drops pending retries. Close
  * still drains the cleanup, but does not wait out the cancelled backoff.
  *
- * <p>A net keeps its own state in its marking and does not take part in
- * ADK's resume protocol yet, so an app with a {@code ResumabilityConfig} is
- * refused, and so is a rerun with resume inputs (answering an earlier turn's
- * input request; ADK resumes node roots on any app), and a resume by
- * invocation id (a later Runner call) of an invocation that already ran the
- * node (its session holds events of the node's path, or below it, from that
- * invocation): ADK runs the net's children as dynamic children, which it
- * replays by other rules than its scheduler's, so the net cannot give the
- * native resume. A rerun within one Runner call is served: an enclosing
- * workflow's retry, or a caller reusing a run id, runs the turn again on
- * the session's net. A {@code Runner} fetches the session on each call and
- * keeps that object for the call, so the node decides on the call's first
- * entry at a node path, and keeps the verdict for every later entry there
- * in the call: a refused resume stays refused on a retry. That needs a session
- * service that returns a new object per fetch, as
- * {@code InMemorySessionService} does; with one shared object a later
- * resume is not refused.
+ * <p>Apps with ADK resumability enabled are refused. On other apps, the
+ * adapter refuses turns with resume inputs or resumes by invocation id of
+ * an invocation that already ran this node, unless the subclass opts in
+ * via {@link #acceptsResume()}. An opt-in subclass receives the request
+ * through {@link #injectResume} and owns admission to any live
+ * continuation; the adapter does not rebuild the marking from ADK events.
+ *
+ * <p>To distinguish a by-id resume from an enclosing retry or a reused run
+ * id within one {@code Runner} call, the adapter looks for the node path
+ * or its descendants in events of the same invocation. It caches the
+ * classification for the call's {@code Session} object, invocation and
+ * node path. This needs a session service that returns a new object per
+ * fetch, as {@code InMemorySessionService} does; a shared object can make
+ * a later by-id resume look like an in-call rerun.
  *
  * @param <S> the per-session state a subclass binds to each turn
  */
@@ -136,14 +133,10 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
 
     /**
      * Whether a turn at a node path is a resume by invocation id, decided on
-     * the first entry at that path in that invocation and kept, per
-     * {@code Session} object. A
-     * {@code Runner} fetches the session on each call and keeps that object
-     * for the whole call, so a later entry at the path on the same object is
-     * a rerun within the call (an enclosing workflow's retry, a caller
-     * reusing a run id) and gets the first entry's verdict: served if that
-     * was served, refused if it was refused. Weak, identity keys: an entry
-     * goes with its call.
+     * the first entry at that path in that invocation. A {@code Runner}
+     * fetches the session once per call, so a later entry at the path with
+     * the same session object gets the first entry's classification. Weak
+     * identity keys do not keep the session object alive after the call.
      */
     private final ConcurrentMap<Session, ConcurrentMap<String, Boolean>> resumes =
             new MapMaker().weakKeys().makeMap();
@@ -253,6 +246,16 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      */
     protected abstract CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object nodeInput);
 
+    /** Whether this node handles same-invocation resume requests on its net. */
+    protected boolean acceptsResume() {
+        return false;
+    }
+
+    /** Sends a resume through the net's environment, while holding the same gate as a fresh input. */
+    protected CompletableFuture<Boolean> injectResume(PetriRunner runner, Context context) {
+        throw new UnsupportedOperationException("this node does not accept resume requests");
+    }
+
     /**
      * Whether taking an accepted abort ends the turn without an end marker.
      * The default waits for the marker: consuming a signal may just start
@@ -318,12 +321,10 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
     /**
      * Whether ADK runs this node again in an invocation it already ran in, as
      * a resume by invocation id does: the session holds events of this run's
-     * path from the same invocation. ADK runs the net's children as dynamic
-     * children, whose replay rules differ from its scheduler's (a node that
-     * sent an event and left no output runs again, where the scheduler
-     * replays it), so the net
-     * cannot give the native resume yet. One pass over the session's events,
-     * as ADK's {@code ResumeScan.scan} makes for the turn's first child run.
+     * path from the same invocation. One pass over the session's events, as
+     * ADK's {@code ResumeScan.scan} makes for the turn's first child run.
+     * This only classifies the request. The subclass's net owns admission
+     * to any live continuation; the adapter never reconstructs the marking.
      */
     private static boolean rerunsItsInvocation(Context context) {
         String path = context.requireNodeState().nodePath();
@@ -347,13 +348,14 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      */
     private Flowable<Object> run(Context context, @Nullable Object nodeInput, @Nullable Watch<S> failed) {
         return Flowable.defer(() -> {
-            if (context.invocationContext().isResumable() || !context.resumeInputs().isEmpty()) {
+            boolean hasAnswers = !context.resumeInputs().isEmpty();
+            if (context.invocationContext().isResumable() || (hasAnswers && !acceptsResume())) {
                 return Flowable.error(new UnsupportedOperationException(
-                        "Node '" + name() + "' runs a net, which does not take part in ADK's "
-                                + "resume protocol yet: it cannot be resumed, nor run in an app "
-                                + "with a ResumabilityConfig."));
+                        "Node '" + name() + "' runs a net, which cannot run in an app with a "
+                                + "ResumabilityConfig, and cannot be resumed unless it accepts resume requests."));
             }
-            if (resumes(context)) {
+            boolean resume = hasAnswers || resumes(context);
+            if (resume && !acceptsResume()) {
                 return Flowable.error(new UnsupportedOperationException(
                         "Node '" + name() + "' runs a net, which does not take part in ADK's "
                                 + "resume protocol yet: invocation " + context.invocationId()
@@ -374,7 +376,7 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
                 var turn = new Turn(new CompletableFuture<>(), new CompositeDisposable());
                 CompletableFuture<Boolean> discarded = watch.enter(turn);
                 if (discarded == null) {
-                    return turn(context, nodeInput, runner, watch, turn, release);
+                    return turn(context, nodeInput, resume, runner, watch, turn, release);
                 }
                 // A transition failed on this net before the turn opened: once
                 // it is discarded, run on the session's next net. A net a
@@ -431,8 +433,8 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
                 "net '" + name() + "' no longer accepts input: its session was closed");
     }
 
-    private Flowable<Object> turn(Context context, @Nullable Object nodeInput, PetriRunner runner,
-                                  Watch<S> watch, Turn turn, Runnable release) {
+    private Flowable<Object> turn(Context context, @Nullable Object nodeInput, boolean resume,
+                                  PetriRunner runner, Watch<S> watch, Turn turn, Runnable release) {
         S scope = watch.scope;
         // Children copy the author when they start, so it is set first.
         context.eventAuthor(name());
@@ -484,7 +486,7 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
         };
         CompletableFuture<Boolean> accepted;
         try {
-            accepted = inject(runner, nodeInput);
+            accepted = resume ? injectResume(runner, context) : inject(runner, nodeInput);
         } catch (RuntimeException e) {
             accepted = CompletableFuture.failedFuture(e);
         }

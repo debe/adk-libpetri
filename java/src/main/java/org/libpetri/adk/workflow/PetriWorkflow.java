@@ -4,6 +4,7 @@ import com.google.adk.agents.Context;
 import com.google.adk.workflow.Node;
 import com.google.adk.workflow.Workflow;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -73,8 +74,8 @@ import org.libpetri.smt.opennet.OpenNetContract;
  * it is replayed. Backoffs use the net's clock with ADK's jitter draw fixed
  * at 0.5. ADK decodes a compiled node's input in the caller, before the
  * child's timeout starts. Unlike in native ADK, slow decoding cannot by
- * itself time out the attempt; the child run is still timed. A resume by
- * invocation id of an invocation in which the node
+ * itself time out the attempt; the child run is still timed. Without the
+ * interruptible opt-in, a resume by invocation id in which the node
  * already ran (its session holds the node's events from it: a failed turn, or
  * a finished one with no output) is refused, on every attempt in that call
  * ({@link NetNodeBase}); reruns within one Runner call, such as an enclosing
@@ -84,6 +85,15 @@ import org.libpetri.smt.opennet.OpenNetContract;
  * replays by other rules than its scheduler's. Java's compiler cannot see into
  * a node's body, so a node that reads session state is not refused, as the
  * Python port's is.
+ *
+ * <p>{@link Builder#interruptible} opts named function nodes into
+ * pass-through {@code requestInput}. A function response continues the
+ * matching invocation and node path on the live session net without
+ * rerunning the body. Stale replies do not consume a different wait.
+ * Partial joins, terminal candidates and edge credits survive a wait. ADK
+ * emits this workflow's own output only at successful completion. A fresh
+ * input discards the old continuation. App-level ADK resumability and
+ * rerun-on-resume nodes remain unsupported (ADR 0014 decision 8).
  *
  * <p>The orchestrator executor runs every session's net; it is the caller's,
  * as {@link PetriRunner}'s is. Function nodes run their bodies on the
@@ -117,7 +127,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
 
     /**
      * Starts building a node for {@code workflow}, compiled now, and again on
-     * {@link Builder#build()} with the back-edge budgets the builder was given.
+     * {@link Builder#build()} with any back-edge budgets or interruptible names.
      *
      * @throws WorkflowTranslationException listing every construct the compiler refuses
      */
@@ -125,7 +135,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         return new Builder(WorkflowCompiler.compile(workflow), true);
     }
 
-    /** Starts building a node for an already compiled workflow, its budgets compiled in. */
+    /** Starts building a node with the budgets and interruptible nodes already compiled in. */
     public static Builder builder(CompiledWorkflow compiled) {
         return new Builder(compiled, false);
     }
@@ -142,12 +152,13 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
 
     @Override
     protected PetriRunner newRunner(SessionKey key, TurnScope scope) {
-        return PetriRunner.builder(WorkflowCompiler.bind(compiled, scope))
+        var runner = PetriRunner.builder(WorkflowCompiler.bind(compiled, scope))
                 .environmentPlace(WorkflowCompiler.INPUT)
                 .initialMarking(compiled.initialMarking())
                 .orchestratorExecutor(orchestrator)
-                .executorFactory(executors)
-                .start();
+                .executorFactory(executors);
+        if (acceptsResume()) runner.environmentPlace(WorkflowResumes.INPUT);
+        return runner.start();
     }
 
     @Override
@@ -155,7 +166,17 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         return runner.inject(WorkflowCompiler.INPUT, new WorkflowCompiler.WfToken(nodeInput));
     }
 
-    /** Wf_AbortTurn emits no marker; Wf_DropAbort follows a turn already ended. */
+    @Override
+    protected boolean acceptsResume() {
+        return !compiled.interruptibleNodes().isEmpty();
+    }
+
+    @Override
+    protected CompletableFuture<Boolean> injectResume(PetriRunner runner, Context context) {
+        return runner.inject(WorkflowResumes.INPUT, WorkflowResumes.Origin.of(context));
+    }
+
+    /** The abort of graph work or a resume phase emits no marker. */
     @Override
     protected boolean abortEndsTurn() {
         return true;
@@ -203,10 +224,16 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      *       run" (the client may abort a non-failing turn only after a node
      *       run is cancelled), "recovers from an abort" (the client may
      *       abort any request it sent) and
-     *       a total of {@code k} end markers and turn-ending aborts at quiescence.</li>
+     *       a total of {@code k} end markers and turn-ending aborts at quiescence.
+     *       With interruptible nodes the turn model allows up to {@code k} resume
+     *       requests; unused opportunities count alongside outcomes toward a
+     *       total of {@code 2k}. A claimed resume stays in the parked origin's
+     *       epoch, and the model checks both match outcomes, not the ADK identity
+     *       and response checks themselves.</li>
      * </ul>
      * The safety claims (the first two items) hold with up to {@code k}
-     * inputs and up to {@code k} aborts arriving at any moment, on the net
+     * inputs, {@code k} aborts and (when enabled) {@code k} resumes arriving
+     * independently, on the net
      * with its retry loops folded away ({@code WorkflowCompiler.fold}), as
      * in the Python port. {@code WorkflowCompilerTest} pins the folded
      * structure and checks verdict agreement on sample nets. The turn
@@ -261,8 +288,8 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
     /**
      * The claims of the run net's turn model ({@link TurnModel}): the run
      * net with its retry loops, each turn's tokens and firings told apart
-     * from the next one's, with a client that sends the inputs and aborts
-     * as {@code NetNodeBase} does.
+     * from the next one's, with a client that sends inputs, aborts and
+     * resumes as {@code NetNodeBase} does.
      */
     Map<String, SmtVerificationResult> turnClaims(int k) {
         return turnClaims(net(false), k);
@@ -334,9 +361,9 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
                     b.tokens(AdkColours.TURN_PERMIT, 1);
                 })
                 .arriveAtMost(k, WorkflowCompiler.INPUT)
-                .arriveAtMost(k, AdkColours.TURN_ABORT)
-                .build();
-        var closed = OpenNetClosure.closeOpenNet(net, contract);
+                .arriveAtMost(k, AdkColours.TURN_ABORT);
+        if (acceptsResume()) contract.arriveAtMost(k, WorkflowResumes.INPUT);
+        var closed = OpenNetClosure.closeOpenNet(net, contract.build());
         // As in VER-004, the environment's injections are atomic. Splitting
         // them too would enumerate reservations for every optional arrival.
         var split = WorkflowQueues.bounds(closed.net(), closed.environment().keySet(), WorkflowCompiler.queues(graph));
@@ -352,6 +379,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         private final CompiledWorkflow compiled;
         private final boolean recompiles;
         private final Map<CompiledWorkflow.BackEdge, Integer> budgets = new LinkedHashMap<>();
+        private final LinkedHashSet<String> interruptible = new LinkedHashSet<>();
         private ExecutorService orchestrator;
         private PetriRunner.ExecutorFactory executors = PetriRunner.ExecutorFactory.bitmap();
 
@@ -383,6 +411,23 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
             return this;
         }
 
+        /**
+         * Allows these function nodes to park on {@code requestInput} and
+         * continue from ADK's replies without rerunning their bodies. Names
+         * are checked on {@link #build()}.
+         *
+         * @throws IllegalStateException if the builder was given a compiled
+         *                               workflow whose interruptible nodes are fixed
+         */
+        public Builder interruptible(String... nodes) {
+            if (!recompiles) {
+                throw new IllegalStateException("a compiled workflow has its interruptible nodes: pass them to "
+                        + "WorkflowCompiler.compile(workflow, budgets, interruptibleNodes)");
+            }
+            for (String node : nodes) interruptible.add(Objects.requireNonNull(node, "interruptible node"));
+            return this;
+        }
+
         /** The executor every session's net runs its orchestrator loop and actions on. Required. */
         public Builder orchestratorExecutor(ExecutorService executor) {
             this.orchestrator = Objects.requireNonNull(executor, "executor");
@@ -404,8 +449,8 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
             if (orchestrator == null) {
                 throw new IllegalStateException("orchestratorExecutor(...) is required");
             }
-            CompiledWorkflow net = budgets.isEmpty() ? compiled
-                    : WorkflowCompiler.compile(compiled.workflow(), budgets);
+            CompiledWorkflow net = budgets.isEmpty() && interruptible.isEmpty() ? compiled
+                    : WorkflowCompiler.compile(compiled.workflow(), budgets, interruptible);
             return new PetriWorkflow(net, orchestrator, executors);
         }
     }
