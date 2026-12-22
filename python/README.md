@@ -19,7 +19,7 @@ The design, the commitments and the Java port live in the
 ## Install
 
 ```bash
-pip install 'adk-libpetri==2.1.0'
+pip install 'adk-libpetri==2.2.0'
 ```
 
 Versioning follows semver from 1.0 (see the
