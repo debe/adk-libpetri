@@ -198,9 +198,7 @@ public final class TransferRouterSubnet {
 
     /**
      * The router for {@code knownAgentNames}: one value holding the
-     * definition and the action bindings for that set. Prefer this to
-     * calling {@link #def(Set)} and {@link #actionBindings(Set, Config)}
-     * separately, which take the set twice.
+     * definition and the action bindings for that set.
      *
      * @param knownAgentNames the compile-time-known set of valid transfer
      *                        targets; see {@link #def(Set)}
