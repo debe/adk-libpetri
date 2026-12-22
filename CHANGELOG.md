@@ -14,7 +14,9 @@ existed.
 
 ## Unreleased
 
-### Java
+## Java 0.5.0 - 2026-12-22
+
+The first Java release on Maven Central. 0.4.0 below was never published.
 
 - **YAML blueprints (`@Experimental`, new `net` package): a Petri net written
   in one file, run as an ADK node and proved by its own claims.** The format is
@@ -1586,7 +1588,7 @@ For google-adk `~=2.11.0` and libpetri `>=7.3,<8`. See [ADR 0006](docs/adr/0006-
   bridge fix) and three in `EventStoreToFlowableBridgeTest`.
 - **First published release.** Everything before this version was
   developed in-tree and never tagged or pushed to Maven Central. This is
-  the first artifact on Central: `org.libpetri:adk-libpetri:0.4.0`.
+  meant as the first artifact on Central, but never published: that is 0.5.0.
 
 213 tests across 37 test classes, all passing, none skipped.
 

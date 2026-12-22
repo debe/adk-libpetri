@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-15
-- **Scope:** Java, unreleased. Bumps google-adk `1.15.0` -> `2.0.0`
+- **Scope:** Java `0.5.0`. Bumps google-adk `1.15.0` -> `2.0.0`
   (spanning 1.16.0). genai moves `1.77.0` -> `2.7.0` with it; protobuf
   stays `4.33.5` (ADK 2.0.0 pins the same), libpetri `11.1.0`, rxjava
   `3.1.12`.

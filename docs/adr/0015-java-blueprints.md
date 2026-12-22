@@ -2,7 +2,7 @@
 
 - **Status:** Accepted (slice 1: the speculative race, end to end)
 - **Date:** 2026-12-22
-- **Scope:** Java, unreleased, `@Experimental`, on google-adk 2.0.0 and
+- **Scope:** Java `0.5.0`, `@Experimental`, on google-adk 2.0.0 and
   libpetri 11.1.0. Adds the package `net/` (`PetriNet`, `NetProof`,
   `BlueprintException`) and hooks in `runner/NetNodeBase` for a turn that
   answers before its work is done. Python's blueprints are unchanged.
