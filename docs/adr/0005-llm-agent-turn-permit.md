@@ -4,7 +4,7 @@
   until its late work is dropped, and a queued input's abort withdraws it:
   see below)
 - **Date:** 2026-10-03
-- **Scope:** Java `0.5.0`. `LlmAgentSubnet` and `StreamingLlmAgentSubnet`
+- **Scope:** Java `0.4.0`. `LlmAgentSubnet` and `StreamingLlmAgentSubnet`
   (which share `buildComposedDef`), `PetriRunner`, `PetriAgent`,
   `AdkColours`.
 

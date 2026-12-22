@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-11-27
-- **Scope:** Java `0.5.0`. Bumps google-adk `1.13.0` -> `1.15.0`
+- **Scope:** Java `0.4.0`. Bumps google-adk `1.13.0` -> `1.15.0`
   (spanning 1.14.0) and libpetri `10.0.0` -> `11.1.0` (spanning 10.0.1 and
   11.0.0). genai stays `1.77.0`, protobuf `4.33.5`, rxjava `3.1.12`,
   OpenTelemetry `1.51.0`.

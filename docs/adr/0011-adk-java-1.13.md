@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-28
-- **Scope:** Java `0.5.0`. Bumps google-adk `1.10.1` -> `1.13.0`
+- **Scope:** Java `0.4.0`. Bumps google-adk `1.10.1` -> `1.13.0`
   (spanning 1.11.0 and 1.12.0). genai moves `1.58.0` -> `1.77.0`
   transitively; protobuf stays `4.33.5`, rxjava `3.1.12`.
 

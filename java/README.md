@@ -78,15 +78,15 @@ checks the resolved protobuf-java version on every ADK bump.
 <dependency>
     <groupId>org.libpetri</groupId>
     <artifactId>adk-libpetri</artifactId>
-    <version>0.5.0</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
 ```groovy
-implementation 'org.libpetri:adk-libpetri:0.5.0'
+implementation 'org.libpetri:adk-libpetri:0.4.0'
 ```
 
-0.5.0 is the first release on Maven Central. To build from source, run
+0.4.0 is the first release on Maven Central. To build from source, run
 `./mvnw install` in this directory, which installs these coordinates into
 your local Maven repository.
 
@@ -352,9 +352,8 @@ new InMemoryRunner(streamingAgent).runAsync(session.userId(), session.id(), user
 
 > **Beta.** `BidiPetriAgent`, `LiveConnection`, `PetriAgent.LiveConfig` and
 > `PetriAgent.Builder.live` are `@Experimental`: they may change incompatibly
-> within a 0.x minor. `bridge` broke in 0.4.0 and again in 0.5.0,
-> which makes its first parameter the `InvocationContext` (see the
-> CHANGELOG).
+> within a 0.x minor. In 0.4.0 the first parameter of `bridge` is
+> the `InvocationContext` (see the CHANGELOG).
 
 
 Give the builder a `LiveConfig` when ADK `runLive` should pump a

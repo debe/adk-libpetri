@@ -11,7 +11,7 @@
   then routes, several terminals, cycles and back-edge budgets; then node
   retries and timeouts), 2026-12-17 (the abort family), 2026-12-18
   (opt-in request input and resume), 2026-12-22 (agent nodes, reruns)
-- **Scope:** Java `0.5.0`, on google-adk 2.0.0
+- **Scope:** Java `0.4.0`, on google-adk 2.0.0
   ([ADR 0013](0013-adk-java-2.0.md)) and libpetri 11.1.0. Adds
   `runner/NetNodeBase` and the package `workflow/` (`WorkflowCompiler`,
   `CompiledWorkflow`, `PetriWorkflow`, `WorkflowTranslationException`,

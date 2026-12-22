@@ -301,11 +301,11 @@ The Java port runs the same nets behind the same `PetriAgent` on ADK Java
 <dependency>
     <groupId>org.libpetri</groupId>
     <artifactId>adk-libpetri</artifactId>
-    <version>0.5.0</version>
+    <version>0.4.0</version>
 </dependency>
 ```
 
-On Maven Central from 0.5.0; `cd java && ./mvnw install` builds it. Java 25,
+On Maven Central from 0.4.0; `cd java && ./mvnw install` builds it. Java 25,
 ADK Java 2.0.0, libpetri 11.1.0. Read the
 [protobuf version floor](java/README.md#protobuf-version-floor) before you pin
 protobuf yourself. The same agent as above:
@@ -347,7 +347,7 @@ may break its API.
 | Port | ADK (source) | libpetri (source) | Release |
 |---|---|---|---|
 | **Python** ([`python/`](python/)) | ADK Python 2.16 (`google-adk~=2.16.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.2.0 |
-| **Java** ([`java/`](java/)) | ADK Java 2.0.0 | `org.libpetri:libpetri:11.1.0` | 0.5.0 |
+| **Java** ([`java/`](java/)) | ADK Java 2.0.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0 |
 | TypeScript, Rust | reserved | | |
 
 Each port has its own version and tags (`python/v…`, `java/v…`).
