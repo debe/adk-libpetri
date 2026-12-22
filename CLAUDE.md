@@ -341,7 +341,7 @@ bug classes the design is meant to eliminate.
   `targetPlace(name)` factory). The old top-level constants on
   `LlmAgentSubnet` and `TransferRouterSubnet` are `@Deprecated` aliases.
 - Subnet `Config` records are built with their builders (or static
-  factories); canonical constructors may change in a 0.x minor.
+  factories); canonical constructors may change in a minor release.
 - Tests use `BitmapNetExecutor.builder(net, initial).run()` for
   synchronous test patterns. Long-lived BIDI tests use `runAsync`
   plus drain.
@@ -420,7 +420,7 @@ top-level subdir, calls into the matching libpetri port, and golden-checks
 ## Versioning and release
 
 Each language has its own version, tagged with the language prefix
-(`java/v0.4.0`, `python/v0.2.0`).
+(`java/v1.0.0`, `python/v0.2.0`).
 
 **Python**: PyPI `adk-libpetri`, published by `scripts/release-python.sh
 [--dry-run] <version>`. Local publishing only, as for Java: no
@@ -464,8 +464,10 @@ version, and a tag that does not yet exist.
 marked `@experimental`: the turn-based path, `adk_libpetri.net` (blueprints,
 the CLI) and `adk_libpetri.workflow`. SSE, BIDI/live, checkpoints, `web/`
 and its `MarkingTraces` stay `@experimental` and may change in any release.
-Java is 0.x: a minor may break API, and its `@Experimental` surfaces (SSE,
-BIDI/live) may change in any release. Do not describe the Java port as stable.
+Java follows semver from 1.0.0 for every surface not marked `@Experimental`:
+the turn-based path. SSE, BIDI/live, checkpoints, `workflow/` and `net/` are
+`@Experimental` and may change in any release; subnet `Config` canonical
+constructors may change in a minor. Do not describe those as stable.
 
 **No `-SNAPSHOT`.** Mirroring libpetri, `java/pom.xml` carries a bare
 release version on `main` between releases. There is no post-release bump

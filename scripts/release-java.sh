@@ -26,15 +26,15 @@ Prerequisites:
   - gh CLI authenticated (for GitHub release)
 
 Arguments:
-  version       Release version (e.g. 0.4.0)
+  version       Release version (e.g. 1.0.0)
 
 Options:
   --dry-run     Build, test, and sign (mvn clean verify -Prelease); skip upload, tag, release
   -h, --help    Show this help
 
 Example:
-  $(basename "$0") 0.4.0
-  $(basename "$0") --dry-run 0.4.0
+  $(basename "$0") 1.0.0
+  $(basename "$0") --dry-run 1.0.0
 EOF
 }
 
@@ -57,7 +57,7 @@ fi
 # Reject anything versions:set would happily accept but Central would not.
 # Without this, `release-java.sh foo` stamps <version>foo</version>.
 if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-    echo "Error: '$VERSION' is not a semver release version (e.g. 0.4.0)" >&2
+    echo "Error: '$VERSION' is not a semver release version (e.g. 1.0.0)" >&2
     exit 1
 fi
 
@@ -75,7 +75,7 @@ error() { echo "Error: $*" >&2; exit 1; }
 #
 # Matches the version as a space-delimited token rather than by exact string
 # equality, so it finds it in a dated, language-prefixed heading such as
-# `## Java 0.4.0 - 2026-08-21`. Exact equality never matched a real heading and
+# `## Java 1.0.0 - 2026-12-22`. Exact equality never matched a real heading and
 # silently sent every release to `gh --generate-notes`.
 changelog_section() {
     awk -v v="$1" '

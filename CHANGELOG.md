@@ -3,23 +3,26 @@
 All notable changes to this project will be documented in this file.
 
 Format: per-language sections under each version. Tags are language-
-prefixed (e.g. `java/v0.4.0`).
+prefixed (e.g. `java/v1.0.0`).
 
-Python follows semver from 1.0 for every surface not marked
-`@experimental`. Java is 0.x: a minor may break API. Java releases before
-0.4.0 were numbered in an unpublished 1.x line and were renumbered down
-when the project was first published; no Java 1.x tag or artifact ever
-existed.
+Both ports follow semver from 1.0 for every surface not marked
+`@experimental` (Python) or `@Experimental` (Java). In Java the canonical
+constructors of the subnets' `Config` records may also change in a minor;
+build those with their builders. Java 1.0.0 is the first published Java
+release: the 0.x versions below were never tagged or published.
 
 
 ## Unreleased
 
-## Java 0.4.0 - 2026-12-22
+## Java 1.0.0 - 2026-12-22
 
 The first Java release on Maven Central. The notes up to "Before 2026-08-21"
 describe changes since the 0.4.0 that was dated that day and never published;
 "breaking" there is relative to it.
 
+- **Java follows semver from here on.** A breaking change needs a major
+  release, except in what is marked `@Experimental`: SSE, BIDI/live,
+  checkpoints, compiled workflows and blueprints.
 - **YAML blueprints (`@Experimental`, new `net` package): a Petri net written
   in one file, run as an ADK node and proved by its own claims.** The format is
   the Python port's (ADR 0008) with Java names in it: `agent_class:
@@ -330,7 +333,7 @@ describe changes since the 0.4.0 that was dated that day and never published;
 - **Breaking:** `LlmAgentSubnet.Config.Builder` setters reject `null`
   (except `systemInstruction`) instead of failing at `build()`.
 - Subnet `Config` records are documented as builder-constructed: their
-  canonical constructors and record patterns may change in a 0.x minor.
+  canonical constructors and record patterns may change in a minor release.
   `RouterSubnet.Config` and `TransferRouterSubnet.Config` gain
   `builder(author)`.
 - `TransferRouterSubnet.forTargets(Set)` returns a `Targets` value whose
@@ -603,8 +606,7 @@ describe changes since the 0.4.0 that was dated that day and never published;
 - **Executor wiring**: `PetriRunner.Builder.deferredExecutorRef(...)`
   populates streaming subnet executor references before the orchestrator
   starts, removing the manual post-build `AtomicReference#set` ordering trap.
-- **API surface**: the project is 0.x, so a minor may break API anywhere.
-  The normal turn-based mode is the settled part; SSE streaming and
+- **API surface**: the normal turn-based mode is the settled part; SSE streaming and
   BIDI/live move faster and are marked `@Experimental` in source, meaning
   they may change incompatibly in any release. `LiveConnection` remains
   genai Live-message typed by design.
@@ -820,7 +822,7 @@ describe changes since the 0.4.0 that was dated that day and never published;
   bridge fix) and three in `EventStoreToFlowableBridgeTest`.
 - **First published release.** Everything before this version was
   developed in-tree and never tagged or pushed to Maven Central. This is
-  the first artifact on Central: `org.libpetri:adk-libpetri:0.4.0`.
+  the first artifact on Central: `org.libpetri:adk-libpetri:1.0.0`.
 
 ## Python 2.2.0 - 2026-12-22
 

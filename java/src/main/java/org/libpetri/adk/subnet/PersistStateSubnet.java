@@ -84,7 +84,7 @@ public final class PersistStateSubnet {
      *
      * <p>Construct it with {@link #builder}: that is the stable construction
      * path. The canonical constructor, and with it record patterns over this
-     * type, may change in a 0.x minor as components are added.
+     * type, may change in a minor release as components are added.
      */
     public record Config(
             String author,

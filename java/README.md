@@ -78,20 +78,23 @@ checks the resolved protobuf-java version on every ADK bump.
 <dependency>
     <groupId>org.libpetri</groupId>
     <artifactId>adk-libpetri</artifactId>
-    <version>0.4.0</version>
+    <version>1.0.0</version>
 </dependency>
 ```
 
 ```groovy
-implementation 'org.libpetri:adk-libpetri:0.4.0'
+implementation 'org.libpetri:adk-libpetri:1.0.0'
 ```
 
-0.4.0 is the first release on Maven Central. To build from source, run
+1.0.0 is the first release on Maven Central. To build from source, run
 `./mvnw install` in this directory, which installs these coordinates into
 your local Maven repository.
 
-0.x: a minor may break API. The turn-based path is the settled part; the
-SSE and BIDI surfaces below are `@Experimental`.
+Semver from 1.0.0: the turn-based path is stable, and a breaking change needs
+a major release. SSE, BIDI/live, checkpoints, compiled workflows and
+blueprints are `@Experimental` and may change in any release. Build subnet
+`Config` records with their builders: their canonical constructors may change
+in a minor.
 
 ## Quickstart: hello world
 
@@ -314,7 +317,7 @@ and both backend rules.
 ## Streaming (SSE)
 
 > **Beta.** `LlmStreamingStepSubnet` and `StreamingLlmAgentSubnet` are
-> `@Experimental`: they may change incompatibly within a 0.x minor.
+> `@Experimental`: they may change incompatibly in any release.
 
 
 Use `StreamingLlmAgentSubnet` when the ADK turn should expose token
@@ -352,8 +355,7 @@ new InMemoryRunner(streamingAgent).runAsync(session.userId(), session.id(), user
 
 > **Beta.** `BidiPetriAgent`, `LiveConnection`, `PetriAgent.LiveConfig` and
 > `PetriAgent.Builder.live` are `@Experimental`: they may change incompatibly
-> within a 0.x minor. In 0.4.0 the first parameter of `bridge` is
-> the `InvocationContext` (see the CHANGELOG).
+> in any release.
 
 
 Give the builder a `LiveConfig` when ADK `runLive` should pump a
@@ -596,7 +598,7 @@ fails the turn as well. Close the net (`net.close()`, or
 
 ```
 src/main/java/org/libpetri/adk/
-├── Experimental.java                      # marks surfaces that may change in any 0.x minor
+├── Experimental.java                      # marks surfaces that may change in any release
 ├── colours/AdkColours.java                # typed boundary catalog
 ├── bridge/
 │   ├── EventStoreToFlowableBridge.java    # EventStore to Flowable<Event>

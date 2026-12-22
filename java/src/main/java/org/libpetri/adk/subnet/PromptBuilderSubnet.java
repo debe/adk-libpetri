@@ -52,7 +52,7 @@ public final class PromptBuilderSubnet {
      *
      * <p>Construct it with {@link #builder} (or {@link #of}): that is the
      * stable construction path. The canonical constructor, and with it record
-     * patterns over this type, may change in a 0.x minor as components are
+     * patterns over this type, may change in a minor release as components are
      * added.
      */
     public record Config(

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-10-03
-- **Scope:** Java `0.4.0`. Bumps libpetri `3.0.1` -> `8.0.0` (five
+- **Scope:** Java `1.0.0`. Bumps libpetri `3.0.1` -> `8.0.0` (five
   majors: 4.0, 5.0, 6.0, 7.0, 8.0) and google-adk `1.8.0` -> `1.10.1`
   (spanning 1.9.0).
 

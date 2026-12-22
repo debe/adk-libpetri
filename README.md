@@ -301,11 +301,11 @@ The Java port runs the same nets behind the same `PetriAgent` on ADK Java
 <dependency>
     <groupId>org.libpetri</groupId>
     <artifactId>adk-libpetri</artifactId>
-    <version>0.4.0</version>
+    <version>1.0.0</version>
 </dependency>
 ```
 
-On Maven Central from 0.4.0; `cd java && ./mvnw install` builds it. Java 25,
+On Maven Central from 1.0.0; `cd java && ./mvnw install` builds it. Java 25,
 ADK Java 2.0.0, libpetri 11.1.0. Read the
 [protobuf version floor](java/README.md#protobuf-version-floor) before you pin
 protobuf yourself. The same agent as above:
@@ -341,13 +341,16 @@ Python follows semver: the turn-based path (`PetriAgent`, the non-streaming
 subnets, `SessionExecutorRegistry`), blueprints with the `adk-libpetri` CLI,
 and compiled workflows are stable. A breaking change requires a major release.
 Experimental, and marked so in source: SSE, BIDI/live, checkpoints, and
-`adk-libpetri web` with its `MarkingTraces`. Java is **0.x**: a minor release
-may break its API.
+`adk-libpetri web` with its `MarkingTraces`.
+
+Java follows semver too, from 1.0.0: the turn-based path is stable. Experimental,
+and marked `@Experimental` in source: SSE, BIDI/live, checkpoints, compiled
+workflows and blueprints.
 
 | Port | ADK (source) | libpetri (source) | Release |
 |---|---|---|---|
 | **Python** ([`python/`](python/)) | ADK Python 2.16 (`google-adk~=2.16.1`) | `libpetri>=8.3.1,<9` (PyPI, over the Rust runtime) | 2.2.0 |
-| **Java** ([`java/`](java/)) | ADK Java 2.0.0 | `org.libpetri:libpetri:11.1.0` | 0.4.0 |
+| **Java** ([`java/`](java/)) | ADK Java 2.0.0 | `org.libpetri:libpetri:11.1.0` | 1.0.0 |
 | TypeScript, Rust | reserved | | |
 
 Each port has its own version and tags (`python/v…`, `java/v…`).

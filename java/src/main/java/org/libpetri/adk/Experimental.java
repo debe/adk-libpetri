@@ -7,14 +7,15 @@ import java.lang.annotation.RetentionPolicy;
 import java.lang.annotation.Target;
 
 /**
- * Marks BIDI/live and SSE-streaming API as <b>beta</b>: it may change
- * incompatibly, or be removed, in any release including a 0.x minor.
+ * Marks API as <b>beta</b>: it may change incompatibly, or be removed, in any
+ * release. That covers SSE streaming, BIDI/live, checkpoints, compiled
+ * workflows and blueprints.
  *
- * <p>The whole project is 0.x, so a minor may break API anywhere. This
- * annotation marks the surfaces that move fastest even by that standard. The
- * turn-based core ({@code PetriAgent.builder}, the stock non-streaming subnets,
- * the registry) is the settled part and changes there are called out in the
- * CHANGELOG.
+ * <p>Everything else, such as the turn-based core ({@code PetriAgent.builder},
+ * the stock non-streaming subnets, the registry), follows semantic versioning:
+ * a breaking change needs a major release. The one exception is the canonical
+ * constructors of the subnets' {@code Config} records, which may change in a
+ * minor; build those with their builders.
  */
 @Documented
 @Retention(RetentionPolicy.CLASS)
