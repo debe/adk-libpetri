@@ -601,9 +601,8 @@ class AdkSeamsTest {
      * retry loop. Each attempt counts up in {@code ctx.attemptCount()}, and a
      * body's own children take the next run ids, as the attempts of ADK's
      * loop share them. ADK reruns a failed run id; its policy's
-     * {@code shouldRetry} decides. (A compiled workflow refuses a node that
-     * reruns on resume, which {@code ctx.runNode} requires, so only this test
-     * reaches the children's run ids.)
+     * {@code shouldRetry} decides. {@code PetriWorkflowRerunTest} runs the
+     * same through a compiled workflow.
      */
     @Test
     void attempts_run_one_at_a_time_give_the_events_of_adks_own_retry_loop() {

@@ -4,6 +4,7 @@ import static com.google.common.truth.Truth.assertThat;
 import static com.google.common.truth.Truth.assertWithMessage;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.google.adk.agents.AgentMode;
 import com.google.adk.agents.LlmAgent;
 import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.FunctionNode;
@@ -18,6 +19,7 @@ import com.google.genai.types.Schema;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executors;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
@@ -333,7 +335,7 @@ class WorkflowCompilerTest {
                 Workflow.builder().name("wf").edges(new Edge(Start.INSTANCE, a),
                         new Edge(Start.INSTANCE, b), new Edge(a, custom), new Edge(b, custom)).build()));
         assertThat(e.problems().get(0).detail()).isEqualTo("j is a " + custom.getClass().getName()
-                + " that requires all predecessors, not a FunctionNode or JoinNode");
+                + " that requires all predecessors, not a FunctionNode, JoinNode or single-turn LlmAgent");
     }
 
     /** A node with ADK's policy of {@code attempts} attempts, 10 ms doubling, no jitter. */
@@ -621,19 +623,88 @@ class WorkflowCompilerTest {
     }
 
     @Test
-    void confirmations_and_waiting_nodes_are_refused() {
-        assertThat(refused(chain(fn("a", b -> b.requireConfirmation(true))))).isEqualTo("rerunOnResume");
+    void a_confirmation_is_interruptible_unnamed_and_a_plain_rerun_only_when_named() {
+        assertThat(WorkflowCompiler.compile(chain(fn("a", b -> b.requireConfirmation(true)))).interruptibleNodes())
+                .containsExactly("a");
+        var rerun = WorkflowCompiler.compile(chain(fn("a", b -> b.rerunOnResume(true))));
+        assertThat(rerun.interruptibleNodes()).isEmpty();
+        assertThat(rerun.structure().transitions().stream().map(Transition::name).toList())
+                .doesNotContain("Wf_a_ResumeRun");
+    }
+
+    /** The verifier names places, the executor types them too: a twin place would be proved but not run. */
+    @Test
+    void a_net_with_two_types_for_one_place_name_is_refused() {
+        var twins = org.libpetri.core.PetriNet.builder("twins")
+                .place(org.libpetri.core.Place.of("p", String.class))
+                .place(org.libpetri.core.Place.of("p", Integer.class)).build();
+        assertThat(assertThrows(IllegalStateException.class, () -> WorkflowCompiler.oneTypePerName(twins)))
+                .hasMessageThat().contains("place p has two token types");
+    }
+
+    @Test
+    void waiting_nodes_are_refused() {
         assertThat(refused(chain(fn("a", b -> b.waitForOutput(true))))).isEqualTo("waitForOutput");
     }
 
     @Test
-    void agent_and_nested_workflow_nodes_are_refused() {
-        var agent = LlmAgent.builder().name("agent").model("fake").build();
-        assertThat(refused(chain(agent))).isEqualTo("node type");
+    void parallel_and_nested_workflow_nodes_are_refused() {
         assertThat(refused(chain(com.google.adk.workflow.ParallelWorkers.parallelNode(fn("each")))))
                 .isEqualTo("node type");
         assertThat(refused(chain(Workflow.builder().name("inner")
                 .edges(new Edge(Start.INSTANCE, fn("x"))).build()))).isEqualTo("node type");
+    }
+
+    private static LlmAgent.Builder agent(String name) {
+        return LlmAgent.builder().name(name).model("fake");
+    }
+
+    /** An agent compiles to a function node's transitions, and only if it answers once and is done. */
+    @Test
+    void only_a_single_turn_agent_with_no_retry_policy_compiles() {
+        var single = WorkflowCompiler.compile(chain(agent("a").build())).structure();
+        var function = WorkflowCompiler.compile(chain(fn("a"))).structure();
+        assertThat(single.transitions().stream().map(Transition::name).toList())
+                .containsExactlyElementsIn(function.transitions().stream().map(Transition::name).toList());
+        WorkflowCompiler.compile(chain(agent("a").mode(AgentMode.SINGLE_TURN)
+                .subAgents(agent("helper").build()).build()));
+
+        assertThat(refused(chain(agent("a").mode(AgentMode.TASK).build()))).isEqualTo("agent mode");
+        assertThat(refused(chain(agent("a").mode(AgentMode.CHAT).build()))).isEqualTo("agent mode");
+        var tree = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(
+                chain(agent("a").subAgents(agent("helper").build()).build())));
+        assertThat(tree.problems().get(0).detail()).contains("no mode, and a parent or sub-agents");
+        assertThat(refused(chain(agent("a").nodeConfig(NodeConfig.builder()
+                .retryConfig(RetryConfig.builder().maxAttempts(2).build()).build()).build()))).isEqualTo("retry");
+        // One attempt is no loop, and a timeout stays with ADK's node runner.
+        WorkflowCompiler.compile(chain(agent("a").nodeConfig(NodeConfig.builder().timeout(Duration.ofSeconds(9))
+                .retryConfig(RetryConfig.builder().maxAttempts(1).build()).build()).build()));
+    }
+
+    @Test
+    void an_instruction_that_reads_session_state_is_refused_unless_accepted() {
+        var reader = chain(agent("a").instruction("Hi { user:name? }, {{city}}, {not a name}, {artifact.x}").build());
+        var problem = assertThrows(WorkflowTranslationException.class, () -> WorkflowCompiler.compile(reader))
+                .problems().get(0);
+        assertThat(problem.construct()).isEqualTo("state");
+        assertThat(problem.detail()).contains("[a {user:name}, a {city}]");
+        WorkflowCompiler.compile(reader, Map.of(), Set.of(), StateReads.LEGACY_READ);
+
+        // A transfer target runs inside the agent's transition, so its reads count too.
+        assertThat(refused(chain(agent("a").mode(AgentMode.SINGLE_TURN)
+                .subAgents(agent("helper").instruction("{city}").build()).build()))).isEqualTo("state");
+        assertThat(refused(chain(agent("a").globalInstruction("{city}").build()))).isEqualTo("state");
+
+        // The node's builder checks on build(), whichever other options it has.
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor()) {
+            var builder = PetriWorkflow.builder(reader).orchestratorExecutor(executor);
+            assertThrows(WorkflowTranslationException.class, builder::build);
+            builder.stateReads(StateReads.LEGACY_READ).build().close();
+            var budgeted = PetriWorkflow.builder(reader).orchestratorExecutor(executor)
+                    .backEdgeBudget("nope", "a", 1);
+            assertThat(assertThrows(WorkflowTranslationException.class, budgeted::build).problems().stream()
+                    .map(WorkflowTranslationException.Problem::construct).toList()).contains("state");
+        }
     }
 
     @Test

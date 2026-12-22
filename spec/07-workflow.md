@@ -3,11 +3,12 @@
 Python's `from_workflow` and Java's `PetriWorkflow` compile supported ADK 2
 graphs into nets whose node transitions run through ADK's own node runner.
 
-The Java port (`PetriWorkflow`, ADR 0014) covers graphs of function nodes
-and `JoinNode`s so far: fan-out and fan-in, routed edges, up to 8 terminal
+The Java port (`PetriWorkflow`, ADR 0014) covers graphs of function nodes,
+single-turn agents and `JoinNode`s so far: fan-out and fan-in, routed edges, up to 8 terminal
 nodes, cycles with or without a back-edge budget (WF-007), `maxConcurrency`,
 a node's retry policy (a loop in the net, as in Python, WF-005) and timeout,
-and opt-in pass-through `RequestInput` (WF-006). It refuses the workflow's
+and opt-in `RequestInput`, passed through or answered by a rerun (WF-006).
+It refuses an agent with its own retry policy, the workflow's
 own retry policy and timeout, more than 8 attempts or a retry delay longer
 than a net can time, a routed edge into
 a `JoinNode`, a join whose arrival may come
@@ -87,10 +88,9 @@ ADK resumability enabled is refused.
   counting up), with ADK's retry decision (`RetryConfig.shouldRetry`,
   only the node's own failure) and ADK's delay with its draw fixed at 0.5
   (`delayFor`: the middle of the jitter range for a jitter of at most 1).
-  The attempts would carry a body's own children, which take the next run
-  ids natively, but no compiled node can run children yet: `ctx.runNode`
-  needs a node that reruns on resume, which the compiler refuses, so the
-  carry is pinned at seam level only. The base safety checks fold retries;
+  The attempts carry a body's own children, which take the next run ids, as
+  natively; only a node that reruns on resume can run children
+  (`ctx.runNode`). The base safety checks fold retries;
   agreement with the run net is checked at `k=1` and `k=2` on sample
   workflows. Turn checks use the run net with retries intact.
   A rejected input is retried too, silently: an attempt the net retries
@@ -112,23 +112,29 @@ ADK resumability enabled is refused.
   pending interrupt ids. A resume matches each reply to its waiting child
   run and interrupt id. Pass-through nodes accumulate replies in response
   order and wait for the full group before continuing without a body rerun.
-  Java requires the function node to be named in `Builder.interruptible`
-  (or in the compiled workflow's interruptible names). It accepts a resume
+  Java requires the function node or agent to be named in
+  `Builder.interruptible` (or in the compiled workflow's interruptible names). It accepts a resume
   only for the matching invocation and workflow node path on the live net.
   It keeps partial joins and terminal candidates and does not run other
   bodies again to recover them. A rejected or unclaimed resume leaves a
   different parked invocation untouched. A resume by id of the latest
   successful empty completion does nothing if the live net still holds
   that completion and ADK calls the node (ADR 0014 decision 8).
-  Python additionally supports `rerun_on_resume`: a matching batch reruns
-  the node, even if it only corrects an earlier answer. The node must ask again for
-  any answers it still needs. Asking again invalidates the old answer for
-  that id. A resumed run that fails retries under its effective policy
+  A node with `rerun_on_resume` (`rerunOnResume`; every agent has it) runs
+  again instead (`Wf_N_ResumeRun`), under its run id, and must ask again for
+  any answers it still needs. In Python a matching batch reruns the node,
+  even if it only corrects an earlier answer, and asking again invalidates
+  the old answer for that id. In Java each accepted resume reruns the node
+  once any of its answers is recorded, new or not, as ADK Java does; with
+  every answer in, a route recorded before the question is replayed instead.
+  After a resumed run fails, Java refuses the same answer sent again, where
+  native ADK reruns the node (ADR 0014 decision 9). A resumed run that fails retries under its effective policy
   (WF-005) as the same run with the same answer, its attempts counting
   from 1 again, as ADK's
   node runner does on a resume. Nodes that interrupt by construction
   (`auth_config`, tools requiring confirmation) are compiled interruptible
-  without being named.
+  without being named. Java does so for a function node that requires
+  confirmation; an agent whose tool asks for one must be named there.
 - **WF-007** A budget starts with `K` individual credits. Each traversal
   moves one from remaining to spent; exhaustion fails the run with
   `LoopBudgetExhausted` (`LoopBudgetExhaustedException` in Java). A refund

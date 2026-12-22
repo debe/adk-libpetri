@@ -330,7 +330,8 @@ var runner = new InMemoryRunner(agent);             // stock ADK
 
 [`java/README.md`](java/README.md) has the full program, SSE streaming,
 Live/BIDI and the two end-to-end demos. It also covers Java's experimental
-`PetriWorkflow`, including opt-in `requestInput` for function nodes.
+`PetriWorkflow`, including single-turn agents as nodes
+and opt-in waits for the user.
 
 ## Project status
 

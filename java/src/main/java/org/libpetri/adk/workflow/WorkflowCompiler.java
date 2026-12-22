@@ -1,6 +1,7 @@
 package org.libpetri.adk.workflow;
 
 import com.google.adk.agents.Context;
+import com.google.adk.agents.LlmAgent;
 import com.google.adk.events.Event;
 import com.google.adk.workflow.Edge;
 import com.google.adk.workflow.FunctionNode;
@@ -12,6 +13,8 @@ import com.google.adk.workflow.RunNodeConfig;
 import com.google.adk.workflow.Start;
 import com.google.adk.workflow.Workflow;
 import com.google.adk.workflow.WorkflowConfigurationException;
+import io.reactivex.rxjava3.core.Completable;
+import io.reactivex.rxjava3.core.Single;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -31,6 +34,7 @@ import java.util.UUID;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
@@ -56,7 +60,8 @@ import org.libpetri.core.TransitionContext;
  * it; the package's {@code ChildRuns} also reads the child's run id, branch
  * and routes from ADK's classes, which have no public API for them yet.
  *
- * <p>It compiles graphs of {@link FunctionNode}s and {@link JoinNode}s with
+ * <p>It compiles graphs of {@link FunctionNode}s, single-turn
+ * {@link LlmAgent}s and {@link JoinNode}s with
  * fan-out and fan-in, routed edges (a node's selection fires exactly the
  * edges ADK's {@code Graph.nodesTriggeredBy} fires), cycles (bounded by a
  * caller's back-edge budget or not, ADR 0007), up to 8 terminal nodes,
@@ -136,9 +141,12 @@ import org.libpetri.core.TransitionContext;
  * ({@code _2}, {@code _3}), as in the Python port. The bookkeeping places and
  * transitions (budgets, unmatched selections, the again places,
  * {@code Wf_NewOutput_T}, the conflict ends, the retry loops) appear only in
- * a graph that needs them. In an opt-in graph a named function node can
+ * a graph that needs them. In a graph with an interruptible node (named, or
+ * a function node that requires confirmation) that node can
  * park instead of delivering an outcome. A waiting end keeps its work on
- * the net for a matching {@code wf/resumeIn}. Terminal events do not claim
+ * the net for a matching {@code wf/resumeIn}; a node that reruns on resume
+ * then takes {@code wf/N/resume}, its idle token and any permit in
+ * {@code Wf_N_ResumeRun}, with the outcomes of {@code Wf_N_Run}. Terminal events do not claim
  * the workflow's output in this mode; ADK emits it separately at successful
  * completion (ADR 0014 decision 8).
  */
@@ -421,20 +429,41 @@ public final class WorkflowCompiler {
     }
 
     /**
-     * Compiles the workflow with the given budgets and named function nodes allowed to
-     * wait on {@code requestInput}. A resumed node passes its ADK-validated answer
-     * or recorded route on without rerunning its body. Other compile-time
-     * refusals still apply.
+     * Compiles the workflow with the given budgets and named nodes allowed to
+     * wait for the user. A resumed node passes its ADK-validated answer or
+     * recorded route on without rerunning its body, unless it reruns on
+     * resume, as an agent always does: then it runs again under its run id
+     * once an answer to it is recorded, unless ADK replays a route it recorded
+     * before it asked, and may ask again. A function node
+     * that requires confirmation is interruptible without being named. Other
+     * compile-time refusals still apply.
      *
-     * @throws WorkflowTranslationException if a named node is unknown or not a function node,
+     * @throws WorkflowTranslationException if a named node is unknown, or neither a function node nor an agent,
      *                                      or the workflow cannot be compiled
      * @throws IllegalStateException        if this ADK release moved a member
      *                                      the compiled net reads (ADR 0014)
      */
     public static CompiledWorkflow compile(Workflow workflow, Map<BackEdge, Integer> budgets,
                                            Set<String> interruptibleNodes) {
+        return compile(workflow, budgets, interruptibleNodes, StateReads.REJECT);
+    }
+
+    /**
+     * As {@link #compile(Workflow, Map, Set)}, with {@code stateReads} saying
+     * whether an agent's instruction template may read session state.
+     *
+     * @throws WorkflowTranslationException listing every construct it does not compile
+     * @throws IllegalStateException        if this ADK release moved a member
+     *                                      the compiled net reads (ADR 0014)
+     */
+    public static CompiledWorkflow compile(Workflow workflow, Map<BackEdge, Integer> budgets,
+                                           Set<String> interruptibleNodes, StateReads stateReads) {
         ChildRuns.check();
-        Graph graph = plan(workflow, budgets, Set.copyOf(interruptibleNodes));
+        var parking = new HashSet<>(interruptibleNodes);
+        // A confirmation asks by construction, so its node is interruptible unnamed.
+        workflow.edges().stream().flatMap(e -> Stream.of(e.from(), e.to()))
+                .filter(WorkflowCompiler::requiresConfirmation).forEach(n -> parking.add(n.name()));
+        Graph graph = plan(workflow, budgets, Set.copyOf(parking), stateReads);
         if (graph.canPark()) WorkflowResumes.check();
         PetriNet structure = structure(workflow, graph);
         refuseClashes(workflow, graph, structure);
@@ -461,6 +490,11 @@ public final class WorkflowCompiler {
 
         boolean canPark(Node node) {
             return interruptible.contains(node.name());
+        }
+
+        /** Whether an answer runs {@code node} again, instead of passing on as its output. */
+        boolean reruns(Node node) {
+            return canPark(node) && node.rerunOnResume();
         }
 
         List<Edge> edgesOut(Node node) {
@@ -768,7 +802,8 @@ public final class WorkflowCompiler {
 
     // -- refusals -------------------------------------------------------------
 
-    private static Graph plan(Workflow workflow, Map<BackEdge, Integer> budgets, Set<String> interruptible) {
+    private static Graph plan(Workflow workflow, Map<BackEdge, Integer> budgets, Set<String> interruptible,
+                              StateReads stateReads) {
         var problems = new ArrayList<WorkflowTranslationException.Problem>();
         refuseWorkflowOptions(workflow, problems);
         refuseBudgets(workflow, budgets, problems);
@@ -778,9 +813,9 @@ public final class WorkflowCompiler {
         }
         Graph graph = graph(workflow, budgets, interruptible);
         interruptible.stream().sorted().filter(n -> graph.order().stream().noneMatch(node ->
-                node.name().equals(n) && node instanceof FunctionNode<?, ?>))
+                node.name().equals(n) && (node instanceof FunctionNode<?, ?> || node instanceof LlmAgent)))
                 .forEach(n -> problems.add(problem("interruptible", n,
-                        "only a reachable FunctionNode can be declared interruptible")));
+                        "only a reachable FunctionNode or LlmAgent can be interruptible")));
         // ADK's validation refuses a routed edge from START, so START fires each of its edges.
         if (graph.edgesOut(Start.INSTANCE).isEmpty()) {
             problems.add(problem("empty", workflow.name(), "no edge leaves START"));
@@ -788,6 +823,9 @@ public final class WorkflowCompiler {
         // Every node, in edge order: one ADK never reaches is checked too.
         for (Node node : graph.preds().keySet()) {
             refuseNode(node, graph, problems);
+            if (stateReads == StateReads.REJECT) {
+                refuseStateReads(node, problems);
+            }
         }
         List<String> terminals = graph.terminals().stream().map(Node::name).toList();
         if (terminals.size() > MAX_TERMINALS) {
@@ -861,21 +899,67 @@ public final class WorkflowCompiler {
             refuseLabels(node, graph, out);
             return;
         }
+        if (node instanceof LlmAgent agent) {
+            refuseLabels(node, graph, out);
+            refuseAgent(agent, out);
+            return;
+        }
         if (!(node instanceof FunctionNode<?, ?>)) {
             String type = node.getClass().getSimpleName().isEmpty()
                     ? node.getClass().getName() : node.getClass().getSimpleName();
             out.add(problem("node type", n, n + " is a " + type
                     + (node.requiresAllPredecessors() ? " that requires all predecessors" : "")
-                    + ", not a FunctionNode or JoinNode"));
+                    + ", not a FunctionNode, JoinNode or single-turn LlmAgent"));
             return;
         }
         refuseLabels(node, graph, out);
         refuseRetries(node, out);
-        if (node.rerunOnResume()) {
-            out.add(problem("rerunOnResume", n, n + " reruns on resume (a confirmation)"));
-        }
         if (node.waitForOutput()) {
             out.add(problem("waitForOutput", n, n + " waits for output"));
+        }
+    }
+
+    /**
+     * Whether {@code node} is a function node that asks the user to confirm
+     * its run. ADK has no getter for it, but its public builder refuses
+     * exactly such a node a {@code rerunOnResume} of false.
+     */
+    private static boolean requiresConfirmation(Node node) {
+        if (!(node instanceof FunctionNode<?, ?> function) || !function.rerunOnResume()) {
+            return false;
+        }
+        try {
+            function.toBuilder().rerunOnResume(false).build();
+            return false;
+        } catch (WorkflowConfigurationException confirms) {
+            return true;
+        }
+    }
+
+    /** Admits an agent that answers once and is done: one that runs as {@code SINGLE_TURN}. */
+    private static void refuseAgent(LlmAgent agent, List<WorkflowTranslationException.Problem> out) {
+        String n = agent.name();
+        if (agent.waitForOutput()) {
+            // The mode an agent without one takes in a tree is chat, so name that case.
+            out.add(problem("agent mode", n, n + " runs as a chat or task agent"
+                    + (agent.mode().isEmpty() ? " (it has no mode, and a parent or sub-agents)" : "")
+                    + ", which waits for the user across turns: use AgentMode.SINGLE_TURN"));
+        }
+        if (NodeAttempts.attempts(agent) > 1) {
+            out.add(problem("retry", n, n + " is an agent with a retry policy: ADK has no way to copy an"
+                    + " agent without its policy, so the net cannot run its attempts, and retries left"
+                    + " with ADK would be a loop no proof sees"));
+        }
+    }
+
+    /** Refuses {@code node} if it is an agent whose instructions read session state. */
+    private static void refuseStateReads(Node node, List<WorkflowTranslationException.Problem> out) {
+        if (node instanceof LlmAgent agent) {
+            List<String> reads = StateReads.in(agent);
+            if (!reads.isEmpty()) {
+                out.add(problem("state", agent.name(), agent.name() + "'s instructions read session state "
+                        + reads + ": the marking is the state; pass StateReads.LEGACY_READ to accept"));
+            }
         }
     }
 
@@ -1288,6 +1372,7 @@ public final class WorkflowCompiler {
         var dispatch = dispatch(graph, capped);
         for (Node node : runOrder(graph, capped)) {
             net.transition(runStructure(node, graph, capped, dispatch));
+            if (graph.reruns(node)) net.transition(resumeRunStructure(node, graph, capped, dispatch));
             retryStructure(node, graph, capped).forEach(net::transition);
             handBackStructure(node, capped).forEach(net::transition);
         }
@@ -1375,7 +1460,24 @@ public final class WorkflowCompiler {
                 .priority(-90)
                 .build());
         abortStructure(graph, net);
-        return net.build();
+        return oneTypePerName(net.build());
+    }
+
+    /**
+     * {@code net}, unless two of its places share a name. libpetri tells
+     * places apart by type too, and the verifier by name alone, so an arc
+     * with the wrong type would be proved on one place and run on another.
+     */
+    static PetriNet oneTypePerName(PetriNet net) {
+        var types = new HashMap<String, Class<?>>();
+        for (Place<?> p : net.places()) {
+            Class<?> other = types.put(p.name(), p.tokenType());
+            if (other != null && other != p.tokenType()) {
+                throw new IllegalStateException("place " + p.name() + " has two token types, " + other.getName()
+                        + " and " + p.tokenType().getName() + ": its proofs would not be about the net that runs");
+            }
+        }
+        return net;
     }
 
     /**
@@ -1514,8 +1616,32 @@ public final class WorkflowCompiler {
         if (!dispatch.isEmpty() || pausesWithQueuedInput) run.read(QUIET);
         dispatch.forEach(run::inhibitor);
         if (pausesWithQueuedInput) {
-            run.inhibitors(WorkflowResumes.parking(n), WorkflowResumes.parked(n), WorkflowResumes.ready(n));
+            run.inhibitors(WorkflowResumes.parking(n), WorkflowResumes.parked(n),
+                    WorkflowResumes.ready(node, graph));
         }
+        return run.build();
+    }
+
+    /**
+     * The run of a parked node that reruns on resume, once an answer to it
+     * has been recorded. It takes what a first run takes, with the parked
+     * run in place of the trigger, and ends as a first run does: it may
+     * retry, or ask again and park. Under a concurrency cap it too waits for
+     * the deliveries in progress ({@link #dispatch}).
+     */
+    private static Transition resumeRunStructure(Node node, Graph graph, boolean capped, List<Place<?>> dispatch) {
+        String n = node.name();
+        List<Place<Retry>> retries = NodeAttempts.attempts(node) > 1 ? List.of(retry(n, 1)) : List.of();
+        var inputs = new ArrayList<Arc.In>(List.of(Arc.In.one(WorkflowResumes.rerun(n))));
+        holds(node, capped).forEach(p -> inputs.add(Arc.In.one(p)));
+        var run = Transition.builder(WorkflowResumes.resumeRun(n))
+                .inputs(inputs.toArray(Arc.In[]::new))
+                .outputs(Arc.Out.xor(branches(node, graph, holds(node, capped), retries).toArray(Arc.Out[]::new)))
+                .read(TURN_ACTIVE)
+                .inhibitor(FAILED)
+                .inhibitor(AdkColours.TURN_ABORT);
+        if (!dispatch.isEmpty()) run.read(QUIET);
+        dispatch.forEach(run::inhibitor);
         return run.build();
     }
 
@@ -1713,6 +1839,7 @@ public final class WorkflowCompiler {
         for (Node node : graph.order()) {
             String n = node.name();
             work.add(runTransition(n));
+            if (graph.reruns(node)) work.add(WorkflowResumes.resumeRun(n));
             int attempts = NodeAttempts.attempts(node);
             if (attempts > 1) {
                 work.add(retryTransition(n));
@@ -1875,6 +2002,10 @@ public final class WorkflowCompiler {
             }
         }
         flows.put(runTransition(n), new TurnModel.Flow(takes, outcomes));
+        if (graph.reruns(node)) {
+            flows.put(WorkflowResumes.resumeRun(n),
+                    new TurnModel.Flow(with(held, WorkflowResumes.rerun(n).name()), outcomes));
+        }
     }
 
     private static Set<Set<String>> nodeOutcomes(Graph graph, Node node, Set<String> back) {
@@ -1960,7 +2091,10 @@ public final class WorkflowCompiler {
             return CompletableFuture.completedFuture(null);
         });
         for (Node node : graph.order()) {
-            actions.put(runTransition(node.name()), run(node, graph, capped, scope, false));
+            actions.put(runTransition(node.name()), run(node, graph, capped, scope, Attempt.FIRST));
+            if (graph.reruns(node)) {
+                actions.put(WorkflowResumes.resumeRun(node.name()), run(node, graph, capped, scope, Attempt.RESUMED));
+            }
             if (!folded) {
                 retryActions(node, graph, capped, scope, actions);
             }
@@ -2083,7 +2217,7 @@ public final class WorkflowCompiler {
             return;
         }
         String n = node.name();
-        actions.put(retryTransition(n), run(node, graph, capped, scope, true));
+        actions.put(retryTransition(n), run(node, graph, capped, scope, Attempt.RETRY));
         for (int i = 1; i < attempts; i++) {
             Place<Retry> waiting = retry(n, i);
             actions.put(backoffTransition(n, i), ctx -> {
@@ -2172,10 +2306,18 @@ public final class WorkflowCompiler {
     }
 
     /**
+     * What an attempt goes on from: a trigger or arrivals, the attempt that
+     * failed ({@code wf/N/again}), or a parked run with an answer
+     * ({@code wf/N/resume}).
+     */
+    private enum Attempt { FIRST, RETRY, RESUMED }
+
+    /**
      * Runs one attempt of {@code node} as a child of the turn's workflow
-     * node: the first, from its trigger or arrivals, or with {@code again}
-     * the next, from {@code wf/N/again}, under the run id of the attempt that
-     * failed. The action never blocks: it subscribes to ADK's run and
+     * node: the first from its trigger or arrivals, a retry or a resumed run
+     * under the run id of the run it goes on from. ADK looks up what that
+     * run id recorded and hands the child its answers, on a resumed run and
+     * on each retry of one; a resumed run counts its attempts from 1. The action never blocks: it subscribes to ADK's run and
      * completes when it settles, writing its outputs first. A failure the
      * node's policy retries puts the run on its retry place and hands
      * nothing back; any other failure is the turn's first or comes after
@@ -2183,7 +2325,7 @@ public final class WorkflowCompiler {
      * hand their idle token back with no outputs ({@link TurnRuns}).
      */
     private static TransitionAction run(Node node, Graph graph, boolean capped, TurnScope scope,
-                                        boolean again) {
+                                        Attempt from) {
         String name = node.name();
         // A candidate terminal must not put an output on the workflow's path until it finishes.
         // Otherwise ADK can replay that output instead of reentering a waiting workflow on its last answer.
@@ -2192,7 +2334,8 @@ public final class WorkflowCompiler {
         List<Place<Void>> back = giveBack(node, graph, capped);
         return ctx -> {
             TurnRuns runs = scope.runs();
-            Retry retried = again ? ctx.input(nextAttempt(name)) : null;
+            Retry retried = from == Attempt.RETRY ? ctx.input(nextAttempt(name)) : null;
+            WorkflowResumes.Wait resumed = from == Attempt.RESUMED ? ctx.input(WorkflowResumes.rerun(name)) : null;
             int attempt = retried == null ? 1 : retried.attempt() + 1;
             // Only a pending retry keeps what the run took.
             TurnRuns.Run run = runs.run(() -> ctx.output(cancelled(name), (Void) null));
@@ -2203,6 +2346,7 @@ public final class WorkflowCompiler {
             try {
                 turn = scope.context();
                 trigger = retried != null ? retried.trigger()
+                        : resumed != null ? resumed.trigger()
                         : node.requiresAllPredecessors() ? null : ctx.input(trigger(name));
                 call = trigger != null ? call(trigger, useAsOutput)
                         : joinCall(ctx, node, graph, useAsOutput, turn, runs);
@@ -2219,10 +2363,11 @@ public final class WorkflowCompiler {
             }
             Object outputLock = useAsOutput ? runs.outputLock() : null;
             boolean started = run.start(() -> {
-                String runId = retried != null ? retried.runId() : ChildRuns.reserve(turn, name);
-                return ChildRuns.run(turn, attemptNode, call.input(), call.config(), runId, outputLock)
-                        .subscribe(
-                                result -> completeRun(ctx, node, graph, back, runs, run, result),
+                String runId = retried != null ? retried.runId()
+                        : resumed != null ? resumed.runId() : ChildRuns.reserve(turn, name);
+                return offThread(node, turn, ChildRuns.run(turn, attemptNode, call.input(), call.config(),
+                        runId, outputLock)).subscribe(
+                                result -> completeRun(ctx, node, graph, back, runs, run, trigger, result),
                                 error -> settle(run, name, error,
                                         () -> attempt < attempts && NodeAttempts.retries(node, error,
                                                 ChildRuns.path(turn, name, runId), attempt),
@@ -2239,14 +2384,29 @@ public final class WorkflowCompiler {
         };
     }
 
+    /**
+     * {@code child}, started on the invocation's scheduler if {@code node} is
+     * an agent. ADK moves only a function node's body off the caller's
+     * thread, so an agent whose model or callback blocks would hold up the
+     * session's whole net on the orchestrator thread. ADK's own scheduler
+     * starts every node behind the same {@code completeOn}: a cancel stops
+     * the start but does not interrupt the thread of a run under way.
+     */
+    private static Single<ChildRuns.Result> offThread(Node node, Context turn, Single<ChildRuns.Result> child) {
+        return node instanceof LlmAgent
+                ? Completable.timer(0, TimeUnit.NANOSECONDS, turn.invocationContext().scheduler()).andThen(child)
+                : child;
+    }
+
     private static void completeRun(TransitionContext ctx, Node node, Graph graph, List<Place<Void>> back,
-                                    TurnRuns runs, TurnRuns.Run run, ChildRuns.Result result) {
+                                    TurnRuns runs, TurnRuns.Run run, @Nullable WfToken trigger,
+                                    ChildRuns.Result result) {
         if (result.interrupts().isEmpty()) {
             run.end(() -> sendOn(ctx, node, graph, back, runs, result));
         } else if (graph.canPark(node)) {
             run.end(() -> {
                 output(ctx, back);
-                ctx.output(WorkflowResumes.parking(node.name()), new WorkflowResumes.Wait(result));
+                ctx.output(WorkflowResumes.parking(node.name()), new WorkflowResumes.Wait(trigger, result));
             });
         } else {
             run.fail(() -> {

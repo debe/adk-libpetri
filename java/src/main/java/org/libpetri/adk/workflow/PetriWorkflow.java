@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import javax.annotation.Nullable;
@@ -83,20 +84,31 @@ import org.libpetri.smt.opennet.OpenNetContract;
  * {@code Session} per fetch. The enclosing-retry difference and the refusal
  * have one cause: ADK runs the net's nodes as dynamic children, which it
  * replays by other rules than its scheduler's. Java's compiler cannot see into
- * a node's body, so a node that reads session state is not refused, as the
- * Python port's is.
+ * a function node's body, so one that reads session state is not refused, as
+ * the Python port's is; an agent's instruction template is checked
+ * ({@link StateReads}).
  *
- * <p>{@link Builder#interruptible} opts named function nodes into
- * pass-through {@code requestInput}. A function response continues the
- * matching invocation and node path on the live session net without
- * rerunning the body. Stale replies do not consume a different wait.
+ * <p>{@link Builder#interruptible} opts named function nodes and agents into
+ * waiting for the user. A function response continues the matching
+ * invocation and node path on the live session net. A node that does not
+ * rerun on resume passes its answer on without running its body again. One
+ * that does, as every agent, runs again under its run id, with the answers
+ * ADK recorded for it, and may ask again: at each resume, as natively, once
+ * any of its answers is recorded. With every answer in, a route it recorded
+ * before it asked is replayed instead. A function node that requires confirmation
+ * waits without being named. An agent with a tool that asks for
+ * confirmation or runs long must be named. Two differences from native (ADR 0014
+ * decision 9): a rerunning node that ended with no output, no route and no
+ * closing event of its own stays done, where natively each later resume of
+ * its turn runs it again; and a resumed run that fails ends its wait, where
+ * natively the same answer can be sent again. Stale replies do not consume a different wait.
  * Partial joins, terminal candidates and edge credits survive a wait. ADK
  * emits this workflow's own output only at successful completion. A fresh
- * input discards the old continuation. App-level ADK resumability and
- * rerun-on-resume nodes remain unsupported (ADR 0014 decision 8).
+ * input discards the old continuation. App-level ADK resumability remains
+ * unsupported (ADR 0014 decision 8).
  *
  * <p>The orchestrator executor runs every session's net; it is the caller's,
- * as {@link PetriRunner}'s is. Function nodes run their bodies on the
+ * as {@link PetriRunner}'s is. Function nodes and agents run on the
  * invocation's scheduler (ADK's default); a {@code Runner} built with an
  * inline scheduler would run them on the orchestrator thread instead.
  *
@@ -129,10 +141,13 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
      * Starts building a node for {@code workflow}, compiled now, and again on
      * {@link Builder#build()} with any back-edge budgets or interruptible names.
      *
-     * @throws WorkflowTranslationException listing every construct the compiler refuses
+     * An agent's instruction that reads session state is refused on
+     * {@link Builder#build()}, unless {@link Builder#stateReads} accepts it.
+     *
+     * @throws WorkflowTranslationException listing every other construct the compiler refuses
      */
     public static Builder builder(Workflow workflow) {
-        return new Builder(WorkflowCompiler.compile(workflow), true);
+        return new Builder(WorkflowCompiler.compile(workflow, Map.of(), Set.of(), StateReads.LEGACY_READ), true);
     }
 
     /** Starts building a node with the budgets and interruptible nodes already compiled in. */
@@ -380,6 +395,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         private final boolean recompiles;
         private final Map<CompiledWorkflow.BackEdge, Integer> budgets = new LinkedHashMap<>();
         private final LinkedHashSet<String> interruptible = new LinkedHashSet<>();
+        private StateReads stateReads = StateReads.REJECT;
         private ExecutorService orchestrator;
         private PetriRunner.ExecutorFactory executors = PetriRunner.ExecutorFactory.bitmap();
 
@@ -412,9 +428,11 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
         }
 
         /**
-         * Allows these function nodes to park on {@code requestInput} and
-         * continue from ADK's replies without rerunning their bodies. Names
-         * are checked on {@link #build()}.
+         * Allows these function nodes and agents to wait for the user and
+         * continue from ADK's replies: a node that reruns on resume by
+         * running again, any other by passing its answer on. A function node
+         * that requires confirmation needs no name here. Names are checked
+         * on {@link #build()}.
          *
          * @throws IllegalStateException if the builder was given a compiled
          *                               workflow whose interruptible nodes are fixed
@@ -425,6 +443,22 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
                         + "WorkflowCompiler.compile(workflow, budgets, interruptibleNodes)");
             }
             for (String node : nodes) interruptible.add(Objects.requireNonNull(node, "interruptible node"));
+            return this;
+        }
+
+        /**
+         * Whether an agent's instruction template may read session state
+         * (default {@link StateReads#REJECT}). Checked on {@link #build()}.
+         *
+         * @throws IllegalStateException if the builder was given a compiled
+         *                               workflow, already checked
+         */
+        public Builder stateReads(StateReads stateReads) {
+            if (!recompiles) {
+                throw new IllegalStateException("a compiled workflow has its state reads checked: pass them to "
+                        + "WorkflowCompiler.compile(workflow, budgets, interruptibleNodes, stateReads)");
+            }
+            this.stateReads = Objects.requireNonNull(stateReads, "stateReads");
             return this;
         }
 
@@ -449,8 +483,8 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
             if (orchestrator == null) {
                 throw new IllegalStateException("orchestratorExecutor(...) is required");
             }
-            CompiledWorkflow net = budgets.isEmpty() && interruptible.isEmpty() ? compiled
-                    : WorkflowCompiler.compile(compiled.workflow(), budgets, interruptible);
+            CompiledWorkflow net = recompiles
+                    ? WorkflowCompiler.compile(compiled.workflow(), budgets, interruptible, stateReads) : compiled;
             return new PetriWorkflow(net, orchestrator, executors);
         }
     }

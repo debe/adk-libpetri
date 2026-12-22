@@ -1,3 +1,115 @@
+# Java workflow slice 7: agent nodes and rerun-on-resume (ADR 0014 roadmap 6)
+
+Status: contract accepted 2026-12-22; probes first.
+
+## Is slice 7 the last gap? No
+
+Checked in both compilers and google-adk 2.0.0's sources on 2026-12-22.
+Python takes any `BaseNode`; Java takes only `FunctionNode` and `JoinNode`.
+
+| Gap in Java | Python today | Where |
+|---|---|---|
+| Single-turn `LlmAgent`, `rerunOnResume` nodes | compiled | **slice 7** |
+| Nested `Workflow`, `parallelNode`, tool nodes, `ClassifierNode`, nested `PetriWorkflow`, custom `Node`, `waitForOutput` | compiled, opaque or approximated | slice 8 |
+| Translation report, route-coverage lint | present | slice 9 |
+| Routed edge into a join, a join whose arrival repeats | compiled; Java refuses, as ADK Java's barrier is status-based | slice 10 |
+| Shared registry with a key scope, idle sweep, YAML load (WF-010) | present | slice 11; whether ADK Java's loader can load a `Workflow` is not checked |
+
+Not parity gaps:
+- `mode='task'` and `'chat'` agents: Python rejects them too.
+- `multi_route`: ADK Java fires every matching route, and the net does so.
+- The workflow's own retry policy: ADK Java's children do not inherit it.
+
+Open the other way: Python's `_check_cycles` can miss an unbudgeted cycle.
+
+## Contract
+
+**Admitted**
+- An `LlmAgent` that runs as `SINGLE_TURN`: set so, or no mode, no parent
+  and no sub-agents. Its inline transfer targets run inside its transition.
+- A `FunctionNode` with `rerunOnResume`, so `ctx.runNode` works in its body.
+- Both may be named in `interruptible`. A node that asks for confirmation by
+  construction is interruptible without being named, as in Python.
+
+**Refused**, each naming the construct
+- A task or chat agent (`waitForOutput()` is true for both).
+- An agent whose instruction reads session state (`{var}`), unless the caller
+  opts in (decision 1).
+- An agent with a retry policy (decision 2).
+- Everything in slices 8 to 10.
+
+**Topology** (a rerun node N that can park; pass-through nodes unchanged)
+
+| Transition | Change |
+|---|---|
+| `Wf_Match_N` | any recorded answer makes N ready, new or not (P6, ADK's rule), not only the full group; none parks it again |
+| `Wf_N_ResumeRun` (Python's name) | takes `wf/N/resume`, N's idle and any concurrency permit; same outcomes as `Wf_N_Run`: outputs, parking, failed, cancelled, first retry; rearms no join |
+| `Wf_N_Retry` and the backoffs | also serve a resumed run: same run id, attempts from 1 |
+| Hand-backs, drops, `Wf_AbortTurn` | cover the resumed run |
+
+ADK supplies the answers: a child run started again under its old run id
+goes through `ResumeScan.intercept`, which passes `resumeInputs` and the calls
+still open. The net decides when it runs; it does not pass answers itself.
+
+**Proof obligations**
+- `TurnModel` gives `Wf_N_ResumeRun` a run's role, with Flow outcomes derived
+  from the graph, not from the net's arcs.
+- `WorkflowResumeTopologyTest` gains shapes: rerun; rerun with retry; rerun
+  under `maxConcurrency`; rerun on a budgeted cycle; rerun beside a
+  pass-through wait. Every new rule has a violating witness at `k=2`.
+  Extended in review: every outcome of a first run on any probe shape must
+  also be probed for a resumed run (18 rerun shapes).
+- Non-resumable fixtures in `spec/fixtures` must not change.
+
+## Probes before the build (each can change the contract)
+
+- P1: a single-turn agent under `ChildRuns` against native: events, authors,
+  paths, branch, output, and a terminal agent's output event.
+- P2: two sibling agents at once. `injectNodeInput` adds to and removes from
+  the shared session; compare the prompts with native.
+- P3: an agent with a long-running tool: interrupt ids, resume, second ask.
+- P4: a resumed run that fails and retries: does `childFailedThisTurn` rerun
+  it with the same answers?
+- P5: a retried body with children from `ctx.runNode`. The carry in
+  `NodeAttempts` is pinned only at seam level so far.
+
+## Steps
+
+- [x] Engineer's check-in on the two decisions below
+- [x] P1 to P5 as foil tests (`RerunChildProbesTest`): all five match native,
+      so the topology above stands. Found on the way: ADK's child run does not
+      leave the caller's thread for an agent, so a blocking model stopped the
+      net; the compiler now hops as ADK's scheduler does (ADR 0014 decision 3)
+- [x] Tracer: START -> function -> single-turn agent, scripted `BaseLlm`,
+      stock `Runner`, parity with native, `verify(2)` proven
+- [x] Agents in fan-out, joins, cycles; failure, inline transfer, abort during
+      a model call (`PetriWorkflowAgentParityTest`)
+- [x] Rerun topology, turn model and probes: 18 shapes proven at `k=2`,
+      a violating witness per new rule. Found on the way: an inhibitor on
+      `wf/N/resume` with the wrong token type was proved but guarded nothing at
+      run time; one name with two types is now refused at compile time
+- [x] Rerun actions: function node, then agent; partial answers, asking
+      again, retry after resume, dispose before and after dispatch
+      (`PetriWorkflowRerunTest`). Known differences, pinned: a silent end is
+      not run again by a later resume; a failed resume ends the wait
+- [x] Refusal tests, one per construct (agents; `WorkflowCompilerTest`)
+- [x] `spec/07-workflow.md`, `coverage-matrix.md`, ADR 0014 (decision and
+      roadmap), ADR 0002 seams, both READMEs, CLAUDE.md, CHANGELOG
+- [x] `./mvnw verify` with z3; Python `REQUIRE_Z3=1 pytest`, ruff, pyright
+- [x] Review and fix rounds until a clean review of the fixed revision
+
+## Decisions (the engineer, 2026-12-22)
+
+1. **Instructions that read session state** are refused by default, with an
+   opt-in on the builder (Python's `state="legacy_read"`). Only instruction
+   templates can be checked: Java cannot read a lambda's source.
+2. **An agent with its own retry policy is refused.** `LlmAgent` has no
+   `toBuilder()`, so the net cannot run a copy without the policy, and retries
+   left with ADK would be a loop the proofs do not see. A later ADK with a
+   copy seam lifts the refusal.
+
+---
+
 # Java workflow slice 5: the abort family (ADR 0014 roadmap 4, split)
 
 Decision (2026-12-17, the engineer): roadmap item 4 is split. Slice 5 is the abort family alone; requestInput park and resume is slice 6, agent nodes slice 7.

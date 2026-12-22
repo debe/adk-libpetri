@@ -1,6 +1,7 @@
 # ADR 0014: Java node architecture, a compiled linear Workflow first
 
-- **Status:** Accepted (slice 6: opt-in request input and resume; slice 5:
+- **Status:** Accepted (slice 7: agent nodes and nodes that rerun on resume;
+  slice 6: opt-in request input and resume; slice 5:
   the abort family; slice 4: node retries in the net and concurrent
   terminal runs; slice 3
   routes, several terminals and cycles; slice 2 compiled route-free DAGs,
@@ -9,12 +10,12 @@
   `maxConcurrency`, and a reflective read of a child's run, decision 7;
   then routes, several terminals, cycles and back-edge budgets; then node
   retries and timeouts), 2026-12-17 (the abort family), 2026-12-18
-  (opt-in request input and resume)
+  (opt-in request input and resume), 2026-12-22 (agent nodes, reruns)
 - **Scope:** Java, unreleased, on google-adk 2.0.0
   ([ADR 0013](0013-adk-java-2.0.md)) and libpetri 11.1.0. Adds
   `runner/NetNodeBase` and the package `workflow/` (`WorkflowCompiler`,
   `CompiledWorkflow`, `PetriWorkflow`, `WorkflowTranslationException`,
-  `LoopBudgetExhaustedException`),
+  `LoopBudgetExhaustedException`, `StateReads`),
   all `@Experimental`, plus the package-private `TurnScope`, `TurnRuns`,
   `ChildRuns`, `NodeAttempts`, `WorkflowResumes` and `AdkMembers` (the one
   resolver of the reflected members), and in `runner/` the package-private `TurnSignals`
@@ -228,7 +229,11 @@ delegates its output once per run; `Runner.close()` walks only agents and
    instead. A `JoinNode` runs inline on the orchestrator thread (ADK gives a
    join no retry policy or timeout, so `runChild` does not hop threads for
    it), whereas ADK's scheduler starts every node behind
-   `completeOn(scheduler)`. A retried attempt is a new child run, started
+   `completeOn(scheduler)`. An agent gets no hop from `runChild` either, and
+   a model or callback that blocks would hold up the session's whole net, so
+   the compiler starts an agent's child behind the same zero-delay timer
+   (`WorkflowCompiler.offThread`,
+   `a_blocking_model_call_holds_up_neither_its_sibling_nor_the_net`). A retried attempt is a new child run, started
    by `Wf_N_Retry` on the orchestrator thread like a first attempt. Its
    backoff is a timed transition on the net's clock, not RxJava's timer:
    under an inline scheduler a backoff therefore holds up nothing, where
@@ -423,8 +428,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    (`Scheduler.finalizeRun`). The net does the same, and terminal runs run
    at the same time, as natively. Each terminal attempt, under a per-turn
    lock (`TurnRuns.outputLock()`), clears the caller's output state and
-   claims it (`ChildRuns.run`, decision 7). Every claim starts on the net's
-   one orchestrator thread, so the lock is uncontended. ADK's `startChild`
+   claims it (`ChildRuns.run`, decision 7). Every claim but an agent's
+   starts on the net's one orchestrator thread; an agent's starts on the
+   invocation's scheduler (decision 3). ADK's `startChild`
    decodes the child's input as it claims; that this holds up the whole
    net, under the lock or not, is a matter of the thread (decision 3). The
    child's run itself is outside the lock. The net owns the turn's output: `Wf_EndTurnOutput_T`
@@ -543,11 +549,10 @@ delegates its output once per run; `Runner.close()` walks only agents and
    `NodeExecutionState.attemptCount`, so `ctx.attemptCount()` counts up,
    and for a later attempt carries the earlier attempt's `childRunCounts`
    and `childRuns`, so a body's own children would take the next run ids,
-   as ADK's attempts share them. No compiled workflow reaches that carry
-   yet: a body runs children only through `ctx.runNode`, which needs a
-   caller that reruns on resume, and the compiler refuses such nodes. It
-   is pinned at seam level only (`AdkSeamsTest`), for the agent and
-   rerun-on-resume nodes of the roadmap. ADK sends each failed attempt's error event
+   as ADK's attempts share them. Only a node that reruns on
+   resume reaches that carry, since `ctx.runNode` needs such a caller
+   (slice 7, `PetriWorkflowRerunTest`; the seam itself is pinned in
+   `AdkSeamsTest`). ADK sends each failed attempt's error event
    itself. `withTimeout` fails an attempt with `NodeTimeoutException`,
    timed from the start of the attempt's run, after its input is decoded
    (below). ADK Java does not pass a workflow's
@@ -597,9 +602,11 @@ delegates its output once per run; `Runner.close()` walks only agents and
    1; a budget or concurrency cap of `Integer.MAX_VALUE` (the bound monitor
    needs to test one token more); more than 8 attempts or a delay a net cannot time; the workflow's
    own retry policy and timeout (see *Retries and timeouts*);
-   `waitForOutput`; a node that reruns on resume (confirmations); agent
-   nodes, nested workflows and other node types (a custom node that
-   requires all predecessors included); a workflow output schema; a
+   `waitForOutput`, and so a chat or task agent; an agent with its own
+   retry policy, or one whose instruction template reads session state
+   without `StateReads.LEGACY_READ` (decision 9); nested workflows and
+   other node types (a custom node that requires all predecessors
+   included); a workflow output schema; a
    workflow that does not rerun on resume; node names that would give two
    parts of the net one name (construct `names`): a transition name, such
    as a node `Edge_x` beside a budgeted edge `x->Run` (both
@@ -865,9 +872,7 @@ delegates its output once per run; `Runner.close()` walks only agents and
    final `NodeExecutionState.attemptCount`, which the wrapper writes, and
    `childRunCounts` and `childRuns`, which it carries from the earlier
    attempt, so an attempt counts up and its body's children would take the
-   next run ids, as ADK's own attempts do (no compiled workflow reaches
-   the carry while rerun-on-resume nodes are refused, decision 5; it is
-   pinned at seam level only). `compile` checks these members only for a
+   next run ids, as ADK's own attempts do (only a node that reruns on resume reaches the carry, decision 5). `compile` checks these members only for a
    workflow with a node that retries, so a workflow without retries never
    depends on them (`a_workflow_without_retries_compiles_when_a_retry_seam_moved`,
    which renames `shouldRetry` in a class loader of its own). Writing a
@@ -947,7 +952,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
    the names with the budgets to `WorkflowCompiler.compile`. An ADK node
    root or a compiled child of a native workflow can wait, with app-level
    ADK resumability disabled. Nodes that rerun on resume and agent nodes
-   still do not compile. An undeclared node asking for input fails the turn.
+   came with decision 9. An undeclared node asking for input fails the turn.
+   A confirmation node puts its workflow in this mode without opting in, so
+   the output rules below hold for it too.
 
    - ADK sends the request as a long-running function call. The node
      releases its idle token and any concurrency permit; `wf/N/parking`
@@ -999,6 +1006,71 @@ delegates its output once per run; `Runner.close()` walks only agents and
      and abort paths; token values and ADK event ordering are integration
      test obligations, not solver claims.
 
+9. **Agent nodes and nodes that rerun on resume (slice 7).** The compiler
+   admits an `LlmAgent` that runs as `SINGLE_TURN` and a `FunctionNode`
+   with `rerunOnResume`, so a body may run children with `ctx.runNode`.
+   Either may be named in `interruptible`. A function node that requires
+   confirmation is interruptible without being named; the compiler finds
+   it through the public builder, which refuses exactly such a node a
+   `rerunOnResume` of false. ADK has no public way to see that an agent's
+   tool asks for confirmation, so such an agent must be named, where the
+   Python port finds it.
+
+   - **When a parked node runs again.** `Wf_Match_N` sends a node that
+     reruns on resume to `wf/N/resume` once any of its answers is
+     recorded, in this turn or an earlier one, whether or not the resume
+     brought it something new. That is ADK's own rule
+     (`ResumeScan.intercept`, probe P6), so a sibling's answer can run the
+     node again. With every answer in, ADK replays a route the node recorded
+     before it asked instead, and the resumed run sends that on. With no
+     answer recorded it parks again. A pass-through
+     node still waits for its whole group (decision 8).
+   - **The resumed run.** `Wf_N_ResumeRun` (the Python port's name) takes
+     the parked run, the node's idle token and any concurrency permit, and
+     has the outcomes of `Wf_N_Run`: it sends on, asks again and parks,
+     fails, is cancelled, or enters the retry loop, with its attempts
+     counted from 1. The parked token carries the original trigger and run
+     id. ADK looks up what that run id recorded and hands the child its
+     answers, on each retry too; the net decides only when it runs. Under
+     a concurrency cap it waits for the deliveries in progress, as a first
+     run does.
+   - **Proof.** `TurnModel` treats `Wf_N_ResumeRun` as a run, its outcomes
+     derived from the graph. `WorkflowResumeTopologyTest` proves the turn
+     claims at `k=2` on 18 more shapes: alone, routed, retried, retried under a cap,
+     on a budgeted cycle, under a cap beside a pass-through answer that
+     feeds a join or a budgeted edge, and feeding a join, a budgeted edge or
+     one node twice, or as a terminal that runs twice, the last
+     group with and without a cap. It requires a
+     violating witness for each new rule on those shapes, and that every
+     outcome a first run has on any probe shape is among a resumed run's. libpetri tells places
+     apart by name and token type, the verifier by name alone. A net with
+     two types for one place name is therefore refused at compile time
+     (`oneTypePerName`): its proofs would not be about the net that runs.
+   - **Known difference: silent ends.** ADK reads a node's progress from its
+     events. Natively a rerunning node that ended with no output and no
+     route runs again at each later resume of its turn, unless its own last
+     event since the answer shows it finished. It has none if the body
+     returned nothing, even if a child sent one, and a function call or
+     response does not count, as after an agent's tool that skips the
+     summary. The marking knows that the node ended, and the net does not
+     run it again
+     (`a_run_that_ended_silently_is_not_run_again_by_a_later_answer_as_it_is_natively`,
+     `an_agent_that_ended_on_a_tool_response_is_not_run_again_as_it_is_natively`).
+   - **Known difference: a failed resume.** Natively the client can send the
+     same answer again after the resumed run failed, and the node reruns.
+     Compiled, a failure ends the turn and its wait (decision 8), so the
+     second answer is refused and the user starts afresh
+     (`a_resumed_run_that_fails_ends_its_wait_where_natively_the_answer_can_be_sent_again`).
+     An agent has no retry in the net, so one failed model call on a resume
+     is enough. Keeping the wait would be a change of topology.
+   - **Agents.** An agent with its own retry policy is refused: `LlmAgent`
+     has no `toBuilder()`, so the net cannot run a copy without the
+     policy, and retries left with ADK would be a loop no proof sees. An
+     instruction template that reads session state is refused unless the
+     caller passes `StateReads.LEGACY_READ`; an instruction provider's
+     code cannot be checked. `PetriWorkflowAgentParityTest` and
+     `PetriWorkflowRerunTest` compare both kinds of node with native runs.
+
 ## Roadmap (later slices)
 
 1. ~~Routes and back edges with `back_edge_budget` (ADR 0007)~~ (slice 3,
@@ -1020,7 +1092,8 @@ delegates its output once per run; `Runner.close()` walks only agents and
    cleanup or serves a live turn to its end (decision 2).
 5. ~~`requestInput` park and resume~~ (slice 6, decision 8). Pass-through
    function nodes and the last empty completion on a live runner.
-6. Agent nodes (`LlmAgent` single turn) and rerun-on-resume nodes.
+6. ~~Agent nodes (`LlmAgent` single turn) and rerun-on-resume nodes~~
+   (slice 7, decision 9).
 7. Registry parity with Python: shared registries with a key scope, an idle
    sweep, a hold while a turn runs, close on collection, and the rest of the
    turn helpers shared with `PetriAgent` (the abort signalling is shared

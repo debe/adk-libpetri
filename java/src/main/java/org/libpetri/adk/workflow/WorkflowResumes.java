@@ -77,9 +77,10 @@ final class WorkflowResumes {
 
     record Unclaimed(@Nullable RuntimeException error) {}
 
-    record Wait(Set<String> ids, String runId, @Nullable String branch) {
-        Wait(ChildRuns.Result result) {
-            this(result.interrupts(), result.runId(), result.branch());
+    /** A run that asked: what it asked, where it ran, and the trigger a rerun starts from again. */
+    record Wait(WfToken trigger, Set<String> ids, String runId, @Nullable String branch) {
+        Wait(WfToken trigger, ChildRuns.Result result) {
+            this(trigger, result.interrupts(), result.runId(), result.branch());
         }
 
         @Nullable Object answer(Map<String, Object> answers) {
@@ -96,6 +97,8 @@ final class WorkflowResumes {
     static Place<Wait> parking(String node) { return Place.of("wf/" + node + "/parking", Wait.class); }
     static Place<Wait> parked(String node) { return Place.of("wf/" + node + "/parked", Wait.class); }
     static Place<ChildRuns.Result> ready(String node) { return Place.of("wf/" + node + "/resume", ChildRuns.Result.class); }
+    /** {@link #ready}'s place for a node that reruns on resume: the parked run itself, not its answer. */
+    static Place<Wait> rerun(String node) { return Place.of("wf/" + node + "/resume", Wait.class); }
     static Place<WfToken> deferred(String node) { return Place.of("wf/" + node + "/deferred", WfToken.class); }
 
     private static String park(String node) { return "Wf_Park_" + node; }
@@ -103,16 +106,22 @@ final class WorkflowResumes {
     private static String defer(String node) { return "Wf_Defer_" + node; }
     private static String restore(String node) { return "Wf_Restore_" + node; }
     private static String deliver(String node) { return "Wf_" + node + "_Resume"; }
+    static String resumeRun(String node) { return "Wf_" + node + "_ResumeRun"; }
     private static String endWaiting(String node) { return "Wf_EndTurnWaiting_" + node; }
 
     private static List<Node> nodes(Graph graph) {
         return graph.order().stream().filter(graph::canPark).toList();
     }
 
+    /** Where a match sends {@code node} once it may go on. */
+    static Place<?> ready(Node node, Graph graph) {
+        return graph.reruns(node) ? rerun(node.name()) : ready(node.name());
+    }
+
     static void addWork(Graph graph, List<Place<?>> work) {
         for (Node node : nodes(graph)) {
             work.add(parking(node.name()));
-            work.add(ready(node.name()));
+            work.add(ready(node, graph));
         }
     }
 
@@ -149,8 +158,8 @@ final class WorkflowResumes {
             }
             net.transition(live(park(n), parking(n)).outputs(Arc.Out.and(parked(n), QUIET)).build());
             net.transition(scanning(match(n), parked(n)).outputs(Arc.Out.xor(
-                    Arc.Out.and(parking(n), QUIET), Arc.Out.and(ready(n), QUIET))).build());
-            net.transition(live(deliver(n), ready(n)).outputs(answerOut(node, graph)).build());
+                    Arc.Out.and(parking(n), QUIET), Arc.Out.and(ready(node, graph), QUIET))).build());
+            if (!graph.reruns(node)) net.transition(live(deliver(n), ready(n)).outputs(answerOut(node, graph)).build());
             net.transition(Transition.builder(endWaiting(n)).inputs(Arc.In.one(TURN_ACTIVE))
                     .reads(done).read(parked(n)).inhibitors(work).inhibitors(FAILED, TURN_ABORT)
                     .outputs(Arc.Out.and(EVENT_OUT, TURN_PERMIT, PARKED)).priority(-100).build());
@@ -215,7 +224,8 @@ final class WorkflowResumes {
         for (Node node : nodes(graph)) {
             String n = node.name();
             waiting.add(endWaiting(n));
-            work.addAll(List.of(park(n), deliver(n)));
+            work.add(park(n));
+            if (!graph.reruns(node)) work.add(deliver(n));
             scan.add(match(n));
             if (graph.repeats().contains(node)) {
                 work.add(defer(n));
@@ -252,8 +262,9 @@ final class WorkflowResumes {
         flows.put(DISCARD, flow(Set.of(waiting)));
         for (Node node : nodes(graph)) {
             String n = node.name();
-            Set<Set<String>> result = answerTransfers(graph, node);
-            flows.put(deliver(n), new TurnModel.Flow(Set.of(ready(n).name(), q), result));
+            if (!graph.reruns(node)) {
+                flows.put(deliver(n), new TurnModel.Flow(Set.of(ready(n).name(), q), answerTransfers(graph, node)));
+            }
             flows.put(endWaiting(n), flow(Set.of(active), EVENT_OUT.name(), permit, waiting));
             flows.put(park(n), flow(Set.of(parking(n).name(), q), parked(n).name(), q));
             flows.put(match(n), new TurnModel.Flow(Set.of(parked(n).name(), q),
@@ -282,11 +293,13 @@ final class WorkflowResumes {
         for (Node node : nodes(graph)) {
             String n = node.name();
             actions.put(park(n), move(parking(n), parked(n)));
-            actions.put(match(n), ctx -> match(scope, n, ctx));
-            actions.put(deliver(n), ctx -> {
-                WorkflowCompiler.sendOn(ctx, node, graph, List.of(QUIET), scope.runs(), ctx.input(ready(n)));
-                return CompletableFuture.completedFuture(null);
-            });
+            actions.put(match(n), ctx -> match(scope, n, graph.reruns(node), ctx));
+            if (!graph.reruns(node)) {
+                actions.put(deliver(n), ctx -> {
+                    WorkflowCompiler.sendOn(ctx, node, graph, List.of(QUIET), scope.runs(), ctx.input(ready(n)));
+                    return CompletableFuture.completedFuture(null);
+                });
+            }
             if (graph.repeats().contains(node)) {
                 actions.put(defer(n), move(trigger(n), deferred(n)));
                 actions.put(restore(n), move(deferred(n), trigger(n)));
@@ -344,11 +357,21 @@ final class WorkflowResumes {
                 + " at " + origin.path() + " on this session's net");
     }
 
-    private static CompletableFuture<Void> match(TurnScope scope, String node, TransitionContext ctx) {
+    /**
+     * Decides whether a parked run goes on in this turn. As ADK does, a node
+     * that reruns on resume runs again once any of its answers is recorded,
+     * in this turn or an earlier one ({@code ResumeScan.intercept}, which
+     * may still replay a route recorded before the question); any
+     * other node waits for its whole group.
+     */
+    private static CompletableFuture<Void> match(TurnScope scope, String node, boolean reruns,
+                                                 TransitionContext ctx) {
         Wait wait = ctx.input(parked(node));
         var child = ctx.read(SCAN).child(node, wait);
         var answers = child == null ? Map.<String, Object>of() : answers(child);
-        if (answers.keySet().containsAll(wait.ids())) {
+        if (reruns && !answers.isEmpty()) {
+            ctx.output(rerun(node), wait);
+        } else if (!reruns && answers.keySet().containsAll(wait.ids())) {
             var routes = routes(child);
             // ADK replays a recorded selection before using a non-rerunning node's answers as output.
             var result = new ChildRuns.Result(routes.isPresent() ? null : wait.answer(answers),

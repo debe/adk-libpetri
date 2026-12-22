@@ -53,18 +53,28 @@ existed.
   cap, new runs wait for edge and join deliveries to finish before competing
   for permits. Ties follow static order (DEFAULT last), which can differ
   from ADK's queue when routes or repeated triggers change the order.
-  A named function node can park on `requestInput` (`Builder.interruptible`).
-  Under stock ADK, answering its function call continues the same invocation
-  without rerunning the body. The live session net keeps partial joins,
+  A single-turn `LlmAgent` compiles as a node. One with its own retry policy
+  is refused, and so is one whose instruction template reads session state
+  unless `Builder.stateReads(StateReads.LEGACY_READ)` accepts it.
+  A named function node or agent can wait for the user
+  (`Builder.interruptible`). Under stock ADK, answering its function call
+  continues the same invocation. A node that does not rerun on resume passes
+  its answer on without rerunning the body. One that does (`rerunOnResume`,
+  every agent) runs again under its run id (`Wf_N_ResumeRun`) with its
+  recorded answers, may ask again, and retries under its policy. A function node that
+  requires confirmation waits without being named. A rerunning node that
+  ended silently is not run again by a later resume, and after a resumed run
+  fails the same answer is refused; natively both run the node again (ADR
+  0014 decision 9). The live session net keeps partial joins,
   terminal candidates and remaining edge credits through the wait. The
   workflow's own output appears only at successful completion. A fresh
   input supersedes a wait; an aborted claimed resume cannot be restarted
   by replying again. An undeclared request fails the turn. App-level ADK
   resumability remains unsupported.
   Every other construct is refused with a `WorkflowTranslationException`
-  naming it: any node that is not a `FunctionNode` or `JoinNode` (agent
-  nodes, nested workflows, a custom node that requires all predecessors),
-  confirmations and nodes that wait for output, a routed edge into a
+  naming it: any node that is not a `FunctionNode`, `JoinNode` or single-turn
+  `LlmAgent` (nested workflows, a custom node that requires all
+  predecessors), nodes that wait for output (chat and task agents included), a routed edge into a
   `JoinNode`, a join whose arrival may come again other than once for each
   of its runs (a kept arrival that repeats, or a repeating arrival beside
   another taken one; ADK Java's barrier is status-based, and the check is

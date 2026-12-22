@@ -477,8 +477,8 @@ move to 1.15, and [ADR 0013](../docs/adr/0013-adk-java-2.0.md) the move to
 
 ADK 2.0's graph API also carries the first, experimental slices of Java's
 move to the Python port's architecture: `PetriWorkflow` (package
-`workflow`, `@Experimental`) compiles a `Workflow` of function nodes and
-joins (fan-out and fan-in, routed edges, several terminal nodes, cycles with
+`workflow`, `@Experimental`) compiles a `Workflow` of function nodes,
+single-turn agents and joins (fan-out and fan-in, routed edges, several terminal nodes, cycles with
 or without a back-edge budget, `maxConcurrency`, a node's timeout, and its
 retry policy as a loop in the net) and runs it as an ADK node
 (`App.rootNode`, or a child node). A fresh input gets its full allowance
@@ -491,7 +491,7 @@ can run first. A ready join blocks an ordinary end, not failure or abort.
 Replacing an already-filled join slot with a repeated arrival is not
 supported. Unsupported constructs are refused with a `WorkflowTranslationException`.
 
-Opt in to ADK `requestInput` by naming the function node that can ask:
+Opt in to waiting for the user by naming the function node or agent that can ask:
 
 ```java
 var node = PetriWorkflow.builder(workflow)
@@ -502,14 +502,26 @@ var node = PetriWorkflow.builder(workflow)
 
 Run it as a node under stock ADK with app resumability disabled. Reply
 with an ADK function response carrying the request's id. The reply resumes
-that node without rerunning its body. The live session net keeps partial
-joins, terminal candidates and unspent edge budgets across the wait. In
-an opt-in graph ADK emits the workflow's own output only when it finishes,
+that node. A node that does not rerun on resume passes the answer on without
+running its body again. One that does, as every agent, runs again under its run
+id and reads the answers from `ctx.resumeInputs()`; it does so at each resume
+once any of its answers is recorded, as natively, and may ask again. With every
+answer in, a route it recorded before it asked is replayed instead. A function
+node that requires confirmation waits without being named; an agent whose
+tool asks for confirmation or runs long must be named. The live session net keeps partial
+joins, terminal candidates and unspent edge budgets across the wait. In a graph
+with an interruptible node ADK emits the workflow's own output only when it finishes,
 not when a terminal first produces a candidate. A stale reply is refused
 without disturbing another invocation's wait. Disposing a resume that
 claimed its wait discards that continuation. A fresh input supersedes an
-unanswered invocation; a closed runner cannot resume it. Agent nodes and
-nodes that rerun on resume are not supported.
+unanswered invocation; a closed runner cannot resume it. If the resumed
+turn fails, for example on a model error, the wait is gone and the same answer is
+refused, where native ADK would run the node again.
+
+An agent node must run as `SINGLE_TURN`: set that mode, or give it no mode, no
+parent and no sub-agents. One with its own retry policy is refused. So is one
+whose instruction reads session state (`{var}`), unless you pass
+`.stateReads(StateReads.LEGACY_READ)`.
 
 When a compiled turn is disposed and its abort is accepted, no new work
 starts, pending retries are dropped without waiting out their backoffs, and
@@ -566,7 +578,8 @@ src/main/java/org/libpetri/adk/
 │   ├── ChildRuns.java                     # package-private: a child run's id, branch, routes, output claim, the turn's output (reflection)
 │   ├── NodeAttempts.java                  # package-private: a node's attempts, ADK's retry decision and delay (reflection)
 │   ├── WorkflowResumes.java               # package-private: waiting, reply matching and resume admission
-│   ├── AdkMembers.java                    # package-private: resolves the reflected ADK members, checking their types
+│   ├── StateReads.java                    # whether an agent's instruction may read session state
+│   ├── AdkMembers.java                     # package-private: resolves the reflected ADK members, checking their types
 │   ├── PetriWorkflow.java                 # the net as an ADK node, plus verify(k)
 │   ├── TurnScope.java                     # package-private link from a session's net to the turn
 │   ├── TurnRuns.java                      # package-private: one turn's runs in flight and whether it is failing or aborted

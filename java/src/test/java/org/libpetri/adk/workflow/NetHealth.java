@@ -4,6 +4,7 @@ import static com.google.common.truth.Truth.assertWithMessage;
 
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.extension.AfterEachCallback;
 import org.junit.jupiter.api.extension.ExtensionContext;
@@ -30,6 +31,13 @@ import org.libpetri.event.NetEvent;
 final class NetHealth implements AfterEachCallback {
 
     private final List<String> failures = new CopyOnWriteArrayList<>();
+    private volatile Consumer<String> completed = name -> { };
+
+    /** {@link #factory()}, passing each completed transition's name to {@code completed}. */
+    PetriRunner.ExecutorFactory recording(Consumer<String> completed) {
+        this.completed = completed;
+        return factory();
+    }
 
     /** The default executor factory, with every net it builds watched. */
     PetriRunner.ExecutorFactory factory() {
@@ -59,6 +67,7 @@ final class NetHealth implements AfterEachCallback {
                             failures.add(f.transitionName() + ": " + f.exceptionType() + ": " + f.errorMessage());
                     case NetEvent.TransitionTimedOut t ->
                             failures.add(t.transitionName() + ": exceeded its deadline of " + t.deadline());
+                    case NetEvent.TransitionCompleted c -> completed.accept(c.transitionName());
                     default -> { }
                 }
                 delegate.append(event);

@@ -111,14 +111,15 @@ final class ChildRuns {
      * per turn), a {@code useAsOutput} child first clears the output an
      * earlier terminal attempt gave {@code parent} and claims it, under the
      * lock, so terminal runs may overlap. ADK reads the child's input as it
-     * claims, on the subscribing thread: a run action subscribes on the
-     * net's one orchestrator thread, so a slow input decoding (user code:
-     * the input type's constructor or conversion) of any node holds up the
+     * claims, on the subscribing thread. That is the invocation's scheduler
+     * for an agent, and the net's one orchestrator thread for any other
+     * node, whose slow input decoding (user code: the input type's
+     * constructor or conversion) therefore holds up the
      * whole session's net until it returns, where ADK's scheduler starts
      * each run off its loop thread. The decoding also runs before the
      * child's own runner, so the node's timeout does not bound it, where
-     * natively it does (ADR 0014 decision 5). The lock adds nothing to that
-     * wait: every claim starts on that one thread, so it is uncontended.
+     * natively it does (ADR 0014 decision 5). The lock can
+     * be contended only by a terminal agent's claim, off that thread.
      * The lock orders only these claims: ADK withdraws a claim off it when
      * a sibling's attempt fails, and records a sibling's emitted
      * output on {@code parent} off it too. Either may land between a

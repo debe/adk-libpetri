@@ -22,7 +22,8 @@ import javax.annotation.Nullable;
  *
  * <p>One lock, this instance's, guards the registry, the failing flag and
  * every run's subscription. Runs start on the net's orchestrator thread,
- * one at a time, but they settle, fail and cancel on whichever thread
+ * one at a time (an agent's child then hops to the invocation's scheduler),
+ * but they settle, fail and cancel on whichever thread
  * their child ends on, and those take the lock. A run subscribes outside
  * it, so no foreign code runs under it: with an inline scheduler the
  * child's body runs inside {@code subscribe}, and a sibling's failure on
@@ -103,11 +104,11 @@ final class TurnRuns {
      * The lock under which this turn's terminal runs clear and claim the
      * workflow node's output ({@link ChildRuns#run}): they run at the same
      * time, and each claim must find the output free. It orders only these
-     * claims, not ADK's own writes of the output state. Every claim starts
-     * on the net's one orchestrator thread, so the lock is uncontended; ADK
-     * decodes the child's input as it claims, on that thread, so a slow
-     * decoding holds up the whole net, under this lock or not
-     * ({@link ChildRuns#run}).
+     * claims, not ADK's own writes of the output state. A function node's or
+     * join's claim starts on the net's one orchestrator thread; an agent's
+     * starts on the invocation's scheduler, so there the lock may be
+     * contended. ADK decodes the child's input as it claims, so a function
+     * node's slow decoding holds up the whole net ({@link ChildRuns#run}).
      */
     Object outputLock() {
         return outputLock;

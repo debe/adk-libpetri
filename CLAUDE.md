@@ -17,9 +17,9 @@ over `LiveConnection`. There is no ADK source fork.
 The repo follows libpetri's multi-language layout: `java/` and `python/`
 (ADK Python 2.x, `adk_libpetri`), eventually `typescript/` and `rust/`. The
 Python port mirrors the Java runtime and adds `from_workflow`, which compiles
-an ADK 2 graph `Workflow` into a net; Java compiles graphs of function nodes
-and `JoinNode`s with routes, several terminals, cycles, a node's retries
-and timeout, the abort family, and opt-in pass-through `requestInput`
+an ADK 2 graph `Workflow` into a net; Java compiles graphs of function nodes,
+single-turn agents and `JoinNode`s with routes, several terminals, cycles, a
+node's retries and timeout, the abort family, and opt-in waits for the user
 (`PetriWorkflow`, ADR 0014). Shared contracts and the subnet structure
 fixtures both ports golden-check live in `spec/`.
 
@@ -171,10 +171,11 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   per-session executor map), `SessionCheckpointStore`
   (`@Experimental` drain-then-save on teardown / `resumeFrom`
   checkpoints) and `SessionKey`.
-- **`workflow/`** (`@Experimental`, graphs of function nodes and
-  `JoinNode`s with routes, several terminals, cycles, a node's retries
-  as a loop in the net, Python's abort family, and opt-in pass-through
-  `requestInput`; accepted aborts drop pending retries without waiting out
+- **`workflow/`** (`@Experimental`, graphs of function nodes,
+  single-turn agents and `JoinNode`s with routes, several terminals, cycles,
+  a node's retries as a loop in the net, Python's abort family, and opt-in
+  waits for the user, passed through or answered by a rerun
+  (`Wf_N_ResumeRun`); accepted aborts drop pending retries without waiting out
   their backoffs, ADR 0014):
   `WorkflowCompiler` (an ADK 2 `Workflow` to a net with the Python
   compiler's names; every other construct refused with a
@@ -182,7 +183,8 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   back-edge budgets and `unbudgetedCycles()`), `PetriWorkflow` (a
   `NetNodeBase` that runs the net as an ADK node, plus `verify(k)`,
   `Builder.backEdgeBudget` and `Builder.interruptible`),
-  `LoopBudgetExhaustedException`, and the
+  `LoopBudgetExhaustedException`, `StateReads` (whether an agent's
+  instruction template may read session state), and the
   package-private `TurnModel` (the turn model the turn claims of
   `verify(k)` are proved on: the run net with each turn-scoped place and
   transition copied per epoch, a client that sends inputs, aborts and
@@ -196,8 +198,7 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   branch and routes, each terminal's claim of the caller's output and the
   turn's output written as ADK's scheduler writes it) and `NodeAttempts`
   (a node's attempts: ADK's retry decision and delay, the attempt count and
-  the child runs carried between attempts, a carry no compiled workflow
-  reaches while rerun-on-resume nodes are refused), both reading ADK's classes
+  the child runs carried between attempts, a carry only rerun-on-resume nodes reach), both reading ADK's classes
   through reflection, and `WorkflowResumes` (the park, resume and unclaimed
   phases and ADK's per-child recovered answers), all through `AdkMembers`,
   which checks member types (ADR 0014 decisions 7 and 8).

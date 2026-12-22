@@ -45,10 +45,8 @@ import javax.annotation.Nullable;
  *   <li>the private {@code NodeExecutionState.childRunCounts} and
  *       {@code childRuns}: ADK's attempts of a node share them, so the
  *       children a body runs with {@code ctx.runNode} take run ids after
- *       those of the attempt before. No compiled workflow reaches this
- *       carry yet: {@code ctx.runNode} needs a caller that reruns on
- *       resume, which the compiler refuses, so only {@code AdkSeamsTest}
- *       runs it. It is there for the nodes that will (ADR 0014 roadmap).</li>
+ *       those of the attempt before. Only a node that reruns on resume
+ *       reaches this carry, since {@code ctx.runNode} needs such a caller.</li>
  * </ul>
  * Every member is resolved once, through {@link AdkMembers}, which checks
  * its types; {@link #check()} fails with the member's name when an ADK

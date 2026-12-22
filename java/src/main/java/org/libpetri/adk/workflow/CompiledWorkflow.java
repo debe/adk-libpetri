@@ -25,7 +25,7 @@ import org.libpetri.core.Token;
  *                  depth-first back edges (Kahn's, from START, successors in
  *                  edge order whether or not the edge is budgeted)
  * @param budgets   the traversals each budgeted edge allows per turn (ADR 0007)
- * @param interruptibleNodes function nodes that may pause on {@code requestInput}
+ * @param interruptibleNodes nodes that may wait for the user: those named, and those that require confirmation
  * @param structure the net, every transition a passthrough, its retry loops
  *                  included (only the independent-arrival bounds fold them away)
  */

@@ -260,7 +260,13 @@ Cheap, ordered, and stops early when nothing on our surface moved.
    `recoveredChildren(InvocationContext)` (keys are `name@runId`), and
    `ResumeScan.RecoveredNode.resolvedResponses` and `route`. Check that
    `childRunCounts` still allocates the next new run after a resume and
-   that a null resolved answer has a key (decision 8).
+   that a null resolved answer has a key (decision 8). Re-read
+   `ResumeScan.intercept` too: a node that reruns on resume must still run
+   again once `resolvedResponses` is not empty (a route recorded before the
+   question replays once none is open), and `FunctionNode.Builder.build`
+   must still refuse a `rerunOnResume` of false only for a node that requires
+   confirmation (decision 9; `RerunChildProbesTest` and
+   `PetriWorkflowRerunTest` fail if either moves).
    For the output state, re-read what
    the claim relies on: `claimOutputDelegation` accepts only `NO_OUTPUT`,
    only a failure calls `releaseOutputDelegation`, and

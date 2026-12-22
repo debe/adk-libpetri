@@ -109,9 +109,9 @@ Python's `Workflow` does not model it either.
 
 **At run time.** The adapters admit one turn per session at a time, in
 arrival order: `PetriAgent` and `PetriWorkflow` in both ports (Java's
-`PetriWorkflow` compiles graphs of function nodes and `JoinNode`s with
-routes, several terminals, cycles, a node's retries and timeout, and opt-in
-pass-through `RequestInput`, ADR 0014), and `PetriNet` in Python.
+`PetriWorkflow` compiles graphs of function nodes, single-turn agents and `JoinNode`s
+with routes, several terminals, cycles, a node's retries and timeout, and
+opt-in `RequestInput`, ADR 0014), and `PetriNet` in Python.
 One exception: in Java's `PetriWorkflow`, a turn that waited behind a
 transition failure runs on the session's next net, behind any turn that
 reached that net first. An invocation that goes away before its answer
@@ -552,7 +552,7 @@ its tests in both ports.
 | One turn at a time; permit, idle, terminal and join-arrival bounds; a cap bounds concurrency permits; turn claims on the unfolded model | route-free DAGs with independent safety arrivals and a sequenced turn client, `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
 | Bounds on each terminal's output and on budget credits; turn claims also checked on an unbudgeted loop, without a termination promise | routed and multi-terminal graphs, budgeted and unbudgeted loops, and a cyclic join, `PetriWorkflow.verify(2)` | Java: `workflow/WorkflowCompilerRoutesTest` | [ADR 0014](adr/0014-java-node-architecture.md) |
 | Turn claims checked through public verification and against mutants; probes require a violating witness per normalized rule; both model builders agree arc for arc on the same Java fixture run nets | retry, fan-out, join, route, cap, loop and conflict shapes; Python also repeated arrivals and interrupted turns, `k=2` | Java: `workflow/TurnModelTest`, `workflow/WorkflowTopologyProbeTest`, `spec/SpecFixturesTest`; Python: `tests/workflow/test_turn_claims.py`, `test_turn_model_fixtures.py`, `test_topology_probe.py` | [ADR 0014](adr/0014-java-node-architecture.md) |
-| Resume admission, waiting, abort recovery and outcome accounting; scan and handoff rules tested by mutation | Java's opt-in function nodes, `k=2` | `workflow/WorkflowResumeTopologyTest`; ADK entry, reply values, join retention and cancellation through `workflow/PetriWorkflowResumeTest` | [ADR 0014, decision 8](adr/0014-java-node-architecture.md#decision) |
+| Resume admission, waiting, abort recovery and outcome accounting; scan and handoff rules tested by mutation | Java's interruptible function and agent nodes, passed through or rerun, `k=2` | `workflow/WorkflowResumeTopologyTest`; ADK entry, reply values, join retention and cancellation through `workflow/PetriWorkflowResumeTest` and `workflow/PetriWorkflowRerunTest` | [ADR 0014, decisions 8 and 9](adr/0014-java-node-architecture.md#decision) |
 | Safety and turn verdicts agree on the retry-folded and run nets at `k=1` and `k=2`; the folded shape is the one-attempt net | a retried node, a capped retry beside a sibling, and a join of retried predecessors | Java: `workflow/WorkflowCompilerTest` (`folding_the_retry_loop_keeps_the_verdicts`, `the_folded_net_is_the_net_with_one_attempt_per_node`) | [ADR 0014](adr/0014-java-node-architecture.md) |
 | Each blueprint's `prove:` claims, including a composed net that mounts the race twice and an `llm_agent` | YAML blueprints | Python: `tests/net`, `demos/patterns/yaml` | [YAML or JSON](../README.md#write-the-net-in-yaml-or-json) |
 | One answer at rest, no stranded reply, and a join only on matching names | Search and recommendations (one turn for count, two for orphan checks) | Python: `tests/net/test_authoring.py` | [Motif](../python/src/adk_libpetri/net/AUTHORING.md#search-and-recommendations-assemble-only-matching-replies) |
