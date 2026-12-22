@@ -16,9 +16,16 @@ import org.libpetri.core.Transition;
  * turn's answer, as a session does: the net a claim over several turns is
  * proved on. The Java counterpart of Python's {@code turn_spec}.
  *
- * <p>{@code turn:next} moves the answer from {@code eventOut} to
- * {@code turn:answered} and puts the next input on {@code userIn}, as often as
- * {@code turn:remaining} has tokens. It waits until no node run is in flight,
+ * <p>A turn starts with {@code turn:waiting}. {@code turn:answer} takes one
+ * token off {@code eventOut} for it and marks {@code turn:answered};
+ * {@code turn:drop:answer} takes any other the turn puts there, which the
+ * runtime does not send. A turn without an answer of its own keeps
+ * {@code turn:waiting}, so no other turn's answer can stand in for it. No
+ * transition of a blueprint may test {@code eventOut}, so taking its tokens
+ * changes nothing the net does.
+ *
+ * <p>{@code turn:next} takes {@code turn:answered} and puts the next input on
+ * {@code userIn}, as often as {@code turn:remaining} has tokens. It waits until no node run is in flight,
  * since a turn lasts that long. To see the runs, each node transition {@code T}
  * is split: {@code T} takes its inputs and marks {@code inflight:T:run};
  * {@code complete:T:run} puts its output down. The names have the shape of
@@ -33,18 +40,26 @@ import org.libpetri.core.Transition;
  *
  * @param net       the net to verify
  * @param remaining holds the inputs still to send
- * @param rest      where the model's own tokens are at rest once the last turn has its answer
- * @param quiet     the places that start with a token
+ * @param waiting   holds a token while a turn has no answer: starts with one, never at rest
+ * @param answered  holds the last turn's answer at rest, where the net itself has {@code eventOut}
+ * @param quiet     start with a token each, and are at rest with it
  */
-record TurnOrder(PetriNet net, Place<Void> remaining, List<Place<?>> rest, List<Place<?>> quiet) {
+record TurnOrder(PetriNet net, Place<Void> remaining, Place<Void> waiting, Place<Void> answered,
+        List<Place<?>> quiet) {
 
     static final String NEXT = "turn:next";
+
+    /** {@code place} as the model has it at rest: an answer is on {@link #answered}. */
+    Place<?> atRest(Place<?> place) {
+        return place.equals(AdkColours.EVENT_OUT) ? answered : place;
+    }
 
     static TurnOrder of(PetriNet net, Set<String> nodes) {
         Set<String> used = Stream.concat(net.places().stream().map(Place::name),
                 net.transitions().stream().map(Transition::name)).collect(Collectors.toSet());
         Place<Void> remaining = unit(used, "turn:remaining");
-        Place<?> answered = Place.of(unused(used, "turn:answered"), AdkColours.EVENT_OUT.tokenType());
+        Place<Void> waiting = unit(used, "turn:waiting");
+        Place<Void> answered = unit(used, "turn:answered");
         var running = new ArrayList<Place<?>>();
         var quiets = new ArrayList<Place<?>>();
         var ordered = PetriNet.builder(net.name());
@@ -69,14 +84,21 @@ record TurnOrder(PetriNet net, Place<Void> remaining, List<Place<?>> rest, List<
             if (t.outputSpec() != null) complete.outputs(t.outputSpec());
             ordered.transition(complete.build());
         }
+        ordered.transition(Transition.builder(unused(used, "turn:answer"))
+                .inputs(Arc.In.one(waiting), Arc.In.one(AdkColours.EVENT_OUT))
+                .outputs(Arc.Out.place(answered))
+                .build());
+        ordered.transition(Transition.builder(unused(used, "turn:drop:answer"))
+                .inputs(Arc.In.one(AdkColours.EVENT_OUT))
+                .reads(answered)
+                .build());
         ordered.transition(Transition.builder(unused(used, NEXT))
-                .inputs(Arc.In.one(remaining), Arc.In.one(AdkColours.EVENT_OUT))
-                .outputs(Arc.Out.and(AdkColours.USER_IN, answered))
+                .inputs(Arc.In.one(remaining), Arc.In.one(answered))
+                .outputs(Arc.Out.and(AdkColours.USER_IN, waiting))
                 .reads(quiets.toArray(Place<?>[]::new))
                 .inhibitors(running.toArray(Place<?>[]::new))
                 .build());
-        return new TurnOrder(ordered.build(), remaining,
-                Stream.<Place<?>>concat(Stream.of(answered), quiets.stream()).toList(), List.copyOf(quiets));
+        return new TurnOrder(ordered.build(), remaining, waiting, answered, List.copyOf(quiets));
     }
 
     private static Place<Void> unit(Set<String> used, String name) {

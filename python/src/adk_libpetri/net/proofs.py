@@ -29,7 +29,8 @@ them key by key.
   (``turn:next`` moves it to ``turn:released``), and node runs of earlier
   turns may still be in flight (ADR 0010). Without a release, a ν relay node
   (:attr:`Names.relays`) is not split either, so ``turn:next`` does not wait
-  for its runs (see :func:`turn_spec`).
+  for its runs (see :func:`turn_spec`). ``deadlock_free`` asks every turn for
+  an answer (and a release) of its own: see ``answers`` in :func:`turn_spec`.
 * **environment** -- the places tokens arrive on from outside: the ``env:``
   places, and for a safety claim ``turnAbort`` too (the runner signals it on
   any failure or abort, at any time). By default each arrives at most ``k``
@@ -65,7 +66,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any, Generic, Literal, assert_never, overload
 
@@ -78,13 +79,14 @@ from .._spec import (
     VOID,
     And,
     NetSpec,
+    Out,
     OutPlace,
     Place,
     TransitionSpec,
     _out_places,
     one,
 )
-from ..runner.turn import failure_scope, is_abort_place
+from ..runner.turn import ends_turn, is_abort_place
 from .blueprint import (
     _ALIGNMENT_CLAIMS,
     _AT_REST_CLAIMS,
@@ -109,6 +111,12 @@ TURNS_ANSWERED = "turn:answered"
 TURNS_QUIET = "turn:quiet"
 TURNS_RELEASED = "turn:released"
 TURNS_BUSY = "turn:busy"
+TURNS_WAITING = "turn:waiting"
+TURNS_UNRELEASED = "turn:unreleased"
+TURN_ANSWER = "turn:answer"
+TURN_RELEASE = "turn:release"
+TURN_DROP_ANSWER = "turn:drop:answer"
+TURN_DROP_RELEASE = "turn:drop:release"
 
 # Every-turn proofs (:func:`turn_spec` with ``session=True``) wait for libpetri to
 # fire turn:next only at rest (a verify option naming rest transitions). Without
@@ -116,11 +124,6 @@ TURNS_BUSY = "turn:busy"
 # is still enabled, which the eager executor never does, and reports violations
 # no run has. Until then claims keep the bounded turns their scope names.
 SESSION_PROOFS = False
-
-
-def _turn_end(place: str) -> bool:
-    """A place the runner signals when a turn ends early: an abort, a ``turnFailed``."""
-    return is_abort_place(place) or failure_scope(place) is not None
 
 
 def _drained(spec: NetSpec) -> set[str]:
@@ -225,7 +228,7 @@ def _describe(
         parts.append("the first turn only")
     elif turns is not None:
         text = f"the first {turns} turns only, each input after the previous {after}"
-        if after == "answer" and any(_turn_end(p) for p in places):
+        if after == "answer" and any(ends_turn(p) for p in places):
             # turn:next takes an answer: an aborted turn has none, so the model
             # puts no input after it (the runtime does, once the abort is taken).
             # With a release it takes the release, which an aborted turn may
@@ -1000,13 +1003,17 @@ class _Run:
     """Turns in sequence (two or more run on :func:`turn_spec`), or ``None``."""
     session: bool = False
     """The claim runs on :func:`turn_spec`'s session: every turn, without end."""
+    answers: bool = False
+    """The claim asks each turn for its answer (:func:`turn_spec`, ``answers=True``)."""
 
     @property
     def model(self) -> str:
-        """Which net the claim is checked on: ``session``, ``turns`` or ``net``."""
+        """Which net the claim is checked on: ``session``, ``turns`` or ``net``, the
+        last two with ``+answers`` when each turn must have its own."""
         if self.session:
             return "session"
-        return "turns" if self.turns is not None and self.turns > 1 else "net"
+        base = "turns" if self.turns is not None and self.turns > 1 else "net"
+        return base + "+answers" if self.answers else base
 
 
 def _untested(spec: NetSpec) -> list[Place[Any]]:
@@ -1030,7 +1037,32 @@ def _ordered_turn_places(bp: Blueprint) -> tuple[Place[Any], Place[Any]] | None:
     return user_in, event_out
 
 
-def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
+def _generator(bp: Blueprint) -> Callable[[str], str]:
+    """Checks each name the turn model adds against the net's own."""
+    used = set(bp.spec.transition_names)
+
+    def generated(name: str) -> str:
+        if name in used or bp.spec.has_place(name):
+            raise BlueprintError(
+                "prove",
+                f"the ordered-turn model would add {name!r}, which the net already uses",
+                "rename the conflicting place or transition in the blueprint",
+                bp.source,
+            )
+        used.add(name)
+        return name
+
+    return generated
+
+
+def _one_turn(bp: Blueprint) -> NetSpec:
+    """The net with one turn on it, which must get its answer (:func:`_answer_steps`)."""
+    ports = _ordered_turn_places(bp)
+    assert ports is not None
+    return bp.spec.with_transitions(*_answer_steps(bp, ports[1], _generator(bp)))
+
+
+def turn_spec(bp: Blueprint, *, session: bool = False, answers: bool = False) -> NetSpec | None:
     """``bp``'s net as a session runs it turn after turn.
 
     ``session``: the turns never end. ``turn:next`` takes no ``turn:remaining``
@@ -1080,6 +1112,10 @@ def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
     added (it would order a node's start in one turn against its start in the
     next, which the runtime allows).
 
+    ``answers`` (``deadlock_free``): the model also takes answers off
+    ``eventOut`` as the runtime does (:func:`_answer_steps`), and ``turn:next``
+    then waits for the turn's ``turn:answered`` (or ``turn:released``) mark.
+
     A node whose run carries a ν name (:attr:`Names.relays`) is not split:
     libpetri cannot follow a name through a split (VER-004), so the verifier
     fires it as one step. A run with no in-flight state needs no wait, and the
@@ -1101,38 +1137,33 @@ def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
     user_in, event_out = ports
     spec = bp.spec
 
-    used = set(spec.transition_names)
-
-    def generated(name: str) -> str:
-        if name in used or spec.has_place(name):
-            raise BlueprintError(
-                "prove",
-                f"the ordered-turn model would add {name!r}, which the net already uses",
-                "rename the conflicting place or transition in the blueprint",
-                bp.source,
-            )
-        used.add(name)
-        return name
-
+    generated = _generator(bp)
     next_turn = generated(TURN_NEXT)
     counted = () if session else (one(Place(generated(TURNS_LEFT), VOID)),)
+    steps = _answer_steps(bp, event_out, generated) if answers else ()
+    waits = (Place(TURNS_WAITING, VOID),) if answers else ()
     if bp.release is not None:
         release = spec.place_named(bp.release)
         assert release is not None
+        if answers:
+            release, kept = Place(TURNS_RELEASED, VOID), (Place(TURNS_UNRELEASED, VOID), *waits)
+        else:
+            kept = () if session else (Place(generated(TURNS_RELEASED), VOID),)
         nxt = TransitionSpec(
             next_turn,
             (*counted, one(release)),
-            OutPlace(user_in)
-            if session
-            else And((OutPlace(user_in), OutPlace(Place(generated(TURNS_RELEASED), VOID)))),
+            _marks(user_in, *kept),
             resets=tuple(p for p in _untested(spec) if p.name != user_in.name) if session else (),
         )
-        return NetSpec(
-            spec.name, (*spec.transitions, nxt), spec.extra_places, spec.ports, spec.membership
-        )
-    answered = None if session else Place(generated(TURNS_ANSWERED), event_out.token_type)
+        ts = [*spec.transitions, nxt, *steps]
+        return NetSpec(spec.name, tuple(ts), spec.extra_places, spec.ports, spec.membership)
+    if answers:
+        answer, kept = Place(TURNS_ANSWERED, VOID), waits
+    else:
+        answer = event_out
+        kept = () if session else (Place(generated(TURNS_ANSWERED), event_out.token_type),)
     nodes = set(split_nodes(bp))
-    ts: list[TransitionSpec] = []
+    ts = list(steps)
     running: list[Place[Any]] = []
     quiets: list[Place[Any]] = []
     busy: Place[Any] | None = None
@@ -1168,8 +1199,8 @@ def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
     ts.append(
         TransitionSpec(
             next_turn,
-            (*counted, one(event_out)),
-            OutPlace(user_in) if answered is None else And((OutPlace(user_in), OutPlace(answered))),
+            (*counted, one(answer)),
+            _marks(user_in, *kept),
             reads=tuple(quiets),
             inhibitors=tuple(running),
             resets=tuple(p for p in _untested(spec) if p.name not in (user_in.name, event_out.name))
@@ -1178,6 +1209,56 @@ def turn_spec(bp: Blueprint, *, session: bool = False) -> NetSpec | None:
         )
     )
     return NetSpec(spec.name, tuple(ts), spec.extra_places, spec.ports, spec.membership)
+
+
+def _marks(*places: Place[Any]) -> Out:
+    outs = tuple(OutPlace(p) for p in places)
+    return outs[0] if len(outs) == 1 else And(outs)
+
+
+def _answer_steps(
+    bp: Blueprint, event_out: Place[Any], generated: Callable[[str], str]
+) -> tuple[TransitionSpec, ...]:
+    """What the runtime does with ``eventOut`` and release tokens (``NetScope``).
+
+    A turn starts ``turn:waiting``. ``turn:answer`` takes one answer for it and
+    marks ``turn:answered``; ``turn:drop:answer`` takes one that comes while no
+    turn waits, which nobody gets. With a release place, ``turn:unreleased``,
+    ``turn:release``, ``turn:released`` and ``turn:drop:release`` do the same for
+    the release. A turn left without its own keeps its ``turn:waiting`` or
+    ``turn:unreleased`` token at rest, and neither is ever a sink: no other
+    turn's answer can stand in for it. No transition of the net may test
+    ``eventOut`` or the release place, so taking their tokens changes nothing
+    the net does.
+    """
+    waiting = Place(generated(TURNS_WAITING), VOID)
+    answered = Place(generated(TURNS_ANSWERED), VOID)
+    # One turn at a time: an answered turn is one that no longer waits. Turns that
+    # overlap (a release) may be both, so there the test is that none waits.
+    drop = TransitionSpec(
+        generated(TURN_DROP_ANSWER),
+        (one(event_out),),
+        reads=() if bp.release is not None else (answered,),
+        inhibitors=(waiting,) if bp.release is not None else (),
+    )
+    steps = (
+        TransitionSpec(generated(TURN_ANSWER), (one(waiting), one(event_out)), OutPlace(answered)),
+        drop,
+    )
+    if bp.release is None:
+        return steps
+    release = bp.spec.place_named(bp.release)
+    assert release is not None
+    unreleased = Place(generated(TURNS_UNRELEASED), VOID)
+    released = Place(generated(TURNS_RELEASED), VOID)
+    # The next input waits for the release, so one turn at most is unreleased.
+    return (
+        *steps,
+        TransitionSpec(
+            generated(TURN_RELEASE), (one(unreleased), one(release)), OutPlace(released)
+        ),
+        TransitionSpec(generated(TURN_DROP_RELEASE), (one(release),), reads=(released,)),
+    )
 
 
 def split_nodes(bp: Blueprint) -> tuple[str, ...]:
@@ -1337,7 +1418,7 @@ def _session_run(bp: Blueprint, claim: Claim, o: ProofOptions) -> _Run:
     places = [p for p in bp.env if p != C.USER_IN.name and p not in seeded]
     # The net's turnAbort and each instance's own (runner.turn.abort_places), and
     # the turnFailed places the runner signals on a failure.
-    aborts = [p.name for p in bp.spec.places if _turn_end(p.name)]
+    aborts = [p.name for p in bp.spec.places if ends_turn(p.name)]
     if not deadlock:
         places += [a for a in aborts if a not in places and a not in seeded]
     mode: EnvMode | None = ("bounded", 1, 1) if places else None
@@ -1389,7 +1470,7 @@ def _common(kwargs: dict[str, Any], o: ProofOptions, bp: Blueprint) -> list[str]
 
 
 def _sink_options(
-    kwargs: dict[str, Any], bp: Blueprint, claim: Claim, o: ProofOptions, ordered: bool
+    kwargs: dict[str, Any], bp: Blueprint, claim: Claim, o: ProofOptions, turns: int | None
 ) -> None:
     if claim.kind == "terminates_at_sink":
         kwargs["sink_places"] = list(claim.places)
@@ -1399,16 +1480,21 @@ def _sink_options(
     sinks = list(o.sinks if o.sinks is not None else bp.rest)
     if bp.release is not None and bp.release not in sinks:
         sinks.append(bp.release)  # Nothing in the net consumes the release place.
-    if ordered:
-        # turn:next keeps the old answers (or releases) on their own place.
-        # turn:remaining is not a sink: a net that never answers cannot advance.
-        if bp.release is None:
-            sinks += [TURNS_ANSWERED, *(quiet_place(t) for t in split_nodes(bp))]
-        else:
-            sinks.append(TURNS_RELEASED)
+    when = {m: list(ps) for m, ps in (o.sinks_when or {}).items()}
+    if turns is not None:
+        # The model takes each turn's answer and release off their places
+        # (_answer_steps): where the author names those, their marks stand for them.
+        # turn:remaining, turn:waiting and turn:unreleased are never sinks.
+        marks = {C.EVENT_OUT.name: TURNS_ANSWERED}
+        if bp.release is not None:
+            marks[bp.release] = TURNS_RELEASED
+        sinks = [marks.get(p, p) for p in sinks]
+        if turns > 1 and bp.release is None:
+            sinks += [quiet_place(t) for t in split_nodes(bp)]
+        when = {marks.get(m, m): [marks.get(p, p) for p in ps] for m, ps in when.items()}
     kwargs["sink_places"] = sinks
-    if o.sinks_when is not None:
-        kwargs["sink_places_when"] = {m: list(ps) for m, ps in o.sinks_when.items()}
+    if when:
+        kwargs["sink_places_when"] = when
 
 
 def _alignment_scope(claim: Claim) -> str:
@@ -1437,6 +1523,7 @@ def _run(
     seeded = set(o.initial_marking or ())
     mode: EnvMode | None
     turns: int | None = None
+    answers = False
     if o.environment is not None:
         places = list(o.environment)
         mode = o.mode
@@ -1451,6 +1538,11 @@ def _run(
             turns = n
             m = kwargs["initial_marking"]
             m[C.USER_IN.name] = m.get(C.USER_IN.name, 0) + 1
+            answers = claim.kind == "deadlock_free"
+            if answers:
+                m[TURNS_WAITING] = 1
+                if bp.release is not None:
+                    m[TURNS_UNRELEASED] = 1
             if n > 1:
                 m[TURNS_LEFT] = n - 1
                 if bp.release is None:
@@ -1460,7 +1552,7 @@ def _run(
         # the runner signals every one of them on an abort or a failure.
         # A failure also signals the turnFailed places (runner.turn.failure_scope).
         for p in bp.spec.places:
-            if _turn_end(p.name) and p.name not in places and p.name not in seeded:
+            if ends_turn(p.name) and p.name not in places and p.name not in seeded:
                 places.append(p.name)
     if not places:
         mode = None
@@ -1474,7 +1566,7 @@ def _run(
         kwargs["environment_places"] = places
         kwargs["environment_mode"] = _lp_mode(mode)
     ordered = turns is not None and turns > 1
-    _sink_options(kwargs, bp, claim, o, ordered)
+    _sink_options(kwargs, bp, claim, o, turns)
     injecting = quiescent and mode is not None and mode[0] != "arrivals"
     nu_kwargs, nu_notes = _nu_kwargs(bp, o, ordered, injecting)
     kwargs.update(nu_kwargs)
@@ -1485,7 +1577,7 @@ def _run(
     scope = _describe(places, mode, turns, seeded_inputs, after)
     scope = _final_rest_scope(scope, claim, turns, mode, seeded_inputs, after)
     scope += _alignment_scope(claim)
-    return _Run(kwargs, scope, tuple(notes), turns)
+    return _Run(kwargs, scope, tuple(notes), turns, answers=answers)
 
 
 def claim_options(
@@ -1504,7 +1596,9 @@ def claim_spec(bp: Blueprint, claim: Claim | ContractClaim, k: int | None = None
 def _spec_for(bp: Blueprint, model: str) -> NetSpec:
     if model == "net":
         return bp.spec
-    spec = turn_spec(bp, session=model == "session")
+    if model == "net+answers":
+        return _one_turn(bp)
+    spec = turn_spec(bp, session=model == "session", answers=model == "turns+answers")
     assert spec is not None
     return spec
 
@@ -1544,9 +1638,9 @@ def _contract_arrivals(
     bp: Blueprint, ins: tuple[str, ...], initial: Mapping[str, int], where: str
 ) -> tuple[ContractArrival, ...]:
     consumed = {i.place.name for t in bp.spec.transitions for i in t.inputs}
-    inferred = tuple(p for p in ins if p in consumed and not _turn_end(p))
+    inferred = tuple(p for p in ins if p in consumed and not ends_turn(p))
     covered = set(inferred) | initial.keys()
-    missing = [p for p in dict.fromkeys((*ins, *bp.env)) if p not in covered and not _turn_end(p)]
+    missing = [p for p in dict.fromkeys((*ins, *bp.env)) if p not in covered and not ends_turn(p)]
     if missing:
         raise BlueprintError(
             f"{where}.arrive",

@@ -149,12 +149,14 @@ def test_release_counts_all_answers_at_rest(k: int) -> None:
     assert "at rest of the whole modeled run" in count.scope, count.scope
 
 
-def test_release_with_a_dropped_answer_is_deadlock_free_but_undercounts() -> None:
+def test_release_with_a_dropped_answer_leaves_a_turn_without_one() -> None:
     data = _release_with_count(2)
     data["transitions"]["Rel_Drop"] = {"in": ["guarded"]}
     bp = parse_blueprint(data["name"], body(data), nodes=nodes_of(data))
     deadlock, count = verify_blueprint(bp, k=2)
-    assert deadlock.proven, deadlock.result.report
+    assert deadlock.violated, deadlock.result.report
+    assert deadlock.result.counterexample_trace is not None
+    assert deadlock.result.counterexample_trace[-1].get("turn:waiting")
     result = count.result
     assert count.violated, result.report
     fires, markings = result.counterexample_transitions, result.counterexample_trace

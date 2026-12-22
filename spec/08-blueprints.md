@@ -45,7 +45,10 @@ files must give.
   node's exception.
 - **NET-007** The turn: the input is injected on `userIn`; the first
   non-partial `eventOut` token ends the turn, an `Event` yielded as the node's
-  event and any other value becoming its output. The invocation stays open
+  event and any other value becoming its output. A net at rest without an
+  answer fails the turn (`NetRunError`), unless an `env:` place other than
+  `userIn` that a transition takes or reads could still move it, or the turn
+  is already released. The invocation stays open
   until the turn's in-flight node runs finish. A session's net serves one turn
   at a time; a node transition that fires with no turn open runs in the next
   turn's invocation. A `str` input becomes a user `Content` on a
@@ -55,7 +58,7 @@ files must give.
 - **NET-008** Every load error is a `BlueprintError` naming the YAML key path,
   the file and a fix; an unknown top-level key gets a did-you-mean hint. A
   bare `nodes:` entry, a key named `args` at any depth and an arc that tests
-  `eventOut` are load errors; `adk-libpetri check` prints a pydantic error as
+  `eventOut` are load errors, as is a seed on it; `adk-libpetri check` prints a pydantic error as
   one line per field.
 - **NET-009** `subnets:` mounts a child blueprint (`net:`) or a stock subnet
   (`stock:` `llm_agent`, `llm_step`, `tool_dispatch`, `router`, configured
@@ -93,7 +96,9 @@ files must give.
   With no `environment` the inputs come turn by turn (the next after an answer
   and the turn's node runs, or after `turn.release` when set): the first two
   turns for `deadlock_free` and `joined_or_dead_lettered`, the first for
-  other ordinary claims. The ordered-turn proof refuses to reuse an authored
+  other ordinary claims. `deadlock_free` needs an answer (and the release, when
+  set) of its own from every one of these turns; an `environment` or a seeded
+  `userIn` replaces the turn order, and this check with it. The ordered-turn proof refuses to reuse an authored
   name for its generated bookkeeping. Each verdict states its scope. Every
   `env:` place, and for a safety claim
   every `turnAbort` and `turnFailed` (the net's own and each mount's

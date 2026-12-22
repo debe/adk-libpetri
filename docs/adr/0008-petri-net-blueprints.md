@@ -358,7 +358,9 @@ loader refuses the option on a net with nodes unless
   `error:` branch). A mounted child's relay is checked against the child's
   own names; where those do not cover it, it is assumed, with a note.
 - A turn ends on `eventOut` only, so a turn that ends elsewhere (a stock
-  `llm_agent`'s `transfer`) hangs; `deadlock_free` over two turns reports it.
+  `llm_agent`'s `transfer`) fails once the net rests, or hangs if a token on
+  an `env:` place could still move it; `deadlock_free` over two turns reports
+  it.
 - A mounted child's own `prove:` does not run with the parent; `verify
   --recursive` runs it on the child alone.
 - `k` rewrites only `arrivals` bounds; `bounded` and `always` ignore it.

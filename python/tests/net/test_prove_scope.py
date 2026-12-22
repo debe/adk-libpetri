@@ -283,7 +283,10 @@ def test_a_mounted_llm_agents_resting_places_are_default_sinks() -> None:
     bp2 = parse_blueprint(
         "assistant_net", {"subnets": bp_llm_subnets(), "prove": DEADLOCK}, nodes=LLM
     )
-    assert claim_options(bp2, bp2.proof.claims[0])["sink_places"][:3] == list(bp.rest)
+    assert claim_options(bp2, bp2.proof.claims[0])["sink_places"][:3] == [
+        "turn:answered",
+        *bp.rest[1:],
+    ]
 
 
 def test_a_mounted_llm_agents_own_abort_arrives_in_its_safety_claims() -> None:
@@ -293,19 +296,30 @@ def test_a_mounted_llm_agents_own_abort_arrives_in_its_safety_claims() -> None:
 
 
 @requires_z3
-def test_a_mounted_llm_agent_is_deadlock_free_for_a_turn_with_the_default_sinks() -> None:
+def test_a_mounted_llm_agents_transfer_is_a_turn_without_an_answer() -> None:
     from adk_libpetri.net import verify_blueprint
 
     bp = parse_blueprint(
         "assistant_net", {"subnets": bp_llm_subnets(), "prove": DEADLOCK}, nodes=LLM
     )
-    [one] = verify_blueprint(bp, k=1)
-    assert one.proven, one.result.report
-    # Two turns: a transfer ends the first turn with nothing on eventOut, and
-    # a PetriNet turn ends on eventOut only, so the second never comes.
-    [two] = verify_blueprint(bp)
-    assert two.violated
-    assert (two.result.counterexample_transitions or [])[-1] == "assistant/LlmAgent_EmitTransfer"
+    # A transfer ends the turn with nothing on eventOut, and a PetriNet turn ends
+    # on eventOut only: that turn, and with two of them the first, has no answer.
+    for k in (1, 2):
+        [proof] = verify_blueprint(bp, k=k)
+        assert proof.violated, proof.result.report
+        fires = proof.result.counterexample_transitions or []
+        assert "assistant/LlmAgent_EmitTransfer" in fires, fires
+    # The default sinks cover the rest: with the transfer answered, it is proven.
+    subnets = bp_llm_subnets()
+    subnets["assistant"]["bind"]["transfer"] = "handoff"
+    answered = {
+        "places": {"handoff": {"type": "TransferTarget"}},
+        "subnets": subnets,
+        "transitions": {"Handoff": {"in": ["handoff"], "out": "eventOut", "action": "emit"}},
+        "prove": DEADLOCK,
+    }
+    [proof] = verify_blueprint(parse_blueprint("assistant_net", answered, nodes=LLM))
+    assert proof.proven, proof.result.report
 
 
 DEADLOCK = {"claims": ["deadlock_free"]}

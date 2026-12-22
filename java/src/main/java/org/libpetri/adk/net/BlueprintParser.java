@@ -357,7 +357,7 @@ final class BlueprintParser {
         Map<String, Object> body = "deadlock_free".equals(raw)
                 ? new LinkedHashMap<>(Map.of("deadlock_free", true)) : mapping(path, raw, CLAIM);
         Options options = options(path + ".options", body.get("options")).over(shared);
-        check(path, options);
+        check(path, options, body.containsKey("deadlock_free"));
         String written = freeText(path + ".label", body.get("label"), "");
         String label = written.isEmpty() ? null : written;
         boolean deadlock = body.containsKey("deadlock_free");
@@ -382,7 +382,13 @@ final class BlueprintParser {
     }
 
     /** What the options would leave out of the run a claim is about, which would make it hold of nothing. */
-    private void check(String path, Options options) {
+    private void check(String path, Options options, boolean deadlock) {
+        if (deadlock && options.environment() == null && options.initialMarking() != null
+                && !options.initialMarking().containsKey(AdkColours.USER_IN)
+                && options.initialMarking().getOrDefault(AdkColours.EVENT_OUT, 0) > 0) {
+            throw new BlueprintException(path, "initial_marking puts an answer on eventOut: deadlock_free would "
+                    + "take it for the first turn's", "leave eventOut out, and let the net answer");
+        }
         Integer seeded = options.initialMarking() == null ? null : options.initialMarking().get(AdkColours.USER_IN);
         if (seeded != null && seeded == 0) {
             throw new BlueprintException(path, "initial_marking gives userIn 0 tokens, so the net would do nothing "

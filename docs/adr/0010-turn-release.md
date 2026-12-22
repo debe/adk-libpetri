@@ -96,8 +96,12 @@ turn-N+1 start of the same node, which the runtime allows. `turn:next` reads
 nothing the node transitions write, so it is independent of all of them for
 VER-024's partial-order reduction.
 
-- `deadlock_free` covers two turns with `eventOut` and `turn:released` among
-  the sinks. Each verdict's scope reads "k turns, each input after the
+- `deadlock_free` covers two turns, and every turn needs an answer and a
+  release of its own. For this claim each turn starts with a `turn:waiting`
+  and a `turn:unreleased` token, never sinks. `turn:answer` and `turn:release`
+  swap them for `turn:answered` and `turn:released` as the tokens come;
+  `turn:drop:answer` and `turn:drop:release` take one that no turn waits for,
+  as the runtime does. `turn:next` then takes `turn:released`. Each verdict's scope reads "k turns, each input after the
   previous release".
 - Safety claims cover overlapping turns. `place_bound: {place: eventOut,
   bound: 1}` no longer holds per turn (two answers may be pending); state the
@@ -108,9 +112,9 @@ VER-024's partial-order reduction.
   `turn:next` does not remove earlier answers from `eventOut`. The count is
   a total at rest of the whole modeled success run, not a claim about each
   turn boundary, delivery timing, action behavior, or which invocation got
-  which answer. Adding only a drain that competes for `guarded` leaves strict
-  deadlock freedom proven at `k=2` but violates the count with a confirmed
-  drop witness (`tests/net/test_release.py`).
+  which answer. Adding only a drain that competes for `guarded` violates
+  both at `k=2`, the count with a confirmed drop witness
+  (`tests/net/test_release.py`).
 - A failed or aborted turn admits the next input without a release. The
   model does not cover that, as ADR 0008's turn model does not cover the
   next input after a failed turn: the claims are about turns that do not

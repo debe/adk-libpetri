@@ -80,14 +80,15 @@ from .._net_node import SCOPE_ATTACHMENT, NetNodeBase
 from .._spec import And, NetSpec, Out, Timeout, Xor, _out_places
 from ..bridge import NodeEventStore, TransitionFailure
 from ..bridge.event_store_bridge import tokens_for
-from ..runner.petri_runner import Builder, PetriRunner
+from ..runner.petri_runner import BEGAN_AT, Builder, PetriRunner
 from ..runner.session_registry import SessionExecutorRegistry
-from ..runner.turn import FAILURE_HOOK
+from ..runner.turn import FAILURE_HOOK, ends_turn
 from ..workflow.compiler import TurnScope
 from .blueprint import (
     TOP_KEYS,
     Blueprint,
     BlueprintError,
+    NetLog,
     NetRunError,
     NetScope,
     package_of,
@@ -114,6 +115,13 @@ class _Release:
 
 
 _RELEASE = _Release()
+
+
+class _NoAnswer:
+    """What the egress of a turn of ``net`` gets when it rests without an answer."""
+
+    def __init__(self, net: str) -> None:
+        self.net = net
 
 
 # ----------------------------------------------------------------------------
@@ -275,13 +283,16 @@ class _EgressTap:
         self._scope = scope
         self._timeouts = timeouts or {}
         self._release = release
+        self._keyed = scope.log.keyed if scope is not None else frozenset[str]()
         self._pending: list[Any] = []
+        self._owed = 0
+        """Tokens a timed-out firing has yet to put down: they follow its end."""
         self._timed_out: tuple[str, frozenset[str]] | None = None
         self.stream: HotStream[Any] = HotStream()
 
     @property
     def captures_tokens(self) -> bool | list[str]:
-        return tokens_for((C.EVENT_OUT.name,), self._delegate)
+        return tokens_for((C.USER_IN.name, C.EVENT_OUT.name, *self._keyed), self._delegate)
 
     def is_enabled(self) -> bool:
         return True
@@ -295,6 +306,42 @@ class _EgressTap:
         self._pending = []
 
     def append(self, event: Any) -> None:
+        self._follow(event)
+        self._route(event)
+        self._follow_end(event)
+        if self._delegate is not None:
+            self._delegate.append(event)
+
+    def _follow(self, event: Any) -> None:
+        """Keep the scope's :class:`NetLog`. An answer is routed after its token is
+        heard, but before its firing ends: a net with one on its way is not at rest."""
+        scope, t = self._scope, event.type
+        if scope is None:
+            return
+        if t == "TokenAdded":
+            scope.token_added(event.place_name, getattr(event, "token", None))
+        elif t == "TokenRemoved":
+            scope.token_removed(event.place_name, getattr(event, "token", None))
+        elif t == "TransitionStarted":
+            scope.firing(1)
+
+    def _follow_end(self, event: Any) -> None:
+        """Count a firing out once its tokens (and its answer) are heard."""
+        scope, t = self._scope, event.type
+        if scope is None:
+            return
+        if t == "ActionTimedOut":
+            self._owed = len(self._timeouts.get(str(event.transition_name), ()))
+            ended = self._owed == 0
+        elif t == "TokenAdded" and self._owed:
+            self._owed -= 1
+            ended = self._owed == 0
+        else:
+            ended = t in _FIRING_ENDS
+        if ended:
+            scope.firing(-1)
+
+    def _route(self, event: Any) -> None:
         t = event.type
         if t == "TokenAdded":
             place = event.place_name
@@ -317,6 +364,8 @@ class _EgressTap:
             self._timed_out = None
             if t == "TransitionStarted" and self._scope is not None:
                 self._scope.started(str(event.transition_name))
+            if t in ("TransitionFailed", "TransitionTimedOut") and self._scope is not None:
+                self._scope.failed(str(event.transition_name))
             if t in _FIRING_ENDS and self._scope is not None:
                 self._scope.finished(str(event.transition_name))
             if t == "TransitionCompleted":
@@ -330,8 +379,6 @@ class _EgressTap:
                     self.stream.complete()
                     if self._scope is not None:
                         self._scope.ended()
-        if self._delegate is not None:
-            self._delegate.append(event)
 
     def events(self, **filters: Any) -> list[Any]:
         events: Any = getattr(self._delegate, "events", None)
@@ -343,6 +390,12 @@ _NOTHING: Any = object()
 
 
 def _is_release(item: Any) -> bool:
+    if isinstance(item, _NoAnswer):
+        # Raised inside run_turn while the turn is open, so its aborts go out.
+        raise NetRunError(
+            f"PetriNet {item.net!r} came to rest without an answer on eventOut. Fix: give "
+            "every path of a turn an answer; the deadlock_free claim finds a path without one"
+        )
     return item is _RELEASE
 
 
@@ -650,7 +703,18 @@ class PetriNet(NetNodeBase):
             for t in bp.spec.transitions
             if t.name in nodes and t.timing.earliest_ms == 0 and t.match is None
         )
-        return NetScope(nodes=nodes, starts=starts)
+        outside = {p for p in bp.env if p != C.USER_IN.name and not ends_turn(p)}
+        fed = any(
+            p.name in outside
+            for t in bp.spec.transitions
+            for p in (*(i.place for i in t.inputs), *t.reads)
+        )
+        return NetScope(
+            nodes=nodes,
+            starts=starts,
+            transitions=None if fed else tuple(bp.spec.transitions),
+            log=NetLog(bp.spec.transitions),
+        )
 
     async def _start_runner(self, key: Any) -> PetriRunner:
         runner = await super()._start_runner(key)
@@ -659,6 +723,7 @@ class PetriNet(NetNodeBase):
         # A node run waiting for a turn would hold the drain for ever.
         runner.on_drain(scope.close)
         scope.settle = runner.snapshot
+        scope.started_at(runner.attachments[BEGAN_AT])
         runner.attachments[FAILURE_HOOK] = scope.failure_heard
         return runner
 
@@ -707,9 +772,19 @@ class PetriNet(NetNodeBase):
         # As Workflow does: child events are attributed to this node.
         ctx.event_author = self.name
 
+        watch: asyncio.Task[None] | None = None
+
+        async def watch_for_rest() -> None:
+            if await scope.rests_unanswered(turn):
+                turn.egress.publish(_NoAnswer(self.name))
+
         def inject() -> bool:
-            scope.injected(turn)
-            return runner.inject(C.USER_IN.name, start)
+            nonlocal watch
+            scope.injected(turn, start)
+            accepted = runner.inject(C.USER_IN.name, start)
+            if accepted:
+                watch = asyncio.ensure_future(watch_for_rest())
+            return accepted
 
         def released() -> Event:
             return Event(
@@ -739,6 +814,8 @@ class PetriNet(NetNodeBase):
                         item = x
             finally:
                 scope.answered(turn)
+                if watch is not None:
+                    watch.cancel()
             if item is not _NOTHING:
                 source = await _answering(scope, item)
                 if source is not None:

@@ -114,7 +114,12 @@ transition, port, subnet or route label): `adk web` refuses the file.
   as the node's event. Any other value (declare `eventOut: {type: int}`)
   becomes the node's output. A turn ends on `eventOut` only: a net that can
   end a turn elsewhere (a stock `llm_agent`'s `transfer`) must answer it
-  too, or that turn and every later one hang.
+  too, or the turn fails.
+- A net that comes to rest without an answer fails the turn with a
+  `NetRunError` and signals `turnAbort`, as an abort does (below). Two nets
+  wait instead: one with a transition that takes or reads an `env:` place other
+  than `userIn` (a token may still come), and one whose turn is already
+  released (`turn:` below: the next input may bring the answer).
 - After the answer, the invocation stays open until every node run started
   this turn has finished. A race's loser still completes.
 - Without `turn:` (below), a session's net serves one turn at a time; a
@@ -129,9 +134,10 @@ transition, port, subnet or route label): `adk web` refuses the file.
   invocation.
 - A session's net lives across turns: a token left on a place is still
   there next turn (`eventOut` aside: the runner consumes each answer once it
-  is sent, and the proofs check the net without that drain). Reset per-turn places in the transition that starts the
-  turn. No transition may consume, read or inhibit `eventOut`: mark a place
-  of your own next to it.
+  is sent, and the proofs check the net without that drain). Reset per-turn
+  places in the transition that starts the turn. No transition may consume,
+  read or inhibit `eventOut`, and it cannot be seeded: mark a place of your
+  own next to it.
 - `turn: {release: turnReleased}` names a unit place that marks where the
   turn's admission ends (ADR 0010). When a token lands on it during a turn,
   the turn yields an event with `custom_metadata: {adk_libpetri: released}`,
@@ -805,7 +811,10 @@ prove:
 
 - **Turns.** With no `environment`, the user's inputs come turn by turn.
   The next input waits for an answer on `eventOut` and the turn's node runs,
-  or for the release signal if `turn.release` is set. `deadlock_free` and
+  or for the release signal if `turn.release` is set. `deadlock_free` needs
+  an answer (and the release) of its own from every one of these turns, also
+  with `--k 1`. With an `environment` or a seeded `userIn` there are no turns
+  to tell apart, and it only checks where tokens rest. It and
   `joined_or_dead_lettered` cover two turns by default; other ordinary
   claims cover one. `--k N` sets N turns for ordinary claims. In the
   answer-gated model, `place_bound: {place: eventOut, bound: 1}` bounds each
@@ -1046,7 +1055,11 @@ spelling. Likewise, an authored `inflight:T` place is still an authored place.
   hold the arrivals still to come.
 - `turn:next` puts the next input on `userIn`. In the answer-gated model it
   moves the answer to `turn:answered`; with `turn.release` it consumes the
-  release instead and records it on `turn:released`. `turn:remaining` holds
+  release instead and records it on `turn:released`. For `deadlock_free`,
+  `turn:answer` takes each answer off `eventOut` for the turn that waits:
+  a `turn:waiting` left at rest is a turn without an answer, and a
+  `turn:unreleased` one without its release. `turn:drop:answer` and
+  `turn:drop:release` take a surplus one. `turn:remaining` holds
   the turns to come. In an answer-gated multi-turn proof a split node T
   marks `inflight:T:run` on start and deposits its output at `complete:T:run`.
   T's `turn:quiet:T` token keeps `turn:next` out while its start is in flight.

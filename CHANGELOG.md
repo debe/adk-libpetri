@@ -27,7 +27,8 @@ existed.
   `deadlock_free` and `place_bound`; every other key is a load error that names
   it (ADR 0015). A turn sends its answer first and lasts until the net rests;
   a net at rest without an answer fails the turn. `deadlock_free` covers two
-  turns in order unless the claim says how its input comes.
+  turns in order, each with an answer of its own, unless the claim says how
+  its input comes.
   `spec/fixtures/blueprints/race.json` holds the net and verdicts both ports'
   race files must give.
 - *(experimental)* `NetNodeBase.inject` also takes the turn's `Context`.
@@ -573,6 +574,25 @@ existed.
 
 ### Python
 
+- **A blueprint net that comes to rest without an answer fails the turn.** The
+  turn used to hang, and every later turn of the session with it. It now ends
+  with a `NetRunError`, `turnAbort` goes out as on any abort, and the next turn
+  is served. A net that a token on another `env:` place could still move keeps
+  waiting, as does a turn already released (`turn.release`).
+- **A partial `Event` on `eventOut` no longer counts as the turn's answer.** The
+  final answer after it was lost and the turn hung.
+- **A node transition that times out between turns no longer hangs the next
+  one.** Its node run waits for a turn to run in. If its `timeout` came first,
+  the next turn still waited for that run after its answer, forever, and the
+  session's later turns with it.
+- **`eventOut` cannot be seeded.** A seed there was proven as the first turn's
+  answer and never sent. It is a load error now.
+- **`deadlock_free` asks every turn for an answer of its own.** An earlier
+  turn's answer used to excuse a later turn, so a net whose second turn never
+  answers was proven. With `turn.release` every turn also needs its release.
+  This holds for one turn (`--k 1`) as well. **A blueprint that was proven can
+  now be violated:** the counterexample ends with a turn that never got its
+  answer or release. Add the missing one.
 - **A compiled workflow settles an abort before admitting the next turn.**
   Pending aborts block new work, and abort waits for bookkeeping already
   in flight so no late result can reach the next turn. A queued input or

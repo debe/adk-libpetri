@@ -37,6 +37,7 @@ import math
 import os
 import re
 import threading
+from collections import Counter
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -184,6 +185,91 @@ def _enabled(t: TransitionSpec, count: Callable[[str], int]) -> bool:
     )
 
 
+class NetLog:
+    """The net's marking and firings as the event log tells them, in its order.
+
+    Only the places a ``match`` keys keep their tokens; the others are counted.
+    One thread at a time: :class:`NetScope` calls it under its lock.
+    """
+
+    def __init__(self, transitions: Iterable[TransitionSpec] = ()) -> None:
+        self.keyed = frozenset(
+            p.name for t in transitions if t.match is not None for p, _ in t.match.keys
+        )
+        self.heard = 0
+        self._counts: Counter[str] = Counter()
+        self._tokens: dict[str, list[Any]] = {p: [] for p in self.keyed}
+        self._in_flight = 0
+        self._taking = False
+        """Tokens were taken by a firing whose start is the next thing to hear."""
+        self._early: list[Callable[[], None]] | None = []
+        """What was heard before :meth:`start` gave the marking the run began at."""
+
+    def start(self, marking: Mapping[str, Iterable[Any]]) -> None:
+        early, self._early = self._early or [], None
+        for place, tokens in marking.items():
+            for token in tokens:
+                self.added(place, token)
+        for step in early:
+            step()
+
+    def _later(self, step: Callable[[], None]) -> bool:
+        self.heard += 1
+        if self._early is None:
+            return False
+        self._early.append(step)
+        return True
+
+    def added(self, place: str, token: Any) -> None:
+        if self._later(lambda: self.added(place, token)):
+            return
+        self._counts[place] += 1
+        if place in self.keyed:
+            self._tokens[place].append(token)
+
+    def removed(self, place: str, token: Any) -> None:
+        if self._later(lambda: self.removed(place, token)):
+            return
+        self._counts[place] -= 1
+        self._taking = True
+        if place in self.keyed:
+            held = self._tokens[place]
+            i = next((i for i, x in enumerate(held) if x is token), None)
+            held.pop(held.index(token) if i is None else i)
+
+    def fires(self, change: int) -> None:
+        """A firing started (1), or ended with every token it puts down heard (-1)."""
+        if self._later(lambda: self.fires(change)):
+            return
+        if change > 0:
+            self._taking = False
+        self._in_flight += change
+
+    def at_rest(self, transitions: Iterable[TransitionSpec]) -> bool:
+        """Nothing is in flight and nothing can fire, now or later, until a token
+        comes from outside: timing only delays an enabled transition."""
+        return (
+            self._early is None
+            and self._in_flight == 0
+            and not self._taking
+            and not any(self._may_fire(t) for t in transitions)
+        )
+
+    def _may_fire(self, t: TransitionSpec) -> bool:
+        if not _enabled(t, self._counts.__getitem__):
+            return False
+        if t.match is None:
+            return True
+        # A join needs one name on every keyed input; no str, no name.
+        need = {i.place.name: i.count if i.kind in ("exactly", "at_least") else 1 for i in t.inputs}
+        common: set[str] | None = None
+        for p, key in t.match.keys:
+            held = Counter(n for x in self._tokens[p.name] if isinstance(n := key(x), str))
+            names = {name for name, n in held.items() if n >= need.get(p.name, 1)}
+            common = names if common is None else common & names
+        return bool(common)
+
+
 @dataclass
 class OpenTurn(TurnScope):
     """One turn of a session's net: its invocation, node runs, answer and release.
@@ -204,7 +290,12 @@ class OpenTurn(TurnScope):
     """Node firings the executor started against this turn and the egress tap has
     not seen end: their deposits are not in the marking yet."""
     injected: bool = False
+    input: Any = field(default=None, repr=False)
+    landed: bool = False
+    """The tap heard this turn's input reach ``userIn``."""
     answer_routed: bool = False
+    failing: bool = False
+    """A transition failed while the turn waited: the failure ends it."""
     released: bool = False
     release_reported: bool = False
     forced: bool = False
@@ -251,6 +342,10 @@ class NetScope(TurnScope):
     starts: tuple[TransitionSpec, ...] = field(default=(), repr=False)
     """The untimed ``node:`` transitions without a ``match``: a turn whose runs
     are done stays open while the marking enables one (:meth:`drain`)."""
+    transitions: tuple[TransitionSpec, ...] | None = field(default=None, repr=False)
+    """Every transition, or None if a token from outside (an ``env:`` place other
+    than ``userIn``) can still wake the net at rest (:meth:`rests_unanswered`)."""
+    log: NetLog = field(default_factory=NetLog, repr=False)
     settle: Callable[[], Awaitable[Any]] | None = field(default=None, repr=False)
     """A snapshot of the session's net (``PetriRunner.snapshot``)."""
     _charged: dict[str, list[OpenTurn | None]] = field(default_factory=dict, repr=False)
@@ -330,22 +425,50 @@ class NetScope(TurnScope):
         if wake is not None and loop is not None and not loop.is_closed():
             loop.call_soon_threadsafe(wake.set)
 
-    def injected(self, turn: OpenTurn) -> None:
+    def injected(self, turn: OpenTurn, token: Any) -> None:
         """``turn``'s input is about to go onto ``userIn``: answers may be routed to it."""
         with self._lock:
             turn.injected = True
+            turn.input = token
 
     # -- the egress tap (any thread) -------------------------------------------
 
     def route_answer(self, token: Any) -> None:
-        """An ``eventOut`` token: the answer of the oldest turn still waiting for one."""
+        """An ``eventOut`` token: the answer of the oldest turn still waiting for one.
+        A partial event goes to that turn and leaves it waiting (NET-007)."""
         with self._lock:
             waiting = (t for t in self._turns if t.injected and t.phase == "waiting")
             turn = next((t for t in waiting if not t.answer_routed), None)
-            if turn is not None:
+            if turn is not None and not (isinstance(token, Event) and token.partial):
                 turn.answer_routed = True
         if turn is not None:
             turn.egress.publish(token)
+
+    def token_added(self, place: str, token: Any) -> None:
+        """A token on ``userIn`` is a turn's input, unless the net put it there."""
+        with self._lock:
+            self.log.added(place, token)
+            if place != C.USER_IN.name:
+                return
+            for t in self._turns:
+                if t.injected and not t.landed and t.input is token:
+                    t.landed = True
+                    t.input = None
+                    return
+
+    def token_removed(self, place: str, token: Any) -> None:
+        with self._lock:
+            self.log.removed(place, token)
+
+    def firing(self, change: int) -> None:
+        """Any transition's firing started (1) or ended (-1), its tokens heard."""
+        with self._lock:
+            self.log.fires(change)
+
+    def started_at(self, marking: Mapping[str, Iterable[Any]]) -> None:
+        """The marking the session's net began at."""
+        with self._lock:
+            self.log.start(marking)
 
     def route_release(self, item: Any) -> None:
         """A token on the release place: the release of the oldest turn not yet released."""
@@ -398,6 +521,41 @@ class NetScope(TurnScope):
         if done:
             self._wake(turn)
 
+    def failed(self, transition: str) -> None:
+        """A transition failed (the tap, in the executor's order). A run its own
+        turn's abort cancelled ends no other turn (:meth:`failure_heard`)."""
+        with self._lock:
+            if self._cancelled.get(transition):
+                return
+            for t in self._turns:
+                if t.injected and t.phase == "waiting":
+                    t.failing = True
+
+    async def rests_unanswered(self, turn: OpenTurn) -> bool:
+        """Wait until the net is at rest and ``turn`` has no answer, which no
+        later step can give it: ``True``. ``False`` once the turn is answered,
+        fails or ends, or if tokens from outside could still move the net. A
+        turn released without its answer waits on: the next turn's input may
+        still bring it.
+
+        Rest is read off the event log (:class:`NetLog`), not off a snapshot: a
+        snapshot shows the marking ahead of the log, so it can be at rest after
+        an answer the tap has yet to hear.
+        """
+        if self.transitions is None:
+            return False
+        wait, seen = 0.002, -1
+        while True:
+            with self._lock:
+                if turn.phase != "waiting" or turn.answer_routed or turn.failing or self._ended:
+                    return False
+                if turn.landed and not turn.released and seen != self.log.heard:
+                    seen = self.log.heard
+                    if self.log.at_rest(self.transitions):
+                        return True
+            await asyncio.sleep(wait)
+            wait = min(2 * wait, 0.25)
+
     # -- node runs ---------------------------------------------------------------
 
     def begin_node(self, transition: str) -> OpenTurn | cf.Future[OpenTurn]:
@@ -412,19 +570,60 @@ class NetScope(TurnScope):
                     turn.running += 1
                     return turn
             fut: cf.Future[OpenTurn] = cf.Future()
+            fut.set_running_or_notify_cancel()  # only withdraw() takes it back
             self._deferred.append((transition, fut))
             return fut
 
-    async def tracked(self, turn: OpenTurn, coro: Coroutine[Any, Any, T]) -> T:
-        """Run ``coro`` (a node run) on ``turn``'s loop; count it out after."""
-        try:
-            return await coro
-        finally:
+    def withdraw(self, waiting: cf.Future[OpenTurn]) -> None:
+        """The firing that waited for a turn is over (its timeout, say): no node run
+        comes of it, so the next turn does not wait for one."""
+        with self._lock:
+            kept = [d for d in self._deferred if d[1] is not waiting]
+            if len(kept) < len(self._deferred):
+                self._deferred = kept
+                return
+            if waiting.exception() is not None:
+                return
+            turn = waiting.result()  # opened just now, and it counts the run
+            turn.running -= 1
+            done = turn.running == 0
+        if done:
+            self._wake(turn)
+
+    def run_node(self, turn: OpenTurn, coro: Coroutine[Any, Any, T]) -> cf.Future[T]:
+        """Run ``coro`` (a node run) on ``turn``'s loop; count it out once it ends,
+        or once it is cancelled before it ever started (a timeout on a busy loop)."""
+        entered = never = False
+
+        def count_out() -> None:
             with self._lock:
                 turn.running -= 1
                 done = turn.running == 0
             if done:
                 self._wake(turn)
+
+        async def run() -> T:
+            nonlocal entered
+            with self._lock:
+                entered = not never
+            if not entered:
+                raise asyncio.CancelledError
+            try:
+                return await coro
+            finally:
+                count_out()
+
+        def ended(_: cf.Future[T]) -> None:
+            nonlocal never
+            with self._lock:
+                never = not entered
+            if never:
+                coro.close()
+                count_out()
+
+        fut: cf.Future[T] = turn.run(run())
+        fut.add_done_callback(ended)
+        return fut
 
     def record_failure(self, turn: OpenTurn, result: TurnResult) -> None:
         """A node failed: its turn fails, unless it has its answer already."""
@@ -1093,6 +1292,13 @@ def _parse(
             seeds[p] = ts
         for p in spec.places:
             places.by_name.setdefault(p.name, p)
+    if seeds.get(C.EVENT_OUT.name):
+        raise BlueprintError(
+            f"places.{C.EVENT_OUT.name}.seed",
+            "eventOut cannot be seeded: a turn's answer is a token the net puts there, "
+            "and a seed is never sent",
+            "seed a place of your own and answer from it in a transition",
+        )
 
     # -- transitions -------------------------------------------------------
     raw_ts = _keys("transitions", data.get("transitions"), _AnyKeys(), "transitions")
@@ -2877,6 +3083,15 @@ def _check_claim(
             "arrives on it, and a claim about what the net does with it holds vacuously",
             f"seed {closed[0]} with at least 1, or leave it out to keep it open",
         )
+    marking = o.initial_marking or {}
+    by_turns = o.environment is None and C.USER_IN.name not in marking
+    if claim.kind == "deadlock_free" and by_turns and marking.get(C.EVENT_OUT.name):
+        raise BlueprintError(
+            where("initial_marking"),
+            "initial_marking puts an answer on eventOut: deadlock_free would take it for the "
+            "first turn's",
+            "leave eventOut out, and let the net answer",
+        )
     if o.environment is not None:
         seeded = set(o.initial_marking or ())
         missing = [p for p in env if p not in o.environment and p not in seeded]
@@ -3174,13 +3389,20 @@ def _node_action(plan: ActionPlan, scope: NetScope, prefix: str = "") -> Action:
         held = _contract_names(plan, value)  # before the node, which may change its input
         begun = scope.begin_node(plan.transition)
         # No turn open: the tokens stay in flight until the next turn runs the node.
-        turn = begun if isinstance(begun, OpenTurn) else await on_future(begun)
+        if isinstance(begun, OpenTurn):
+            turn = begun
+        else:
+            try:
+                turn = await on_future(begun)
+            except BaseException:  # GeneratorExit when the firing times out
+                scope.withdraw(begun)
+                raise
         assert turn.loop is not None
         run_id = turn.next_run_id(run_as)
         outcome: Any = None
         try:
             outcome = await on_future(
-                turn.run(scope.tracked(turn, _run_node(turn, node, WfToken(value), run_id, False)))
+                scope.run_node(turn, _run_node(turn, node, WfToken(value), run_id, False))
             )
             cancelled = turn.aborted  # it ended as the turn's aborts were going out
         except (asyncio.CancelledError, cf.CancelledError):

@@ -58,8 +58,7 @@ def _turn_end_places(runner: PetriRunner) -> tuple[str, ...]:
         sorted(
             p.name
             for p in runner.net.places
-            if (is_abort_place(p.name) or failure_scope(p.name) is not None)
-            and runner.declares_environment_place(p.name)
+            if ends_turn(p.name) and runner.declares_environment_place(p.name)
         )
     )
 
@@ -196,6 +195,11 @@ def _failure_owners(runner: PetriRunner) -> frozenset[tuple[str, ...]] | None:
         )
     owners = frozenset(p for p in paths if p)
     return owners or None
+
+
+def ends_turn(place: str) -> bool:
+    """A place the runner signals when a turn ends early: an abort, a ``turnFailed``."""
+    return is_abort_place(place) or failure_scope(place) is not None
 
 
 def _owned(path: tuple[str, ...], owners: frozenset[tuple[str, ...]]) -> bool:

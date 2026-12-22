@@ -357,6 +357,7 @@ public class BlueprintParserTest {
     /** A claim about a net nothing enters holds of nothing, so it is refused rather than proven. */
     @ParameterizedTest
     @CsvSource(delimiter = '|', value = {
+            "{initial_marking: {eventOut: 1}} | puts an answer on eventOut",
             "{initial_marking: {userIn: 0}}   | every claim would hold",
             "{environment: {}}                | every claim would hold",
             "{initial_marking: {userIn: 1}, assume_atomic_firing: true} | add assume_atomic_nodes: true"})

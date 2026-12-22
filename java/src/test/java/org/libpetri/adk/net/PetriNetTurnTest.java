@@ -222,6 +222,29 @@ public class PetriNetTurnTest {
     }
 
     @Test
+    @EnabledIf("z3Available")
+    void a_second_answer_of_the_first_turn_does_not_excuse_a_second_turn_without_one() {
+        String twice = """
+                places: {seen: {}, a: {type: Content}, b: {type: Content}}
+                transitions:
+                  First: {in: [userIn], inhibit: [seen], out: {and: [a, b, seen]}}
+                  A: {in: [a], out: eventOut, action: emit}
+                  B: {in: [b], out: eventOut, action: emit}
+                  Second: {in: [userIn, seen], out: SECOND}
+                prove:
+                  options: {sinks: [eventOut], sinks_when: {eventOut: [seen]}}
+                  claims: [deadlock_free]
+                """;
+        load(twice.replace("SECOND", "seen"));
+        assertThat(net.verify().getFirst().violated()).isTrue();
+        assertThat(texts(turn(net).toList().blockingGet())).contains("hi");
+        assertThrows(Exception.class, () -> turn(net).toList().blockingGet());
+        // The first turn's second answer is dropped, as at run time, and strands nothing.
+        load(twice.replace("SECOND", "{and: [seen, a]}"));
+        assertThat(net.verify().getFirst().proven()).isTrue();
+    }
+
+    @Test
     void a_node_that_asks_for_input_after_the_answer_fails_the_turn_instead_of_stalling_the_workflow() {
         load("""
                 places: {t: {}, end: {}}

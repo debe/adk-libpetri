@@ -58,9 +58,13 @@ final class Proofs {
             checked = order.net();
             marking.put(order.remaining(), turns - 1);
             order.quiet().forEach(place -> marking.put(place, 1));
-            // Only beside the last turn's answer: an earlier one must not excuse a last turn without any.
-            sinksWhen.merge(AdkColours.EVENT_OUT, order.rest(),
-                    (mine, model) -> Stream.concat(mine.stream(), model.stream()).toList());
+            marking.put(order.waiting(), 1);
+            // turn:remaining and turn:waiting are no sinks: a turn is missing its input or its answer.
+            sinks = Stream.concat(sinks.stream().map(order::atRest), order.quiet().stream()).toList();
+            var atRest = new LinkedHashMap<Place<?>, List<Place<?>>>();
+            sinksWhen.forEach((when, then) ->
+                    atRest.put(order.atRest(when), then.stream().<Place<?>>map(order::atRest).toList()));
+            sinksWhen = atRest;
         }
         var verifier = SmtVerifier.forNet(checked.bindActions(checked.transitions().stream()
                 .collect(Collectors.toMap(Transition::name, t -> NONE))));

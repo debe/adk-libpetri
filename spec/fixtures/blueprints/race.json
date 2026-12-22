@@ -358,7 +358,7 @@
       },
       {
         "name": "turn:answered",
-        "type": "Event"
+        "type": "Void"
       },
       {
         "name": "turn:quiet:Race_RunBranchA",
@@ -374,6 +374,10 @@
       },
       {
         "name": "turn:remaining",
+        "type": "Void"
+      },
+      {
+        "name": "turn:waiting",
         "type": "Void"
       },
       {
@@ -693,6 +697,47 @@
         "timing": null
       },
       {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "eventOut"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "turn:waiting"
+          }
+        ],
+        "match": null,
+        "name": "turn:answer",
+        "output": "turn:answered",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "eventOut"
+          }
+        ],
+        "match": null,
+        "name": "turn:drop:answer",
+        "output": null,
+        "priority": 0,
+        "reads": [
+          "turn:answered"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
         "inhibitors": [
           "inflight:Race_RunBranchA:run",
           "inflight:Race_RunBranchB:run",
@@ -702,7 +747,7 @@
           {
             "count": 1,
             "kind": "one",
-            "place": "eventOut"
+            "place": "turn:answered"
           },
           {
             "count": 1,
@@ -715,7 +760,7 @@
         "output": {
           "and": [
             "userIn",
-            "turn:answered"
+            "turn:waiting"
           ]
         },
         "priority": 0,

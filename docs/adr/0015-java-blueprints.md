@@ -44,8 +44,8 @@ built in code and nets compiled from an ADK `Workflow`
    the net is at rest, because a race's losing runs are child runs of it. ADK
    cancels child runs when their node ends. A later token on `eventOut` in the
    same turn is not sent; `place_bound: {place: eventOut, bound: 1}` proves
-   there is none. A net at rest without an answer fails the turn. (Python's
-   turn waits on.)
+   there is none. A net at rest without an answer fails the turn, as in
+   Python.
 6. **Failure and disposal.** A transition that fails discards the session's
    net, and the next turn starts on a new one. Before the answer the turn fails
    with the node's own error; after it the turn keeps its answer and still lasts
@@ -60,10 +60,9 @@ built in code and nets compiled from an ADK `Workflow`
    Inputs come as in Python: as many as `initial_marking` puts on `userIn`, or as
    `environment` lets arrive, or else turn by turn, each after the previous
    answer (`TurnOrder`, Python's `turn_spec`): two turns for `deadlock_free`, the
-   first for `place_bound`. One difference: in Java the last turn too must have
-   its answer on `eventOut`. Python excuses it with an earlier turn's answer, so it
-   proves a net whose second turn gets none. A session keeps its net, so a claim about one turn
-   does not cover what that turn leaves for the next: the race file proves both.
+   first for `place_bound`. Every turn needs an answer of its own, as in Python:
+   the model drops a turn's second answer, as both runtimes do. A session keeps its net, so a claim about one turn does not
+   cover what that turn leaves for the next: the race file proves both.
    `PetriNetRaceTest` removes each arc of the race in turn and requires a
    verdict to change, of the file's claims or of the probe claims the test adds.
 8. **One fixture, two ports.** `spec/fixtures/blueprints/race.json` holds the

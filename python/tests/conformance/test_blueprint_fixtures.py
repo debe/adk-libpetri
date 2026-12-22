@@ -46,7 +46,7 @@ def test_the_race_file_gives_the_java_files_net(race: PetriNet) -> None:
 
 
 def test_the_race_nets_turn_by_turn_form_is_javas(race: PetriNet) -> None:
-    spec = turn_spec(race.blueprint)
+    spec = turn_spec(race.blueprint, answers=True)
     assert spec is not None
     net = spec.fingerprint()
     del net["ports"]

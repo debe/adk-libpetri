@@ -423,10 +423,9 @@
       "places": [],
       "bound": 0,
       "sinks": [
-        "eventOut",
+        "turn:answered",
         "raceWon",
         "raceDiscarded",
-        "turn:answered",
         "turn:quiet:Race_RunBranchA",
         "turn:quiet:Race_RunBranchB",
         "turn:quiet:Race_RunBranchC"

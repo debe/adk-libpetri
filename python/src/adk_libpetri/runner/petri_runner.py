@@ -60,6 +60,9 @@ TURN_END_REFUSED = "adk_libpetri.runner.turn_end_refused"
 the runner refused (it was closing): its marking holds a turn that never ended,
 so it is not checkpointed."""
 
+BEGAN_AT = "adk_libpetri.runner.began_at"
+"""Runner attachment: the marking the run began at (its seeds, or the checkpoint it resumed)."""
+
 DRAIN_EVENT_OUT = "PetriRunner_DrainEventOut"
 """The transition a runner adds to take each ``EVENT_OUT`` token it has sent."""
 
@@ -471,6 +474,7 @@ class Builder:
         self._loop: OrchestratorLoop | None = None
         self._initial: dict[str, list[Any]] = {}
         self._restore: Checkpoint | None = None
+        self._began_at: dict[str, tuple[Any, ...]] = {}
         self._restore_is_checkpoint = False
         self._excludes: set[str] = {C.EVENT_OUT.name}
         self._scope: str | None = None
@@ -595,6 +599,7 @@ class Builder:
         if self._loop is None:
             raise ValueError("orchestrator(...) must be set")
         seed = self._seed()
+        self._began_at = {str(p): tuple(ts) for p, ts in seed.items()}
         env = list(self._env)
         for name in sorted(self._places):
             turn_end = is_abort_place(name) or failure_scope(name) is not None
@@ -656,7 +661,7 @@ class Builder:
         start: dict[str, list[Any]] | None,
     ) -> PetriRunner:
         assert self._loop is not None
-        return PetriRunner(
+        runner = PetriRunner(
             net=self._net,
             handle=handle,
             done=done,
@@ -667,6 +672,8 @@ class Builder:
             spec=self._spec,
             start=start,
         )
+        runner.attachments[BEGAN_AT] = self._began_at
+        return runner
 
     def start(self) -> PetriRunner:
         """Start on the orchestrator loop, blocking the calling thread until started.

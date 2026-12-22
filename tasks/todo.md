@@ -48,9 +48,11 @@ Later slices: xor and routes, timing, seeds, `env`, ports and subnets,
 - [x] ADR (Java blueprints), spec, READMEs, CLAUDE.md, CHANGELOG
 - [x] Gates and review rounds (two; low-severity fixes after the second were not reviewed again)
 
-Left for Python, both reproduced 2026-12-22: a net at rest without an answer
-hangs the turn, and the two-turn `deadlock_free` counts the first turn's answer
-for the second (`_sink_options`), so it proves such a net.
+Python had the same two bugs, both fixed 2026-12-22: a net at rest without an
+answer hung the turn, and the two-turn `deadlock_free` counted the first turn's
+answer for the second. Python tests: `tests/net/test_rest.py`.
+In both ports a turn's second answer no longer excuses the next turn
+(`TurnOrder`, `_answer_steps` in `net/proofs.py`).
 
 ---
 
