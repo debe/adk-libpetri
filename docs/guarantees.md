@@ -111,7 +111,8 @@ Python's `Workflow` does not model it either.
 arrival order: `PetriAgent` and `PetriWorkflow` in both ports (Java's
 `PetriWorkflow` compiles graphs of function nodes, single-turn agents and `JoinNode`s
 with routes, several terminals, cycles, a node's retries and timeout, and
-opt-in `RequestInput`, ADR 0014), and `PetriNet` in Python.
+opt-in `RequestInput`, ADR 0014), and `PetriNet` in both ports (Java's reads
+part of the blueprint format, ADR 0015).
 One exception: in Java's `PetriWorkflow`, a turn that waited behind a
 transition failure runs on the session's next net, behind any turn that
 reached that net first. An invocation that goes away before its answer
@@ -555,6 +556,7 @@ its tests in both ports.
 | Resume admission, waiting, abort recovery and outcome accounting; scan and handoff rules tested by mutation | Java's interruptible function and agent nodes, passed through or rerun, `k=2` | `workflow/WorkflowResumeTopologyTest`; ADK entry, reply values, join retention and cancellation through `workflow/PetriWorkflowResumeTest` and `workflow/PetriWorkflowRerunTest` | [ADR 0014, decisions 8 and 9](adr/0014-java-node-architecture.md#decision) |
 | Safety and turn verdicts agree on the retry-folded and run nets at `k=1` and `k=2`; the folded shape is the one-attempt net | a retried node, a capped retry beside a sibling, and a join of retried predecessors | Java: `workflow/WorkflowCompilerTest` (`folding_the_retry_loop_keeps_the_verdicts`, `the_folded_net_is_the_net_with_one_attempt_per_node`) | [ADR 0014](adr/0014-java-node-architecture.md) |
 | Each blueprint's `prove:` claims, including a composed net that mounts the race twice and an `llm_agent` | YAML blueprints | Python: `tests/net`, `demos/patterns/yaml` | [YAML or JSON](../README.md#write-the-net-in-yaml-or-json) |
+| The race blueprint's `prove:` claims, over the first turn and the next; with probe claims, every arc removed changes a verdict; both ports' files give one net and the same verdicts | Pattern A as a YAML blueprint | Java: `net/PetriNetRaceTest`, `spec/SpecFixturesTest`; Python: `tests/conformance/test_blueprint_fixtures.py` | [ADR 0015](adr/0015-java-blueprints.md) |
 | One answer at rest, no stranded reply, and a join only on matching names | Search and recommendations (one turn for count, two for orphan checks) | Python: `tests/net/test_authoring.py` | [Motif](../python/src/adk_libpetri/net/AUTHORING.md#search-and-recommendations-assemble-only-matching-replies) |
 | Rest counts and marked sinks; at most one name; isolated arrival and result contracts | Small blueprint nets with positive and negative cases | Python: `tests/net/test_prove_{count,alignment,contract}.py` | [Authoring guide](../python/src/adk_libpetri/net/AUTHORING.md) |
 

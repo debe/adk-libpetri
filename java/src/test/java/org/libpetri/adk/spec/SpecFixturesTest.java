@@ -15,10 +15,15 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.Executors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIf;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.libpetri.adk.net.PetriNet;
+import org.libpetri.adk.net.TurnOrders;
+import org.libpetri.adk.net.race.Race;
 import org.libpetri.adk.subnet.LlmAgentSubnet;
 import org.libpetri.adk.subnet.LlmStepSubnet;
 import org.libpetri.adk.subnet.LlmStreamingStepSubnet;
@@ -35,6 +40,7 @@ import org.libpetri.core.Place;
 import org.libpetri.core.SubnetDef;
 import org.libpetri.core.Timing;
 import org.libpetri.core.Transition;
+import org.libpetri.smt.SmtVerifier;
 
 /**
  * Writes, and golden-checks, the canonical structure of every stock subnet to
@@ -138,18 +144,48 @@ class SpecFixturesTest {
         }
     }
 
+    private static final Path BLUEPRINTS = DIR.resolveSibling("blueprints");
+
+    /**
+     * The race blueprint: the net each port's own file gives, that net with its
+     * inputs turn by turn, and each claim's verdict, through the public load and verify calls. Python's
+     * {@code tests/conformance/test_blueprint_fixtures.py} checks its file
+     * against the same fixture.
+     */
+    @Test
+    @EnabledIf("z3Available")
+    void blueprintFixtureMatchesTheRaceFile() throws IOException {
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var race = PetriNet.builder(Race.class, "root_agent.yaml")
+                    .orchestratorExecutor(executor).build()) {
+            var claims = new ArrayList<Map<String, Object>>();
+            for (var proof : race.verify()) {
+                claims.add(obj("label", proof.label(),
+                        "verdict", proof.proven() ? "proven" : proof.violated() ? "violated" : "unknown"));
+            }
+            String json = Json.write(obj("claims", claims, "net", structure(race.net()),
+                    "turns", structure(TurnOrders.of(race.net(),
+                            Set.of("Race_RunBranchA", "Race_RunBranchB", "Race_RunBranchC"))))) + "\n";
+            Path golden = BLUEPRINTS.resolve("race.json");
+            if (WRITE) {
+                Files.createDirectories(BLUEPRINTS);
+                Files.writeString(golden, json, StandardCharsets.UTF_8);
+                return;
+            }
+            assertEquals(Files.readString(golden, StandardCharsets.UTF_8), json,
+                    "blueprints/race.json drifted from the Java blueprint; regenerate with "
+                            + "./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true");
+        }
+    }
+
+    static boolean z3Available() {
+        return SmtVerifier.z3Available();
+    }
+
     // ======================== Fingerprint ========================
 
     static Map<String, Object> fingerprint(SubnetDef<?> def) {
-        var body = def.body();
-        var places = new ArrayList<Map<String, Object>>();
-        for (var p : sortedByName(body.places(), Place::name)) {
-            places.add(obj("name", p.name(), "type", typeName(p)));
-        }
-        var transitions = new ArrayList<Map<String, Object>>();
-        for (var t : sortedByName(body.transitions(), Transition::name)) {
-            transitions.add(transition(t));
-        }
+        var net = structure(def.body());
         var ports = new ArrayList<Map<String, Object>>();
         for (var port : sortedByName(def.iface().ports(), Interface.Port::name)) {
             String dir = switch (port) {
@@ -159,7 +195,21 @@ class SpecFixturesTest {
             };
             ports.add(obj("direction", dir, "name", port.name(), "place", port.place().name()));
         }
-        return obj("name", body.name(), "places", places, "ports", ports, "transitions", transitions);
+        net.put("ports", ports);
+        return net;
+    }
+
+    /** A net's name, places and transitions. */
+    private static Map<String, Object> structure(org.libpetri.core.PetriNet body) {
+        var places = new ArrayList<Map<String, Object>>();
+        for (var p : sortedByName(body.places(), Place::name)) {
+            places.add(obj("name", p.name(), "type", typeName(p)));
+        }
+        var transitions = new ArrayList<Map<String, Object>>();
+        for (var t : sortedByName(body.transitions(), Transition::name)) {
+            transitions.add(transition(t));
+        }
+        return obj("name", body.name(), "places", places, "transitions", transitions);
     }
 
     private static Map<String, Object> transition(Transition t) {

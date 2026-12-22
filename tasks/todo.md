@@ -1,3 +1,59 @@
+# Java blueprints, slice 1: one YAML net end to end (ADR 0014 roadmap 9 to 11)
+
+Status: built 2026-12-22. Two review rounds; their findings are fixed. All gates green.
+
+Decided 2026-12-22: Java blueprints work like the Python version. One file per
+net, ADR 0008's keys, with the language's own refs in it. No split into a
+shared net file and per-language parts.
+
+## Contract
+
+- `org.libpetri.adk.net.PetriNet extends NetNodeBase`, `@Experimental`.
+- Same keys, defaults and error style (YAML key path) as Python. A key this
+  slice does not support is a load error that names it, never ignored.
+- Only these differ from a Python file:
+  - `agent_class: org.libpetri.adk.net.PetriNet`
+  - `nodes: [[.Race.fast]]` and `type: .Race.BranchResult` name a public static
+    member or nested type of a Java class. A leading dot means the package of
+    the YAML's classpath directory, as Python's means the file's directory. A
+    file outside the classpath needs full names. ADK's `ComponentRegistry`
+    names work too.
+- Our own loader. ADK Java's `ConfigAgentUtils.fromConfig` accepts only
+  `BaseAgent` classes and hands an unknown one a `BaseAgentConfig`, which drops
+  `places` and `transitions` silently; a net is a `BaseNode`. Jackson YAML is
+  already a compile dependency of google-adk 2.0.0.
+
+## Slice: the speculative race (`yaml_race`)
+
+In: `nodes` (function nodes), `places` with types, `in`, `out` (single, `and`),
+`read`, `inhibit`, `reset`, `priority`, move, `action: emit`, `node:`, and
+`prove:` with `place_bound`, `deadlock_free`, `initial_marking`, `sinks`,
+`sinks_when`, `environment` arrivals and the two atomic options.
+
+Later slices: xor and routes, timing, seeds, `env`, ports and subnets,
+`match`/`mint`/`relay`, turn release, contracts, inline agents, CLI, UI graph.
+
+## Steps
+
+- [x] Probe: libpetri Java expresses each claim and option above as Python does
+- [x] Net description: libpetri's own net serves, no separate `NetSpec`
+- [x] Parser, ref resolver, refusals
+- [x] `PetriNet` node: load, run under ADK's runner, abort, failure
+- [x] `verify()` runs the `prove:` claims
+- [x] Fixture in `spec/fixtures`: both ports load their race file and must give
+      the same net and the same claim verdicts
+      through the public load and verify calls, both checked against the
+      committed fixture
+- [x] Each claim fails when the mechanism it covers is removed from the net
+- [x] ADR (Java blueprints), spec, READMEs, CLAUDE.md, CHANGELOG
+- [x] Gates and review rounds (two; low-severity fixes after the second were not reviewed again)
+
+Left for Python, both reproduced 2026-12-22: a net at rest without an answer
+hangs the turn, and the two-turn `deadlock_free` counts the first turn's answer
+for the second (`_sink_options`), so it proves such a net.
+
+---
+
 # Java workflow slice 7: agent nodes and rerun-on-resume (ADR 0014 roadmap 6)
 
 Status: contract accepted 2026-12-22; probes first.

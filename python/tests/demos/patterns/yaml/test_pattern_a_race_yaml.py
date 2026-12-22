@@ -140,6 +140,7 @@ def test_race_twin_proves_at_most_one_commit_per_turn_and_no_stacked_permit() ->
         "one commit per turn: place_bound(RACE_WON, 1)",
         "one egress event per turn: place_bound(EVENT_OUT, 1)",
         "deadlock_free",
+        "the next turn answers too: deadlock_free",
         "permit never stacks: place_bound(RACE_PERMIT, 1)",
     ]
     failed = {p.label: f"{p.result.verdict}\n{p.result.report}" for p in proofs if not p.proven}

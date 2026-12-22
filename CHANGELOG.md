@@ -16,6 +16,21 @@ existed.
 
 ### Java
 
+- **YAML blueprints (`@Experimental`, new `net` package): a Petri net written
+  in one file, run as an ADK node and proved by its own claims.** The format is
+  the Python port's (ADR 0008) with Java names in it: `agent_class:
+  org.libpetri.adk.net.PetriNet`, `nodes: [[.Race.fast]]`, `type:
+  .Race.BranchResult`. `PetriNet.builder(Race.class, "root_agent.yaml")` loads
+  it, a stock `Runner` runs it, `verify()` checks its `prove:` claims. This
+  first slice reads function nodes, typed and unit places, all arcs with one
+  token, `and` outputs, priorities, `move`, `emit` and `node:`, and the claims
+  `deadlock_free` and `place_bound`; every other key is a load error that names
+  it (ADR 0015). A turn sends its answer first and lasts until the net rests;
+  a net at rest without an answer fails the turn. `deadlock_free` covers two
+  turns in order unless the claim says how its input comes.
+  `spec/fixtures/blueprints/race.json` holds the net and verdicts both ports'
+  race files must give.
+- *(experimental)* `NetNodeBase.inject` also takes the turn's `Context`.
 - **`PetriWorkflow` (`@Experimental`, new `workflow` package): an ADK
   `Workflow` compiled into a net.** The first slices of Java's move to the
   Python port's architecture (ADR 0014). `WorkflowCompiler.compile` turns a

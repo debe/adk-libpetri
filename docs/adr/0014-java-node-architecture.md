@@ -1102,8 +1102,9 @@ delegates its output once per run; `Runner.close()` walks only agents and
 8. `PetriAgent` as a node.
 9. A net IR in main code (a `NetSpec` equivalent with a fingerprint) and
    `NetGraph`/DOT.
-10. YAML blueprints (ADR 0008), with shared YAML fixtures under `spec/`.
-11. Blueprint proofs and the CLI.
+10. YAML blueprints (ADR 0008): started, [ADR 0015](0015-java-blueprints.md),
+    with a shared fixture under `spec/`.
+11. Blueprint proofs (started with item 10) and the CLI.
 12. The dev-UI graph (ADR 0009).
 13. One coherent README, java/README and guarantees rework.
 

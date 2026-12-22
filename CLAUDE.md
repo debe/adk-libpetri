@@ -68,9 +68,11 @@ review the diff.
 cd java && ./mvnw test -Dtest=SpecFixturesTest -Dspec.fixtures.write=true
 ```
 
-Java writes both sets; `SpecFixturesTest` golden-checks them. `nets/` holds
+Java writes all three sets; `SpecFixturesTest` golden-checks them. `nets/` holds
 each stock subnet's structure, which Python's `tests/conformance` also
 golden-checks: change a stock subnet in both ports, regenerate, commit.
+`blueprints/` holds the net and claim verdicts of a YAML blueprint both ports
+have; Python's `tests/conformance/test_blueprint_fixtures.py` checks its own file.
 `turn-models/<shape>.txt` holds each topology-probe shape's run net with the
 turn models Java derives from it (`TurnModel`, the write also removes a gone
 shape's file); Python's `tests/workflow/test_turn_model_fixtures.py` derives
@@ -202,6 +204,15 @@ generated from [`docs/diagrams/`](docs/diagrams/).
   through reflection, and `WorkflowResumes` (the park, resume and unclaimed
   phases and ADK's per-child recovered answers), all through `AdkMembers`,
   which checks member types (ADR 0014 decisions 7 and 8).
+- **`net/`** (`@Experimental`, ADR 0015): Python's YAML blueprint format with
+  Java names in it. `BlueprintParser` reads a file (`PetriNet.builder(Class,
+  "x.yaml")`); a key of the format Java does not read yet must stay in its
+  refused list, with a case in `BlueprintParserTest`, never be ignored.
+  `CodeRefs` resolves `.Class.member`; `PetriNet` is a `NetNodeBase` whose
+  turn answers first and then waits for the net to rest (`answer`,
+  `atRest`); `NetScope` holds the actions; `Proofs` runs the
+  `prove:` claims on the net that runs, over several turns through `TurnOrder`
+  (Python's `turn_spec`).
 - **`verify/`**: `AdkNetInvariants`. 3 structural validators plus 2
   SMT property factories (`budgetPlaceBounded`, `eventOutBounded`).
   Which property is proved on which net is listed in

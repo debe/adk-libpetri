@@ -40,16 +40,16 @@ Requirement -> the tests that cover it in each port. Paths are relative to
 | WF-012 | `workflow/TurnModelTest` (public proof verdicts and counterexamples), `spec/SpecFixturesTest` (shared non-resumable turn models), `workflow/WorkflowTopologyProbeTest` (a violating witness per normalized compiler rule at `k=2`, including input/output arcs and XOR alternatives), `workflow/WorkflowResumeTopologyTest` (base turn claims and a violating witness per normalized rule added by the opt-in on the probe shapes) | `workflow/test_turn_claims.py`, `workflow/test_turn_model_fixtures.py` (derive from the Java fixture run nets), `workflow/test_topology_probe.py` |
 | WF-010 | (Python only) | `workflow/adk_samples/loop_config/test_petri_yaml.py` |
 | WF-006 | `workflow/PetriWorkflowResumeTest` (native request/answer parity, pass-through, split and combined answers, per-child ownership, retained joins and terminal candidates, nested resume, repeated visits and edge budget, stale and aborted replies, closed-runner refusal, empty completion), `workflow/PetriWorkflowRerunTest` (native parity of nodes that rerun on resume: partial and sibling answers, asking again, retries after a resume, children of a body, routes, a queued trigger under a cap, confirmations, a long-running tool of an agent; failure and disposal of a resumed run; two known differences: a run that ended silently is not run again, and an answer cannot be sent again after a failed resume), `workflow/RerunChildProbesTest` (the ADK behaviour behind it) | `workflow/test_runtime_parity.py` (single, split and corrected replies, a correction alone finishing a parked run, retries after a resume), `workflow/test_adk_2_16_parity.py::test_a_resumed_child_retries_under_the_inherited_policy` |
-| NET-001 | (Python only) | `net/test_yaml_nets.py` |
-| NET-002..003 | (Python only) | `net/test_blueprint_parse.py`, `net/test_composition.py` (leading-dot types per file), `net/test_nu_join.py` (`match` and `relay` keys) |
-| NET-004 | (Python only) | `net/test_yaml_nets.py`, `demos/patterns/yaml/*` |
-| NET-005..007 | (Python only) | `net/test_yaml_nets.py`, `net/test_blueprint_parse.py` (action plans), `net/test_turns.py` (turns, inputs, node outputs), `net/test_nu_join.py` (`mint:`, the witness rule, late replies dropped by name) |
-| NET-008 | (Python only) | `net/test_blueprint_parse.py`, `net/test_yaml_nets.py`, `net/test_loader_edges.py` |
+| NET-001 | partial: `net/BlueprintParserTest` (Java's own loader and names, ADR 0015) | `net/test_yaml_nets.py` |
+| NET-002..003 | partial: `net/BlueprintParserTest` (reads or refuses each key by name) | `net/test_blueprint_parse.py`, `net/test_composition.py` (leading-dot types per file), `net/test_nu_join.py` (`match` and `relay` keys) |
+| NET-004 | `spec/SpecFixturesTest`, `net/PetriNetRaceTest` | `net/test_yaml_nets.py`, `demos/patterns/yaml/*`, `conformance/test_blueprint_fixtures.py` |
+| NET-005..007 | partial: `net/PetriNetRaceTest`, `net/PetriNetTurnTest` (move, emit, node; the turn, rest, failures, disposal) | `net/test_yaml_nets.py`, `net/test_blueprint_parse.py` (action plans), `net/test_turns.py` (turns, inputs, node outputs), `net/test_nu_join.py` (`mint:`, the witness rule, late replies dropped by name) |
+| NET-008 | `net/BlueprintParserTest` | `net/test_blueprint_parse.py`, `net/test_yaml_nets.py`, `net/test_loader_edges.py` |
 | NET-009..010 | (Python only) | `net/test_composition.py`, `net/test_turns.py` (turnAbort, runner keys and teardown) |
-| NET-011 | (Python only) | `net/test_prove.py`, `net/test_prove_scope.py`, `net/test_nu_join.py` (joins and relays), `net/test_honesty.py` (vacuity and scope), `net/test_prove_count.py`, `net/test_release.py` (total `eventOut` count at rest after 1–3 release-ordered turns; a drop violates the count but not deadlock freedom), `net/test_prove_alignment.py`, `net/test_prove_contract.py`, [native solver-input parity](../python/tests/conformance/test_smt_proof_parity.py), `demos/patterns/yaml/*` |
+| NET-011 | partial: `net/PetriNetRaceTest` (`deadlock_free`, `place_bound`; every arc removed changes a verdict of these or of probe claims), `net/PetriNetTurnTest`, `net/TurnOrderTest` (turn order) | `net/test_prove.py`, `net/test_prove_scope.py`, `net/test_nu_join.py` (joins and relays), `net/test_honesty.py` (vacuity and scope), `net/test_prove_count.py`, `net/test_release.py` (total `eventOut` count at rest after 1–3 release-ordered turns; a drop violates the count but not deadlock freedom), `net/test_prove_alignment.py`, `net/test_prove_contract.py`, [native solver-input parity](../python/tests/conformance/test_smt_proof_parity.py), `demos/patterns/yaml/*` |
 | NET-012 | (Python only) | `net/test_cli.py`, `net/test_prove_count.py` and `net/test_prove_contract.py` (format-1 claim fields, contract scopes and confirmed native witnesses) |
 | NET-013 | (Python only) | `net/test_schema.py`, `net/test_authoring.py` |
-| NET-014 | (Python only) | `demos/patterns/yaml/*` |
+| NET-014 | partial: `net/PetriNetRaceTest` | `demos/patterns/yaml/*` |
 | NET-015 | (Python only) | `net/test_blueprint_parse.py`, `net/test_schema.py` |
 
 ## Demos and foils
@@ -66,5 +66,5 @@ Requirement -> the tests that cover it in each port. Paths are relative to
 | Barge-in, VAD, Live recovery | `demos/voice/*SubnetTest` | `demos/voice/test_*_subnet.py` |
 | Live connection exemplar | `demos/SyncGeminiLiveConnectionTest` | `demos/voice/test_genai_live_connection.py` |
 | Patterns A/B/C | `demos/patterns/Pattern*DemoTest` | `demos/patterns/test_pattern_*_demo.py` |
-| Patterns A/B/C as YAML blueprints | (Python only) | `demos/patterns/yaml/*` |
+| Patterns A/B/C as YAML blueprints | `net/PetriNetRaceTest` (pattern A) | `demos/patterns/yaml/*` |
 | Patterns A/B/C (ADK foils) | `demos/patterns/Pattern*_AdkOnlyFoilTest` | `demos/patterns/test_pattern_*_adk_only_foil.py` (against ADK 2 `Workflow`) |

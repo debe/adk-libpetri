@@ -1,0 +1,732 @@
+{
+  "claims": [
+    {
+      "label": "one commit per turn: place_bound(RACE_WON, 1)",
+      "verdict": "proven"
+    },
+    {
+      "label": "one egress event per turn: place_bound(EVENT_OUT, 1)",
+      "verdict": "proven"
+    },
+    {
+      "label": "deadlock_free",
+      "verdict": "proven"
+    },
+    {
+      "label": "the next turn answers too: deadlock_free",
+      "verdict": "proven"
+    },
+    {
+      "label": "permit never stacks: place_bound(RACE_PERMIT, 1)",
+      "verdict": "proven"
+    }
+  ],
+  "net": {
+    "name": "race_agent",
+    "places": [
+      {
+        "name": "branchADone",
+        "type": "BranchResult"
+      },
+      {
+        "name": "branchBDone",
+        "type": "BranchResult"
+      },
+      {
+        "name": "branchCDone",
+        "type": "BranchResult"
+      },
+      {
+        "name": "eventOut",
+        "type": "Event"
+      },
+      {
+        "name": "raceDiscarded",
+        "type": "BranchResult"
+      },
+      {
+        "name": "racePermit",
+        "type": "Void"
+      },
+      {
+        "name": "raceWon",
+        "type": "Void"
+      },
+      {
+        "name": "triggerA",
+        "type": "Void"
+      },
+      {
+        "name": "triggerB",
+        "type": "Void"
+      },
+      {
+        "name": "triggerC",
+        "type": "Void"
+      },
+      {
+        "name": "userIn",
+        "type": "Content"
+      }
+    ],
+    "transitions": [
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchADone"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "racePermit"
+          }
+        ],
+        "match": null,
+        "name": "Race_CommitA",
+        "output": {
+          "and": [
+            "eventOut",
+            "raceWon"
+          ]
+        },
+        "priority": 10,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchBDone"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "racePermit"
+          }
+        ],
+        "match": null,
+        "name": "Race_CommitB",
+        "output": {
+          "and": [
+            "eventOut",
+            "raceWon"
+          ]
+        },
+        "priority": 10,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchCDone"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "racePermit"
+          }
+        ],
+        "match": null,
+        "name": "Race_CommitC",
+        "output": {
+          "and": [
+            "eventOut",
+            "raceWon"
+          ]
+        },
+        "priority": 10,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchADone"
+          }
+        ],
+        "match": null,
+        "name": "Race_DiscardA",
+        "output": "raceDiscarded",
+        "priority": -10,
+        "reads": [
+          "raceWon"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchBDone"
+          }
+        ],
+        "match": null,
+        "name": "Race_DiscardB",
+        "output": "raceDiscarded",
+        "priority": -10,
+        "reads": [
+          "raceWon"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchCDone"
+          }
+        ],
+        "match": null,
+        "name": "Race_DiscardC",
+        "output": "raceDiscarded",
+        "priority": -10,
+        "reads": [
+          "raceWon"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "raceWon"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "triggerA"
+          }
+        ],
+        "match": null,
+        "name": "Race_RunBranchA",
+        "output": "branchADone",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "raceWon"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "triggerB"
+          }
+        ],
+        "match": null,
+        "name": "Race_RunBranchB",
+        "output": "branchBDone",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "raceWon"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "triggerC"
+          }
+        ],
+        "match": null,
+        "name": "Race_RunBranchC",
+        "output": "branchCDone",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "userIn"
+          }
+        ],
+        "match": null,
+        "name": "Race_Start",
+        "output": {
+          "and": [
+            "triggerA",
+            "triggerB",
+            "triggerC",
+            "racePermit"
+          ]
+        },
+        "priority": 0,
+        "reads": [],
+        "resets": [
+          "branchADone",
+          "branchBDone",
+          "branchCDone",
+          "raceDiscarded",
+          "racePermit",
+          "raceWon",
+          "triggerA",
+          "triggerB",
+          "triggerC"
+        ],
+        "timing": null
+      }
+    ]
+  },
+  "turns": {
+    "name": "race_agent",
+    "places": [
+      {
+        "name": "branchADone",
+        "type": "BranchResult"
+      },
+      {
+        "name": "branchBDone",
+        "type": "BranchResult"
+      },
+      {
+        "name": "branchCDone",
+        "type": "BranchResult"
+      },
+      {
+        "name": "eventOut",
+        "type": "Event"
+      },
+      {
+        "name": "inflight:Race_RunBranchA:run",
+        "type": "Void"
+      },
+      {
+        "name": "inflight:Race_RunBranchB:run",
+        "type": "Void"
+      },
+      {
+        "name": "inflight:Race_RunBranchC:run",
+        "type": "Void"
+      },
+      {
+        "name": "raceDiscarded",
+        "type": "BranchResult"
+      },
+      {
+        "name": "racePermit",
+        "type": "Void"
+      },
+      {
+        "name": "raceWon",
+        "type": "Void"
+      },
+      {
+        "name": "triggerA",
+        "type": "Void"
+      },
+      {
+        "name": "triggerB",
+        "type": "Void"
+      },
+      {
+        "name": "triggerC",
+        "type": "Void"
+      },
+      {
+        "name": "turn:answered",
+        "type": "Event"
+      },
+      {
+        "name": "turn:quiet:Race_RunBranchA",
+        "type": "Void"
+      },
+      {
+        "name": "turn:quiet:Race_RunBranchB",
+        "type": "Void"
+      },
+      {
+        "name": "turn:quiet:Race_RunBranchC",
+        "type": "Void"
+      },
+      {
+        "name": "turn:remaining",
+        "type": "Void"
+      },
+      {
+        "name": "userIn",
+        "type": "Content"
+      }
+    ],
+    "transitions": [
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchADone"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "racePermit"
+          }
+        ],
+        "match": null,
+        "name": "Race_CommitA",
+        "output": {
+          "and": [
+            "eventOut",
+            "raceWon"
+          ]
+        },
+        "priority": 10,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchBDone"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "racePermit"
+          }
+        ],
+        "match": null,
+        "name": "Race_CommitB",
+        "output": {
+          "and": [
+            "eventOut",
+            "raceWon"
+          ]
+        },
+        "priority": 10,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchCDone"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "racePermit"
+          }
+        ],
+        "match": null,
+        "name": "Race_CommitC",
+        "output": {
+          "and": [
+            "eventOut",
+            "raceWon"
+          ]
+        },
+        "priority": 10,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchADone"
+          }
+        ],
+        "match": null,
+        "name": "Race_DiscardA",
+        "output": "raceDiscarded",
+        "priority": -10,
+        "reads": [
+          "raceWon"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchBDone"
+          }
+        ],
+        "match": null,
+        "name": "Race_DiscardB",
+        "output": "raceDiscarded",
+        "priority": -10,
+        "reads": [
+          "raceWon"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "branchCDone"
+          }
+        ],
+        "match": null,
+        "name": "Race_DiscardC",
+        "output": "raceDiscarded",
+        "priority": -10,
+        "reads": [
+          "raceWon"
+        ],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "raceWon"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "triggerA"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "turn:quiet:Race_RunBranchA"
+          }
+        ],
+        "match": null,
+        "name": "Race_RunBranchA",
+        "output": {
+          "and": [
+            "inflight:Race_RunBranchA:run",
+            "turn:quiet:Race_RunBranchA"
+          ]
+        },
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "raceWon"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "triggerB"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "turn:quiet:Race_RunBranchB"
+          }
+        ],
+        "match": null,
+        "name": "Race_RunBranchB",
+        "output": {
+          "and": [
+            "inflight:Race_RunBranchB:run",
+            "turn:quiet:Race_RunBranchB"
+          ]
+        },
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "raceWon"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "triggerC"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "turn:quiet:Race_RunBranchC"
+          }
+        ],
+        "match": null,
+        "name": "Race_RunBranchC",
+        "output": {
+          "and": [
+            "inflight:Race_RunBranchC:run",
+            "turn:quiet:Race_RunBranchC"
+          ]
+        },
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "userIn"
+          }
+        ],
+        "match": null,
+        "name": "Race_Start",
+        "output": {
+          "and": [
+            "triggerA",
+            "triggerB",
+            "triggerC",
+            "racePermit"
+          ]
+        },
+        "priority": 0,
+        "reads": [],
+        "resets": [
+          "branchADone",
+          "branchBDone",
+          "branchCDone",
+          "raceDiscarded",
+          "racePermit",
+          "raceWon",
+          "triggerA",
+          "triggerB",
+          "triggerC"
+        ],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "inflight:Race_RunBranchA:run"
+          }
+        ],
+        "match": null,
+        "name": "complete:Race_RunBranchA:run",
+        "output": "branchADone",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "inflight:Race_RunBranchB:run"
+          }
+        ],
+        "match": null,
+        "name": "complete:Race_RunBranchB:run",
+        "output": "branchBDone",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "inflight:Race_RunBranchC:run"
+          }
+        ],
+        "match": null,
+        "name": "complete:Race_RunBranchC:run",
+        "output": "branchCDone",
+        "priority": 0,
+        "reads": [],
+        "resets": [],
+        "timing": null
+      },
+      {
+        "inhibitors": [
+          "inflight:Race_RunBranchA:run",
+          "inflight:Race_RunBranchB:run",
+          "inflight:Race_RunBranchC:run"
+        ],
+        "inputs": [
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "eventOut"
+          },
+          {
+            "count": 1,
+            "kind": "one",
+            "place": "turn:remaining"
+          }
+        ],
+        "match": null,
+        "name": "turn:next",
+        "output": {
+          "and": [
+            "userIn",
+            "turn:answered"
+          ]
+        },
+        "priority": 0,
+        "reads": [
+          "turn:quiet:Race_RunBranchA",
+          "turn:quiet:Race_RunBranchB",
+          "turn:quiet:Race_RunBranchC"
+        ],
+        "resets": [],
+        "timing": null
+      }
+    ]
+  }
+}

@@ -177,7 +177,7 @@ public final class PetriWorkflow extends NetNodeBase<TurnScope> {
     }
 
     @Override
-    protected CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object nodeInput) {
+    protected CompletableFuture<Boolean> inject(PetriRunner runner, Context context, @Nullable Object nodeInput) {
         return runner.inject(WorkflowCompiler.INPUT, new WorkflowCompiler.WfToken(nodeInput));
     }
 

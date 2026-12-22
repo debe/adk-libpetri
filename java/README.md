@@ -538,6 +538,62 @@ answer or a taken abort. They cover scan, match and no-match paths, not
 ADK's reply validation. Counts apply at rest, not as a termination proof. See
 [ADR 0014](../docs/adr/0014-java-node-architecture.md).
 
+## Write the net in YAML
+
+A blueprint is one file with the net, the code it runs and the claims it is
+proved by, in the [Python port's format](../python/README.md#3-write-the-net-in-yaml-petrinet)
+with Java names in it. Java's loader is experimental and reads part of the
+format; a key it does not read yet is a load error that names it
+([ADR 0015](../docs/adr/0015-java-blueprints.md) lists them).
+
+```yaml
+# src/main/resources/com/acme/answers/answer.yaml
+agent_class: org.libpetri.adk.net.PetriNet
+name: answer
+nodes:
+  - [.Answers.fast]             # public static Draft fast(Content question)
+  - [.Answers.thorough]
+places:
+  toFast: {type: Content}
+  toThorough: {type: Content}
+  permit: {}
+  drafts: {type: .Answers.Draft}
+  late: {type: .Answers.Draft}
+transitions:
+  Start: {in: [userIn], reset: [permit], out: {and: [toFast, toThorough, permit]}}
+  Fast: {in: [toFast], out: drafts, node: fast}
+  Thorough: {in: [toThorough], out: drafts, node: thorough}
+  Send: {in: [drafts, permit], out: eventOut, action: emit}
+  Drop: {in: [drafts], inhibit: [permit], out: late}
+prove:
+  claims:
+    # Over two turns: what one leaves does not keep the next from answering.
+    - deadlock_free: {}
+      options: {sinks: [eventOut], sinks_when: {eventOut: [late]}}
+    - place_bound: {place: eventOut, bound: 1}
+```
+
+```java
+var net = PetriNet.builder(Answers.class, "answer.yaml")   // next to the class on the classpath
+        .orchestratorExecutor(executor)
+        .build();
+for (NetProof proof : net.verify()) {                       // needs z3
+    System.out.println(proof.label() + ": " + proof.result().verdict());
+}
+var runner = Runner.builder().app(App.builder().name("app").rootNode(net).build())
+        .sessionService(sessions).build();
+```
+
+`.Answers.fast` is a public static method of `com.acme.answers.Answers`, run as
+an ADK `FunctionNode` inside the invocation. It may take the values its
+transition consumes, a `Context`, both (context first) or neither, and may
+block. The first token on `eventOut` is the turn's answer. The turn lasts
+until the net is at rest, so the slower draft still finishes, in `late`. If a
+node fails before the answer, the turn fails with its error; the session's
+next turn then starts on a new net. A net that comes to rest without an answer
+fails the turn as well. Close the net (`net.close()`, or
+`net.close(key)` for one session) when it is no longer needed.
+
 ## Source layout
 
 ```
@@ -584,6 +640,17 @@ src/main/java/org/libpetri/adk/
 │   ├── TurnScope.java                     # package-private link from a session's net to the turn
 │   ├── TurnRuns.java                      # package-private: one turn's runs in flight and whether it is failing or aborted
 │   └── WorkflowTranslationException.java  # names each refused construct
+├── net/                                   # YAML blueprints (experimental, ADR 0015)
+│   ├── PetriNet.java                      # a blueprint as an ADK node: load, run, verify()
+│   ├── NetProof.java                      # one prove: claim's verdict and scope
+│   ├── BlueprintException.java            # a load error, at its YAML key path
+│   ├── BlueprintParser.java               # package-private: the file format, and what is refused
+│   ├── Blueprint.java                     # package-private: the parsed file
+│   ├── CodeRefs.java                      # package-private: the nodes and types a file names
+│   ├── NetScope.java                      # package-private: actions, and the link to the turn in flight
+│   ├── TurnOrder.java                     # package-private: the net with inputs turn by turn, for claims over turns
+│   ├── Proofs.java                        # package-private: one libpetri verify() per claim
+│   └── Values.java                        # package-private: values between ADK and typed places
 └── verify/AdkNetInvariants.java           # 3 structural checks + 2 SMT property factories
 ```
 

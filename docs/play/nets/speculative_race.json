@@ -416,6 +416,30 @@
       }
     },
     {
+      "label": "the next turn answers too: deadlock_free",
+      "kind": "deadlock_free",
+      "verdict": "proven",
+      "scope": "the first 2 turns only, each input after the previous answer",
+      "places": [],
+      "bound": 0,
+      "sinks": [
+        "eventOut",
+        "raceWon",
+        "raceDiscarded",
+        "turn:answered",
+        "turn:quiet:Race_RunBranchA",
+        "turn:quiet:Race_RunBranchB",
+        "turn:quiet:Race_RunBranchC"
+      ],
+      "sinksWhen": {
+        "raceWon": [
+          "triggerA",
+          "triggerB",
+          "triggerC"
+        ]
+      }
+    },
+    {
       "label": "permit never stacks: place_bound(RACE_PERMIT, 1)",
       "kind": "place_bound",
       "verdict": "proven",

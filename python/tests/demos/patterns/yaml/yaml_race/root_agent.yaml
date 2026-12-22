@@ -51,6 +51,10 @@ prove:
     - label: "one egress event per turn: place_bound(EVENT_OUT, 1)"
       place_bound: {place: eventOut, bound: 1}
     - deadlock_free
+    # Turn after turn: what the first race leaves does not keep the second from answering.
+    - label: "the next turn answers too: deadlock_free"
+      deadlock_free: {}
+      options: {initial_marking: {}}
     # Two turns: Race_Start resets the permit before it seeds a new one.
     - label: "permit never stacks: place_bound(RACE_PERMIT, 1)"
       place_bound: {place: racePermit, bound: 1}

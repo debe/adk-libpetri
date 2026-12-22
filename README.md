@@ -98,6 +98,8 @@ same field: a run that breaks this fails as the node's error
 (`RelayContractError`). Each verdict prints its scope. The design
 is [ADR 0008](docs/adr/0008-petri-net-blueprints.md); the format is in
 [`python/README.md`](python/README.md#3-write-the-net-in-yaml-petrinet).
+Java reads part of the format, experimentally
+([`java/README.md`](java/README.md#write-the-net-in-yaml)).
 
 ### Compose it in code
 
@@ -331,7 +333,7 @@ var runner = new InMemoryRunner(agent);             // stock ADK
 [`java/README.md`](java/README.md) has the full program, SSE streaming,
 Live/BIDI and the two end-to-end demos. It also covers Java's experimental
 `PetriWorkflow`, including single-turn agents as nodes
-and opt-in waits for the user.
+and opt-in waits for the user, and its first, experimental YAML blueprints.
 
 ## Project status
 

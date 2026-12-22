@@ -8,6 +8,10 @@ port (Java, Python, and later ports) implements, stated once, language-neutral.
   Java's `SpecFixturesTest` writes them (`-Dspec.fixtures.write=true`) and
   golden-checks them; Python's `tests/conformance` golden-checks the same
   files, so a topology drift in either port fails that port's build.
+- `fixtures/blueprints/*.json`: the net, its turn-by-turn form and the claim
+  verdicts of a YAML blueprint both ports have, each in its own file with its own code names.
+  Java's `SpecFixturesTest` writes them; Python's
+  `tests/conformance/test_blueprint_fixtures.py` checks its file against them.
 - `fixtures/turn-models/*.txt`: each Java workflow topology-probe shape's
   run net and the turn models Java derives from it (ADR 0014 decision 6).
   The same `SpecFixturesTest` run writes and golden-checks them (and

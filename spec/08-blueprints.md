@@ -1,8 +1,14 @@
-# Net blueprints (NET) (Python)
+# Net blueprints (NET)
 
 `agent_class: adk_libpetri.net.PetriNet` writes a net in ADK's YAML agent
 config; ADK's loader builds it and the node serves it under the stock
 `Runner` ([ADR 0008](../docs/adr/0008-petri-net-blueprints.md)).
+
+The requirements describe Python. Java's `org.libpetri.adk.net.PetriNet`
+(experimental) reads part of the same format and refuses the rest by name;
+[ADR 0015](../docs/adr/0015-java-blueprints.md) lists both and where Java
+differs. `fixtures/blueprints/` holds the net and the verdicts both ports'
+files must give.
 
 - **NET-001** A blueprint loads through ADK's own loader (`from_config`, so
   `adk web` and `adk run`) and through `PetriNet.from_config`. `nodes:` is a

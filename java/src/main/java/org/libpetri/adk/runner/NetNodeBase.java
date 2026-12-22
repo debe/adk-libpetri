@@ -18,9 +18,15 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.WeakHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.function.Predicate;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import javax.annotation.Nullable;
 import org.libpetri.adk.Experimental;
 import org.libpetri.core.Place;
@@ -141,8 +147,19 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
     private final ConcurrentMap<Session, ConcurrentMap<String, Boolean>> resumes =
             new MapMaker().weakKeys().makeMap();
 
-    /** A turn in flight: its end, and what listens for it. */
-    private record Turn(CompletableFuture<Void> ended, CompositeDisposable listening) {}
+    /**
+     * A turn in flight.
+     *
+     * @param ended     its end
+     * @param answer    completed by the end marker with {@link #answer}'s stage
+     * @param listening what listens for its end
+     */
+    private record Turn(CompletableFuture<Void> ended, CompletableFuture<CompletableFuture<?>> answer,
+                        CompositeDisposable listening) {
+        Turn() {
+            this(new CompletableFuture<>(), new CompletableFuture<>(), new CompositeDisposable());
+        }
+    }
 
     /**
      * A runner's scope, the turn it is serving, and its discard once a
@@ -244,7 +261,8 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      * @return the runner's {@code inject} future: {@code false} when the
      *         runner no longer accepts input
      */
-    protected abstract CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object nodeInput);
+    protected abstract CompletableFuture<Boolean> inject(PetriRunner runner, Context context,
+                                                         @Nullable Object nodeInput);
 
     /** Whether this node handles same-invocation resume requests on its net. */
     protected boolean acceptsResume() {
@@ -275,6 +293,37 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
      * the session is admitted.
      */
     protected abstract Optional<Throwable> outcome(S scope);
+
+    /**
+     * Hands on the turn's answer once the net has marked the turn's end with
+     * {@code marker}. The turn lasts until the returned stage completes and
+     * fails if it fails. Called on the orchestrator thread, which it must not
+     * block. By default there is nothing to hand on: the marker only ends the turn.
+     */
+    protected CompletionStage<?> answer(S scope, Context context, Event marker) {
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Whether the net is at rest: nothing in flight and nothing enabled. A
+     * node that gives this test has turns that last until it holds, so work
+     * that outlives the answer still runs in the turn's invocation. A net at
+     * rest without an answer fails the turn. A transition that fails after the
+     * answer discards the runner but does not fail the turn. The test runs off
+     * the orchestrator thread, over and over while the turn is open, and must
+     * hold for a runner that has stopped.
+     *
+     * <p>By default there is none: the end marker is the turn's last work and
+     * ends it on the thread that brought it.
+     */
+    protected Optional<Predicate<PetriRunner>> atRest() {
+        return Optional.empty();
+    }
+
+    /** The error a turn fails with when a transition failed with {@code failure}. */
+    protected Throwable failure(S scope, Throwable failure) {
+        return failure;
+    }
 
     /** The key of a session's runner in this node's registry. */
     public final SessionKey sessionKey(Context context) {
@@ -373,7 +422,7 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
             }
             Watch<S> watch = Objects.requireNonNull(watches.get(runner), "runner without a watch");
             return runner.turnGate.admit(release -> {
-                var turn = new Turn(new CompletableFuture<>(), new CompositeDisposable());
+                var turn = new Turn();
                 CompletableFuture<Boolean> discarded = watch.enter(turn);
                 if (discarded == null) {
                     return turn(context, nodeInput, resume, runner, watch, turn, release);
@@ -423,9 +472,85 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
                 gone = registry.discard(key, runner);
             } finally {
                 discard.complete(gone);
-                turn.ifPresent(t -> t.ended().completeExceptionally(failure));
+                turn.ifPresent(t -> {
+                    // An answered turn that lasts until rest ends there (awaitRest).
+                    if (!t.answer().isDone()) {
+                        t.ended().completeExceptionally(failure(watch.scope, failure));
+                    } else if (atRest().isEmpty()) {
+                        endWith(t, t.answer().join());
+                    }
+                });
             }
         });
+    }
+
+    /** Ends the turn as its answer's stage did. */
+    private static void endWith(Turn turn, CompletableFuture<?> answered) {
+        answered.whenComplete((ok, error) -> {
+            if (error == null) {
+                turn.ended().complete(null);
+            } else {
+                turn.ended().completeExceptionally(
+                        error instanceof CompletionException e && e.getCause() != null ? e.getCause() : error);
+            }
+        });
+    }
+
+    /** The net's end marker: hands on the answer. Runs on the orchestrator thread. */
+    private void answered(Turn turn, S scope, Context context, Event marker) {
+        CompletableFuture<?> answer;
+        try {
+            answer = answer(scope, context, marker).toCompletableFuture();
+        } catch (RuntimeException e) {
+            answer = CompletableFuture.failedFuture(e);
+        }
+        turn.answer().complete(answer);
+        if (atRest().isEmpty()) endWith(turn, answer);
+    }
+
+    /**
+     * Ends the turn once its net is at rest: as its answer did, or with an
+     * error if there is none. The runner hands on an answer, and reports a
+     * failed transition, on the orchestrator thread as it happens, so at rest
+     * neither is still on its way.
+     */
+    private void awaitRest(Predicate<PetriRunner> atRest, SessionKey key, PetriRunner runner, Watch<S> watch,
+                           Turn turn) {
+        try {
+            boolean answered = false;
+            for (long wait = 1; !turn.ended().isDone() && !atRest.test(runner); wait = Math.min(2 * wait, answered ? 20 : 250)) {
+                if (answered) {
+                    Thread.sleep(wait);
+                } else if (answers(turn, wait)) {
+                    answered = true;
+                    wait = 1;
+                }
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable e) {  // an Error too, or the turn would never end
+            discard(key, runner, watch, e);
+        }
+        if (turn.ended().isDone()) return;
+        if (turn.answer().isDone()) {
+            endWith(turn, turn.answer().join());
+        } else {
+            // Does nothing if a failed transition has already discarded it.
+            discard(key, runner, watch, new IllegalStateException(
+                    "net '" + name() + "' came to rest without an answer"));
+        }
+    }
+
+    /** Whether the turn is answered within {@code millis}. */
+    private static boolean answers(Turn turn, long millis) throws InterruptedException {
+        try {
+            turn.answer().get(millis, TimeUnit.MILLISECONDS);
+            return true;
+        } catch (TimeoutException e) {
+            return false;
+        } catch (ExecutionException e) {
+            throw new AssertionError("an answer's stage is only ever completed", e);
+        }
     }
 
     private IllegalStateException closed() {
@@ -446,7 +571,7 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
         CompletableFuture<Void> ended = turn.ended();
         CompositeDisposable listening = turn.listening();
         listening.add(runner.adkEvents().firstElement().subscribe(
-                marker -> ended.complete(null),
+                marker -> answered(turn, scope, context, marker),
                 ended::completeExceptionally,
                 () -> ended.completeExceptionally(new IllegalStateException(
                         "net '" + name() + "' stopped before it ended the turn"))));
@@ -486,9 +611,15 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
         };
         CompletableFuture<Boolean> accepted;
         try {
-            accepted = resume ? injectResume(runner, context) : inject(runner, nodeInput);
+            accepted = resume ? injectResume(runner, context) : inject(runner, context, nodeInput);
         } catch (RuntimeException e) {
-            accepted = CompletableFuture.failedFuture(e);
+            if (resume) {
+                accepted = CompletableFuture.failedFuture(e);
+            } else {
+                // Nothing went in, so the net is as good as before.
+                ended.completeExceptionally(e);
+                accepted = CompletableFuture.completedFuture(false);
+            }
         }
         accepted.whenComplete((ok, error) -> {
             if (error != null) {
@@ -497,6 +628,9 @@ public abstract class NetNodeBase<S> extends BaseNode implements AutoCloseable {
                 // A discard's drain refuses the input too: that turn ends
                 // with the failure that caused the discard.
                 ended.completeExceptionally(closed());
+            } else if (Boolean.TRUE.equals(ok)) {
+                atRest().ifPresent(rest -> OFF_ORCHESTRATOR.execute(
+                        () -> awaitRest(rest, sessionKey(context), runner, watch, turn)));
             }
         });
         return Single.fromCompletionStage(settled)

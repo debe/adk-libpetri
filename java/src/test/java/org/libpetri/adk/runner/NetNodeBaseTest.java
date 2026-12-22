@@ -18,6 +18,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,6 +28,8 @@ import java.util.concurrent.TimeUnit;
 import javax.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.ParameterizedTest;
 import org.libpetri.adk.bridge.TransitionFailure;
 import org.libpetri.adk.colours.AdkColours;
 import org.libpetri.adk.subnet.SubnetActions;
@@ -136,7 +141,7 @@ class NetNodeBaseTest {
         }
 
         @Override
-        protected CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object nodeInput) {
+        protected CompletableFuture<Boolean> inject(PetriRunner runner, Context context, @Nullable Object nodeInput) {
             if (last.rejectNext) {
                 last.rejectNext = false;
                 return CompletableFuture.completedFuture(false);
@@ -240,6 +245,53 @@ class NetNodeBaseTest {
         assertThat(node.last.answered).isEqualTo("two");
     }
 
+    /** The turn fails if its answer cannot be handed on, thrown or reported, with a rest to await or without. */
+    @ParameterizedTest
+    @CsvSource({"true, true", "true, false", "false, true", "false, false"})
+    void a_turn_whose_answer_fails_fails_with_that_error(boolean thrown, boolean untilRest) {
+        var runner = runner(new EchoNode() {
+            @Override
+            protected CompletionStage<?> answer(Scope scope, Context context, Event marker) {
+                var failure = new IllegalStateException("not handed on");
+                if (thrown) throw failure;
+                return CompletableFuture.failedFuture(failure);
+            }
+
+            @Override
+            protected Optional<Predicate<PetriRunner>> atRest() {
+                return untilRest ? Optional.of(net -> net.snapshot().isRestorePoint()) : Optional.empty();
+            }
+        });
+        turn(runner, "one").test().awaitDone(5, TimeUnit.SECONDS).assertError(e -> e.toString().contains("not handed on"));
+    }
+
+    /** Whatever the rest test throws ends the turn, and the next one runs on a new net. */
+    @Test
+    void a_rest_test_that_throws_fails_the_turn() {
+        var broken = new AtomicBoolean(true);
+        var runner = runner(new EchoNode() {
+            @Override
+            protected Scope newScope() {
+                var scope = super.newScope();
+                // An answered turn would keep its answer, so the first has none.
+                if (broken.get()) scope.hold = new CompletableFuture<>();
+                return scope;
+            }
+
+            @Override
+            protected Optional<Predicate<PetriRunner>> atRest() {
+                return Optional.of(net -> {
+                    if (broken.get()) throw new AssertionError("no rest");
+                    return net.snapshot().isRestorePoint();
+                });
+            }
+        });
+        turn(runner, "one").test().awaitDone(5, TimeUnit.SECONDS).assertNotComplete()
+                .assertError(e -> e.toString().contains("no rest"));
+        broken.set(false);
+        turn(runner, "two").test().awaitDone(5, TimeUnit.SECONDS).assertComplete().assertNoErrors();
+    }
+
     /** A net may hear the abort and still emit its marker later. */
     @Test
     void consuming_an_abort_does_not_let_the_next_turn_take_a_late_marker() throws Exception {
@@ -270,8 +322,8 @@ class NetNodeBaseTest {
             }
 
             @Override
-            protected CompletableFuture<Boolean> inject(PetriRunner runner, @Nullable Object input) {
-                return super.inject(runner, input).whenComplete((ok, err) -> received.countDown());
+            protected CompletableFuture<Boolean> inject(PetriRunner runner, Context context, @Nullable Object input) {
+                return super.inject(runner, context, input).whenComplete((ok, err) -> received.countDown());
             }
         });
         var first = turn(runner, "one").test();
