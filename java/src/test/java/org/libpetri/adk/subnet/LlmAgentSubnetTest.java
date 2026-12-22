@@ -58,17 +58,6 @@ class LlmAgentSubnetTest {
     // ============================================================
 
     @Test
-    @SuppressWarnings("deprecation")
-    void deprecated_place_aliases_are_the_places_holder_instances() {
-        assertThat(LlmAgentSubnet.REASK_BUDGET).isSameInstanceAs(LlmAgentSubnet.Places.REASK_BUDGET);
-        assertThat(LlmAgentSubnet.CONVERSATION).isSameInstanceAs(LlmAgentSubnet.Places.CONVERSATION);
-        assertThat(LlmAgentSubnet.TURN_ACTIVE).isSameInstanceAs(LlmAgentSubnet.Places.TURN_ACTIVE);
-        assertThat(LlmAgentSubnet.TURN_INPUT).isSameInstanceAs(LlmAgentSubnet.Places.TURN_INPUT);
-        assertThat(LlmAgentSubnet.ANSWER).isSameInstanceAs(LlmAgentSubnet.Places.ANSWER);
-        assertThat(LlmAgentSubnet.HANDOFF).isSameInstanceAs(LlmAgentSubnet.Places.HANDOFF);
-    }
-
-    @Test
     void config_builder_rejects_null_at_the_setter() {
         var builder = LlmAgentSubnet.Config.builder("agent", "model");
         Assertions.assertThrows(NullPointerException.class, () -> builder.dispatchExecutor(null));

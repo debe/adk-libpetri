@@ -186,15 +186,6 @@ class TransferRouterSubnetTest {
                 PetriNet.builder("for-targets").compose(router.def()).build(), bindings);
     }
 
-    @Test
-    @SuppressWarnings("deprecation")
-    void deprecated_aliases_are_the_same_places() {
-        assertThat(TransferRouterSubnet.UNKNOWN_TARGET)
-                .isSameInstanceAs(TransferRouterSubnet.Places.UNKNOWN_TARGET);
-        assertThat(TransferRouterSubnet.targetPlace("billing"))
-                .isEqualTo(TransferRouterSubnet.Places.targetPlace("billing"));
-    }
-
     // ============================================================
     //  Fixtures
     // ============================================================

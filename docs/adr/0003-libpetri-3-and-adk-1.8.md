@@ -198,7 +198,7 @@ either way), but the thread it named was wrong, and the recommended wiring
 serialised the net on a pool the docs presented as incidental.
 
 Rather than argue from the javadoc, this is now pinned by
-`PetriRunnerTest.actions_run_on_the_orchestrator_executor_not_the_action_executor`,
+`PetriRunnerTest.actions_run_on_the_orchestrator_executor`,
 which runs a net with two distinguishably-named single-thread pools and
 asserts which one the action observes.
 
@@ -208,7 +208,8 @@ Resolution:
   (`PetriRunnerTest.runner_starts_without_an_action_executor`). It is still
   accepted and still passed through, so existing callers keep compiling.
   Marvin is a live consumer and this is stable 1.x surface, not the
-  `@Experimental` BIDI seam. Removal in 2.0.
+  `@Experimental` BIDI seam. Removal in 2.0. (Update 2026-12-22: removed in
+  1.0.0, the first published release, with its second test.)
 - `orchestratorExecutor(...)`'s javadoc now states that actions run on it and
   that a virtual-thread executor is the right choice when they block.
 - `README.md` and `java/README.md` were corrected accordingly, including the

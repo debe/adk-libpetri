@@ -217,70 +217,12 @@ public final class SessionExecutorRegistry implements AutoCloseable {
     }
 
     /**
-     * {@link #cleanerOwned()} that also saves each session's final marking
-     * to {@code checkpoints} when its runner is torn down. See
-     * {@link SessionCheckpointStore} and the class javadoc.
-     *
-     * @deprecated Use {@code builder().cleanerOwned().checkpoints(checkpoints).build()}.
-     */
-    @Deprecated
-    @Experimental
-    public static SessionExecutorRegistry cleanerOwned(SessionCheckpointStore checkpoints) {
-        return builder().cleanerOwned().checkpoints(checkpoints).build();
-    }
-
-    /**
-     * {@link #cleanerOwned(SessionCheckpointStore)} with a bound other than
-     * {@link #DEFAULT_CHECKPOINT_TIMEOUT} on how long teardown waits for a
-     * session to drain before it gives up on saving it.
-     *
-     * @deprecated Use {@code builder().cleanerOwned().checkpoints(checkpoints)
-     *             .checkpointTimeout(checkpointTimeout).build()}.
-     */
-    @Deprecated
-    @Experimental
-    public static SessionExecutorRegistry cleanerOwned(SessionCheckpointStore checkpoints,
-                                                       Duration checkpointTimeout) {
-        return builder().cleanerOwned().checkpoints(checkpoints)
-                .checkpointTimeout(checkpointTimeout).build();
-    }
-
-    /**
      * Strong-owned registry. Entries live until explicit
      * {@link #close(SessionKey)} / {@link #closeAll()} is called. Use
      * when your framework does not give you a clean strong owner.
      */
     public static SessionExecutorRegistry strongOwned() {
         return new SessionExecutorRegistry(Mode.STRONG, null, DEFAULT_CHECKPOINT_TIMEOUT);
-    }
-
-    /**
-     * {@link #strongOwned()} that also saves each session's final marking
-     * to {@code checkpoints} on {@link #close(SessionKey)} and
-     * {@link #closeAll()}. See {@link SessionCheckpointStore} and the class
-     * javadoc.
-     *
-     * @deprecated Use {@code builder().checkpoints(checkpoints).build()}.
-     */
-    @Deprecated
-    @Experimental
-    public static SessionExecutorRegistry strongOwned(SessionCheckpointStore checkpoints) {
-        return builder().checkpoints(checkpoints).build();
-    }
-
-    /**
-     * {@link #strongOwned(SessionCheckpointStore)} with a bound other than
-     * {@link #DEFAULT_CHECKPOINT_TIMEOUT} on how long teardown waits for a
-     * session to drain before it gives up on saving it.
-     *
-     * @deprecated Use {@code builder().checkpoints(checkpoints)
-     *             .checkpointTimeout(checkpointTimeout).build()}.
-     */
-    @Deprecated
-    @Experimental
-    public static SessionExecutorRegistry strongOwned(SessionCheckpointStore checkpoints,
-                                                      Duration checkpointTimeout) {
-        return builder().checkpoints(checkpoints).checkpointTimeout(checkpointTimeout).build();
     }
 
     /**
@@ -537,16 +479,6 @@ public final class SessionExecutorRegistry implements AutoCloseable {
     public Optional<PetriRunner> find(SessionKey key) {
         Objects.requireNonNull(key, "key");
         return slots.get(key) instanceof Slot.Live live ? Optional.of(live.runner()) : Optional.empty();
-    }
-
-    /**
-     * Returns the runner if present (no creation), or {@code null}.
-     *
-     * @deprecated Use {@link #find(SessionKey)}.
-     */
-    @Deprecated
-    public PetriRunner get(SessionKey key) {
-        return find(key).orElse(null);
     }
 
     /** Number of sessions with a serving runner; one being torn down no longer counts. */

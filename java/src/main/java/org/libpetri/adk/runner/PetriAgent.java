@@ -319,25 +319,6 @@ public final class PetriAgent extends BaseAgent {
     }
 
     /**
-     * Equivalent to {@code builder(name, registry, runnerFactory)} with
-     * {@link Builder#description} and {@link Builder#ownerExtractor}.
-     *
-     * @deprecated Use {@link #builder}, the settled construction path; this
-     *             overload set grew one parameter list per option.
-     */
-    @Deprecated
-    public static PetriAgent of(String name,
-                                String description,
-                                SessionExecutorRegistry registry,
-                                Function<SessionKey, PetriRunner> runnerFactory,
-                                Function<InvocationContext, Object> ownerExtractor) {
-        return builder(name, registry, runnerFactory)
-                .description(description)
-                .ownerExtractor(Objects.requireNonNull(ownerExtractor, "ownerExtractor"))
-                .build();
-    }
-
-    /**
      * Starts a {@code PetriAgent}; this is the settled construction path. The
      * minimal form, for the default
      * {@link SessionExecutorRegistry#strongOwned()} registry, needs nothing
@@ -464,72 +445,6 @@ public final class PetriAgent extends BaseAgent {
         }
     }
 
-    /**
-     * Equivalent to {@code builder(name, registry, runnerFactory)} with
-     * {@link Builder#description}, {@link Builder#ownerExtractor} and
-     * {@link Builder#tracing}.
-     *
-     * @deprecated Use {@link #builder} with {@link Builder#tracing}.
-     */
-    @Deprecated
-    public static PetriAgent of(String name,
-                                String description,
-                                SessionExecutorRegistry registry,
-                                Function<SessionKey, PetriRunner> runnerFactory,
-                                Function<InvocationContext, Object> ownerExtractor,
-                                Tracer tracer,
-                                OtelEventStore otelEventStore) {
-        return builder(name, registry, runnerFactory)
-                .description(description)
-                .ownerExtractor(Objects.requireNonNull(ownerExtractor, "ownerExtractor"))
-                .tracing(tracer, otelEventStore)
-                .build();
-    }
-
-
-    /**
-     * Factory for BIDI/live agents that should use the shipped bridge path.
-     *
-     * @deprecated Use {@link #builder} with {@link Builder#live}.
-     */
-    @Deprecated
-    @Experimental
-    public static PetriAgent ofLive(String name,
-                                    String description,
-                                    SessionExecutorRegistry registry,
-                                    Function<SessionKey, PetriRunner> runnerFactory,
-                                    Function<InvocationContext, Object> ownerExtractor,
-                                    LiveConfig liveConfig) {
-        return builder(name, registry, runnerFactory)
-                .description(description)
-                .ownerExtractor(Objects.requireNonNull(ownerExtractor, "ownerExtractor"))
-                .live(liveConfig)
-                .build();
-    }
-
-    /**
-     * Factory for BIDI/live agents that also wire OpenTelemetry root-span observability.
-     *
-     * @deprecated Use {@link #builder} with {@link Builder#live} and
-     *             {@link Builder#tracing}.
-     */
-    @Deprecated
-    @Experimental
-    public static PetriAgent ofLive(String name,
-                                    String description,
-                                    SessionExecutorRegistry registry,
-                                    Function<SessionKey, PetriRunner> runnerFactory,
-                                    Function<InvocationContext, Object> ownerExtractor,
-                                    LiveConfig liveConfig,
-                                    Tracer tracer,
-                                    OtelEventStore otelEventStore) {
-        return builder(name, registry, runnerFactory)
-                .description(description)
-                .ownerExtractor(Objects.requireNonNull(ownerExtractor, "ownerExtractor"))
-                .live(liveConfig)
-                .tracing(tracer, otelEventStore)
-                .build();
-    }
 
     private PetriRunner runnerFor(InvocationContext ctx, SessionKey key) {
         if (ownerExtractor == null) {

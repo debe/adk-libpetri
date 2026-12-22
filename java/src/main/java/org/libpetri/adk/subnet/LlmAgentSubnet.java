@@ -27,6 +27,7 @@ import org.libpetri.core.Place;
 import org.libpetri.core.SubnetDef;
 import org.libpetri.core.Transition;
 import org.libpetri.core.TransitionAction;
+import org.libpetri.adk.Experimental;
 import org.libpetri.adk.colours.AdkColours;
 
 /**
@@ -289,6 +290,7 @@ public final class LlmAgentSubnet {
          * Internal place of {@link StreamingLlmAgentSubnet} only: an aborted
          * turn's late stream partials, on their way to being dropped.
          */
+        @Experimental
         public static final Place<LlmStreamingStepSubnet.LlmResponseChunk> LATE_PARTIAL =
                 Place.of(NAME + "_latePartial", LlmStreamingStepSubnet.LlmResponseChunk.class);
 
@@ -311,30 +313,6 @@ public final class LlmAgentSubnet {
 
         private Places() {}
     }
-
-    /** @deprecated Use {@link Places#REASK_BUDGET}, the same place. */
-    @Deprecated
-    public static final Place<Void> REASK_BUDGET = Places.REASK_BUDGET;
-
-    /** @deprecated Use {@link Places#CONVERSATION}, the same place. */
-    @Deprecated
-    public static final Place<Conversation> CONVERSATION = Places.CONVERSATION;
-
-    /** @deprecated Use {@link Places#TURN_ACTIVE}, the same place. */
-    @Deprecated
-    public static final Place<Void> TURN_ACTIVE = Places.TURN_ACTIVE;
-
-    /** @deprecated Use {@link Places#TURN_INPUT}, the same place. */
-    @Deprecated
-    public static final Place<Content> TURN_INPUT = Places.TURN_INPUT;
-
-    /** @deprecated Use {@link Places#ANSWER}, the same place. */
-    @Deprecated
-    public static final Place<Event> ANSWER = Places.ANSWER;
-
-    /** @deprecated Use {@link Places#HANDOFF}, the same place. */
-    @Deprecated
-    public static final Place<AdkColours.TransferTarget> HANDOFF = Places.HANDOFF;
 
     /** Colour of {@link Places#CONVERSATION}: the invocation's turns, oldest first. */
     public record Conversation(List<Content> turns) {

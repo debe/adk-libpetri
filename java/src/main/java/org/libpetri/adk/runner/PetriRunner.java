@@ -60,8 +60,6 @@ import org.libpetri.runtime.TerminationReason;
  * that thread and serialises the net for its duration. Fan-out needs an
  * explicit worker pool inside the action itself, the way
  * {@code ToolDispatchSubnet} takes a {@code dispatchExecutor}.
- * {@link Builder#actionExecutor(ExecutorService)}, despite its name, never
- * dispatched actions and is deprecated.
  *
  * <h2>Interaction model</h2>
  * <p>Two surfaces, deliberately asymmetric:
@@ -277,17 +275,6 @@ public final class PetriRunner implements AutoCloseable {
      */
     public Flowable<TransitionFailure> failures() {
         return bridge.transitionFailures();
-    }
-
-    /**
-     * {@link #failures()} typed as {@code Throwable}.
-     *
-     * @deprecated Use {@link #failures()}, which keeps the
-     *             {@link TransitionFailure} type.
-     */
-    @Deprecated
-    public Flowable<Throwable> failureSignal() {
-        return failures().cast(Throwable.class);
     }
 
     /**
@@ -685,7 +672,6 @@ public final class PetriRunner implements AutoCloseable {
         private final PetriNet net;
         private final LinkedHashMap<Place<?>, EnvironmentPlace<?>> envPlaces = new LinkedHashMap<>();
         private EventStore primaryEventStore = EventStore.noop();
-        private ExecutorService actionExecutor;
         private ExecutorService orchestratorExecutor;
         private Map<Place<?>, List<Token<?>>> initialMarking = Map.of();
         private ExecutorFactory executorFactory = ExecutorFactory.bitmap();
@@ -774,37 +760,6 @@ public final class PetriRunner implements AutoCloseable {
          */
         public Builder eventStore(EventStore primary) {
             this.primaryEventStore = Objects.requireNonNull(primary, "eventStore");
-            return this;
-        }
-
-        /**
-         * Optional, and misnamed: this executor never ran subnet actions.
-         *
-         * <p>It is handed to libpetri's executor builder, which uses it to
-         * host the orchestrator loop under {@code run(Duration)} and nothing
-         * else ("the configured ExecutorService hosts exactly one task").
-         * This runner drives the no-arg {@code run()} on
-         * {@link #orchestratorExecutor(ExecutorService)} instead, so on this
-         * path the pool passed here is never used at all. Actions are invoked
-         * inline, on whichever thread runs the orchestrator loop. Pinned by
-         * {@code PetriRunnerTest.actions_run_on_the_orchestrator_executor_not_the_action_executor}.
-         *
-         * <p>Put your virtual-thread executor on
-         * {@link #orchestratorExecutor(ExecutorService)}, which is the pool
-         * that actually runs actions. Tool fan-out has its own executor
-         * ({@code ToolDispatchSubnet}'s {@code dispatchExecutor}), which is a
-         * genuine worker pool because that action submits to it explicitly.
-         *
-         * <p>Retained and still accepted so existing callers keep compiling;
-         * no longer required. It may be removed in the next major
-         * release.
-         *
-         * @deprecated never dispatched actions and is unused on this path.
-         *     Configure {@link #orchestratorExecutor(ExecutorService)}.
-         */
-        @Deprecated(since = "0.4", forRemoval = true)
-        public Builder actionExecutor(ExecutorService exec) {
-            this.actionExecutor = Objects.requireNonNull(exec, "actionExecutor");
             return this;
         }
 
@@ -1097,11 +1052,6 @@ public final class PetriRunner implements AutoCloseable {
             }
             var bridge = new EventStoreToFlowableBridge(AdkColours.EVENT_OUT, primaryEventStore);
 
-            // actionExecutor is optional and inert (see its setter). When a
-            // caller supplies one we still hand it over, since libpetri would
-            // otherwise create and own a pool it never uses. When absent, fall
-            // back to the orchestrator pool so the factory contract, which
-            // does not accept null, stays satisfied.
             var running = withEgressDrain(net);
             var self = new AtomicReference<PetriNetExecutor>();
             var executor = executorFactory.build(new ExecutorSpec(
@@ -1110,7 +1060,7 @@ public final class PetriRunner implements AutoCloseable {
                     Optional.ofNullable(restore),
                     envPlaces.values(),
                     bridge,
-                    actionExecutor != null ? actionExecutor : orchestratorExecutor,
+                    orchestratorExecutor,
                     withRun(contextProvider, self),
                     Optional.ofNullable(executionScope),
                     Optional.ofNullable(environment),

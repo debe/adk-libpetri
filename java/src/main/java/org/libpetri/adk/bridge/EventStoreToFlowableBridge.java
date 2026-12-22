@@ -113,18 +113,6 @@ public final class EventStoreToFlowableBridge implements EventStore {
         return failures.hide();
     }
 
-    /**
-     * {@link #transitionFailures()} typed as {@code Throwable}.
-     *
-     * @deprecated Use {@link #transitionFailures()}, which keeps the
-     *             {@link TransitionFailure} type. (The bridge cannot name it
-     *             {@code failures()}: {@link EventStore#failures()} is taken.)
-     */
-    @Deprecated
-    public Flowable<Throwable> failureSignal() {
-        return transitionFailures().cast(Throwable.class);
-    }
-
     /** Subscribers see every Event token produced into the configured output place. */
     public Flowable<Event> asFlowable() {
         return events.hide();

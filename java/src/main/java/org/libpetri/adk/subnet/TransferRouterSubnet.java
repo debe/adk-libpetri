@@ -119,16 +119,6 @@ public final class TransferRouterSubnet {
         private Places() {}
     }
 
-    /** @deprecated Use {@link Places#UNKNOWN_TARGET}, the same place. */
-    @Deprecated
-    public static final Place<AdkColours.TransferTarget> UNKNOWN_TARGET = Places.UNKNOWN_TARGET;
-
-    /** @deprecated Use {@link Places#targetPlace(String)}. */
-    @Deprecated
-    public static Place<AdkColours.TransferTarget> targetPlace(String agentName) {
-        return Places.targetPlace(agentName);
-    }
-
     /**
      * Configuration for the unknown-target error event: its author and
      * invocation id.
@@ -279,22 +269,6 @@ public final class TransferRouterSubnet {
         ifaceBuilder.outputPort("target/_unknown", Places.UNKNOWN_TARGET);
 
         return SubnetDef.fromNet(body, ifaceBuilder.build());
-    }
-
-    /**
-     * Action bindings for the subnet. Pass the same set of known names
-     * used when calling {@link #def(Set)} — the action's lookup table
-     * is built from it.
-     *
-     * @deprecated Use {@link #forTargets(Set)}, whose
-     *             {@link Targets#actionBindings(Config)} cannot be given a
-     *             different set from its {@link Targets#def()}.
-     */
-    @Deprecated
-    public static Map<String, TransitionAction> actionBindings(Set<String> knownAgentNames, Config config) {
-        Objects.requireNonNull(knownAgentNames, "knownAgentNames");
-        var orderedNames = new LinkedHashSet<>(knownAgentNames);
-        return bindings(orderedNames, def(orderedNames), config);
     }
 
     private static Map<String, TransitionAction> bindings(

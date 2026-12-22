@@ -261,14 +261,11 @@ class PetriRunnerTest {
     /**
      * Pins where transition actions actually run. libpetri invokes
      * {@code action.execute(ctx)} inline on the thread running the
-     * orchestrator loop; the {@code ExecutorService} handed to libpetri's
-     * builder "hosts exactly one task" and only under {@code run(Duration)},
-     * which this runner never calls. So {@code actionExecutor} is inert on
-     * this path and {@code orchestratorExecutor} is the pool that runs every
-     * action, the opposite of what the docs used to imply.
+     * orchestrator loop, so {@code orchestratorExecutor} is the pool that runs
+     * every action.
      */
     @Test
-    void actions_run_on_the_orchestrator_executor_not_the_action_executor() throws Exception {
+    void actions_run_on_the_orchestrator_executor() throws Exception {
         var seen = new java.util.concurrent.atomic.AtomicReference<String>();
         var done = new java.util.concurrent.CountDownLatch(1);
         var sink = Place.of("threadSink", String.class);
@@ -285,13 +282,10 @@ class PetriRunnerTest {
                     return "ok";
                 })));
 
-        var actionPool = Executors.newSingleThreadExecutor(
-                r -> new Thread(r, "probe-ACTION-pool"));
         var orchestratorPool = Executors.newSingleThreadExecutor(
                 r -> new Thread(r, "probe-ORCHESTRATOR-pool"));
         try (var runner = PetriRunner.builder(net)
                 .environmentPlace(AdkColours.USER_IN)
-                .actionExecutor(actionPool)
                 .orchestratorExecutor(orchestratorPool)
                 .start()) {
 
@@ -300,25 +294,7 @@ class PetriRunnerTest {
 
             assertThat(seen.get()).isEqualTo("probe-ORCHESTRATOR-pool");
         } finally {
-            actionPool.shutdownNow();
             orchestratorPool.shutdownNow();
-        }
-    }
-
-    /** actionExecutor is inert, so omitting it must build and run fine. */
-    @Test
-    void runner_starts_without_an_action_executor() throws Exception {
-        var llm = scriptedLlm(textResponse("no action executor"));
-        var net = buildAgentNet(llm, "no-ae-agent");
-
-        try (var runner = PetriRunner.builder(net)
-                .environmentPlace(AdkColours.USER_IN)
-                .orchestratorExecutor(EXECUTOR)
-                .start()) {
-            TestSubscriber<Event> sub = runner.adkEvents().take(1).test();
-            runner.inject(AdkColours.USER_IN, userMessage("hi")).get(2, TimeUnit.SECONDS);
-            sub.awaitDone(2, TimeUnit.SECONDS);
-            sub.assertValueCount(1);
         }
     }
 

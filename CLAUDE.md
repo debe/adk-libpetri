@@ -338,8 +338,7 @@ bug classes the design is meant to eliminate.
   the owning subnet class (`LlmStepSubnet.Places`,
   `LlmStreamingStepSubnet.Places`, `LlmAgentSubnet.Places.REASK_BUDGET`,
   `TransferRouterSubnet.Places.UNKNOWN_TARGET` and its
-  `targetPlace(name)` factory). The old top-level constants on
-  `LlmAgentSubnet` and `TransferRouterSubnet` are `@Deprecated` aliases.
+  `targetPlace(name)` factory).
 - Subnet `Config` records are built with their builders (or static
   factories); canonical constructors may change in a minor release.
 - Tests use `BitmapNetExecutor.builder(net, initial).run()` for

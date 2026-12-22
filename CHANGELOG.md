@@ -23,6 +23,19 @@ describe changes since the 0.4.0 that was dated that day and never published;
 - **Java follows semver from here on.** A breaking change needs a major
   release, except in what is marked `@Experimental`: SSE, BIDI/live,
   checkpoints, compiled workflows and blueprints.
+- **Breaking: every deprecated member is removed**, 21 in all.
+
+  | Removed | Use |
+  |---|---|
+  | `PetriAgent.of(...)`, `PetriAgent.ofLive(...)` | `PetriAgent.builder(...)`, with `.live(...)` and `.tracing(...)` |
+  | `PetriRunner.Builder.actionExecutor(...)` | nothing: actions run on `orchestratorExecutor(...)` |
+  | `PetriRunner.failureSignal()` | `failures()` |
+  | `EventStoreToFlowableBridge.failureSignal()` | `transitionFailures()` |
+  | `SessionExecutorRegistry.get(key)` | `find(key)` |
+  | `SessionExecutorRegistry.strongOwned(store, ...)`, `cleanerOwned(store, ...)` | `builder()` with `.cleanerOwned()`, `.checkpoints(store)`, `.checkpointTimeout(...)` |
+  | `LlmAgentSubnet.REASK_BUDGET` and the other five place constants | `LlmAgentSubnet.Places` |
+  | `TransferRouterSubnet.UNKNOWN_TARGET`, `targetPlace(name)` | `TransferRouterSubnet.Places` |
+  | `TransferRouterSubnet.actionBindings(Set, Config)` | `forTargets(Set).actionBindings(Config)` |
 - **YAML blueprints (`@Experimental`, new `net` package): a Petri net written
   in one file, run as an ADK node and proved by its own claims.** The format is
   the Python port's (ADR 0008) with Java names in it: `agent_class:
@@ -338,26 +351,25 @@ describe changes since the 0.4.0 that was dated that day and never published;
   `builder(author)`.
 - `TransferRouterSubnet.forTargets(Set)` returns a `Targets` value whose
   `def()` and `actionBindings(Config)` come from one set. The two-set
-  `TransferRouterSubnet.actionBindings(Set, Config)` is deprecated.
+  `TransferRouterSubnet.actionBindings(Set, Config)` is gone.
 - Internal places move to nested holders: `LlmAgentSubnet.Places`
   (`REASK_BUDGET`, `CONVERSATION`, `TURN_ACTIVE`, `TURN_INPUT`, `ANSWER`,
   `HANDOFF`) and `TransferRouterSubnet.Places` (`UNKNOWN_TARGET`,
-  `targetPlace(name)`). The top-level constants remain as deprecated
-  aliases to the same instances.
+  `targetPlace(name)`). The top-level constants are gone.
 - `PetriRunner.failures()` returns `Flowable<TransitionFailure>`;
-  `failureSignal()` is deprecated. On `EventStoreToFlowableBridge` the
+  `failureSignal()` is gone. On `EventStoreToFlowableBridge` the
   typed stream is `transitionFailures()` (`EventStore` already declares
-  `failures()`), and its `failureSignal()` is deprecated too.
-- `PetriAgent.of(...)` and `PetriAgent.ofLive(...)` are deprecated in
-  favour of `PetriAgent.builder(...)`, the settled construction path.
+  `failures()`), and its `failureSignal()` is gone too.
+- `PetriAgent.of(...)` and `PetriAgent.ofLive(...)` are gone: use
+  `PetriAgent.builder(...)`.
 - `PetriRunner.terminationReason()` and `PetriRunner.isQuiescent()` read
   the executor's state without going through `executor()`.
 - `SessionExecutorRegistry.find(SessionKey)` returns
-  `Optional<PetriRunner>`; the null-returning `get` is deprecated.
+  `Optional<PetriRunner>`; the null-returning `get` is gone.
   `SessionExecutorRegistry.builder()` covers strong- and cleaner-owned
   registries with an optional checkpoint store and timeout; the four
   checkpointing `strongOwned(...)`/`cleanerOwned(...)` overloads are
-  deprecated. The registry logs through `System.Logger` instead of
+  gone. The registry logs through `System.Logger` instead of
   `java.util.logging`.
 - `PetriRunner.Builder.deferredExecutorRef` is marked `@Experimental`.
 - `StreamingLlmAgentSubnet.runnerFactory` binds through
@@ -643,14 +655,12 @@ describe changes since the 0.4.0 that was dated that day and never published;
   `ExecutorFactory` implementations now install an `ActionFailureHandler`
   that logs. No new builder setter: `ExecutorFactory` is a public extension
   point and a setter would have to widen its signature.
-- **`PetriRunner.Builder.actionExecutor(...)` deprecated and no longer
-  required.** It never ran actions. libpetri hands that pool exactly one
+- **`PetriRunner.Builder.actionExecutor(...)` is no longer required.** It never ran actions. libpetri hands that pool exactly one
   task, and only under `run(Duration)`, which this runner never calls;
   actions are invoked inline on the orchestrator thread. Put your
   virtual-thread executor on `orchestratorExecutor(...)`, which is the pool
-  that actually runs them. Still accepted so existing callers compile;
-  removal in 2.0. Pinned by
-  `PetriRunnerTest.actions_run_on_the_orchestrator_executor_not_the_action_executor`.
+  that actually runs them. Pinned by
+  `PetriRunnerTest.actions_run_on_the_orchestrator_executor`.
 - **`SyncGeminiLlm` exemplar drops the Gemini 3 stream terminator.** ADK
   1.8.0 started filtering the bare empty-text part that ends a Gemini 3
   stream, but that fix lives in ADK's streaming accumulator, which the

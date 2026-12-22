@@ -120,7 +120,7 @@ class SessionCheckpointTest {
     }
 
     /**
-     * The Cleaner path checkpoints too: once a {@code cleanerOwned(store)}
+     * The Cleaner path checkpoints too: once a cleaner-owned
      * runner's owner is collected, its final marking is saved on a virtual
      * thread, and the next runner for the key resumes from it.
      */
@@ -219,7 +219,7 @@ class SessionCheckpointTest {
         var checkpoints = SessionCheckpointStore.inMemory();
         checkpoints.save(KEY, Map.of(COUNTER.name(), List.of(Token.of(7)), "renamedAway", List.of(Token.of(1))));
         var net = counterNet(new CountDownLatch(0));
-        try (var registry = SessionExecutorRegistry.strongOwned(checkpoints)) {
+        try (var registry = SessionExecutorRegistry.builder().checkpoints(checkpoints).build()) {
             var runner = registry.getOrCreate(KEY, key -> counterRunner(net, checkpoints, key).start());
             assertThat(counterOf(runner.snapshot().marking())).isEqualTo(0);
         }
